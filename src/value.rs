@@ -914,6 +914,14 @@ impl Value {
         }
     }
 
+    /// §20.5: convert the whole integral operand to real. Real operands
+    /// first round to an integer value, including a positive zero.
+    pub fn itor(&self) -> Value {
+        let value = self.to_f64();
+        let integral = if self.is_real { value.round() } else { value };
+        Value::from_f64(if integral == 0.0 { 0.0 } else { integral })
+    }
+
     /// §6.12.2: an integral value wider than 64 bits converted to real,
     /// rounded to nearest; x and z bits read as 0. The top 64 significant
     /// bits with a sticky bit for the rest round exactly as the whole value.
@@ -1564,6 +1572,69 @@ impl Value {
         }
     }
 
+    /// Build a 4-state value from little-endian value and x/z word slices.
+    pub fn from_val_xz_words(v: &[u64], x: &[u64], width: u32, signed: bool) -> Value {
+        if width <= 64 {
+            let mut val = Value::from_inline(
+                v.first().copied().unwrap_or(0),
+                x.first().copied().unwrap_or(0),
+                width,
+            );
+            val.is_signed = signed;
+            return val;
+        }
+        let n = WidePlanes::nwords(width);
+        let mut val: Vec<u64> = (0..n).map(|i| v.get(i).copied().unwrap_or(0)).collect();
+        let mut xz: Vec<u64> = (0..n).map(|i| x.get(i).copied().unwrap_or(0)).collect();
+        let r = width % 64;
+        if r != 0 {
+            let mask = (1u64 << r) - 1;
+            val[n - 1] &= mask;
+            xz[n - 1] &= mask;
+        }
+        Value {
+            storage: ValueStorage::Wide(Box::new(WidePlanes {
+                val,
+                xz,
+                nbits: width,
+            })),
+            width,
+            is_signed: signed,
+            is_real: false,
+            is_fill: false,
+        }
+    }
+
+    /// Extract little-endian value and x/z words from `self` into `out_val` and
+    /// `out_xz` (whose length must match `WidePlanes::nwords(self.width)`).
+    pub fn write_val_xz_words(&self, out_val: &mut [u64], out_xz: &mut [u64]) {
+        match &self.storage {
+            ValueStorage::Inline { val_bits, xz_bits } => {
+                if !out_val.is_empty() {
+                    out_val[0] = *val_bits;
+                    out_xz[0] = *xz_bits;
+                }
+                for w in out_val.iter_mut().skip(1) {
+                    *w = 0;
+                }
+                for w in out_xz.iter_mut().skip(1) {
+                    *w = 0;
+                }
+            }
+            ValueStorage::Wide(bits) => {
+                let n = out_val.len().min(bits.val.len());
+                out_val[..n].copy_from_slice(&bits.val[..n]);
+                out_xz[..n].copy_from_slice(&bits.xz[..n]);
+                for w in &mut out_val[n..] {
+                    *w = 0;
+                }
+                for w in &mut out_xz[n..] {
+                    *w = 0;
+                }
+            }
+        }
+    }
+
     pub fn has_xz(&self) -> bool {
         match &self.storage {
             ValueStorage::Inline { xz_bits, .. } => *xz_bits != 0,
@@ -1604,6 +1675,87 @@ impl Value {
                     }
                 }
                 out
+            }
+        }
+    }
+
+    /// Convert X/Z bits to `0` at every position where `mask` is `1`,
+    /// returning `true` if any bit changed.
+    pub fn clear_xz_with_mask(&mut self, mask: &Value) -> bool {
+        if self.is_real || mask.is_real || !self.has_xz() {
+            return false;
+        }
+        match (&mut self.storage, &mask.storage) {
+            (
+                ValueStorage::Inline {
+                    val_bits: dv,
+                    xz_bits: dx,
+                },
+                ValueStorage::Inline {
+                    val_bits: mv,
+                    xz_bits: mx,
+                },
+            ) => {
+                let m = *mv & !*mx;
+                let cleared = *dx & m;
+                if cleared == 0 {
+                    return false;
+                }
+                *dv &= !cleared;
+                *dx &= !cleared;
+                true
+            }
+            (ValueStorage::Wide(d), ValueStorage::Wide(m)) => {
+                let mut changed = false;
+                let n = d.val.len().min(m.val.len());
+                for i in 0..n {
+                    let mw = m.val[i] & !m.xz[i];
+                    let cleared = d.xz[i] & mw;
+                    if cleared != 0 {
+                        d.val[i] &= !cleared;
+                        d.xz[i] &= !cleared;
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            (
+                ValueStorage::Wide(d),
+                ValueStorage::Inline {
+                    val_bits: mv,
+                    xz_bits: mx,
+                },
+            ) => {
+                if d.val.is_empty() {
+                    return false;
+                }
+                let m = *mv & !*mx;
+                let cleared = d.xz[0] & m;
+                if cleared == 0 {
+                    return false;
+                }
+                d.val[0] &= !cleared;
+                d.xz[0] &= !cleared;
+                true
+            }
+            (
+                ValueStorage::Inline {
+                    val_bits: dv,
+                    xz_bits: dx,
+                },
+                ValueStorage::Wide(m),
+            ) => {
+                if m.val.is_empty() {
+                    return false;
+                }
+                let mw = m.val[0] & !m.xz[0];
+                let cleared = *dx & mw;
+                if cleared == 0 {
+                    return false;
+                }
+                *dv &= !cleared;
+                *dx &= !cleared;
+                true
             }
         }
     }
@@ -1924,6 +2076,38 @@ impl Value {
                 let result =
                     bits.val.first().copied().unwrap_or(0) & !bits.xz.first().copied().unwrap_or(0);
                 Some(result)
+            }
+        }
+    }
+
+    /// §20.8.1: the ceiling of log2 of this unsigned bit pattern.
+    pub fn clog2_unsigned(&self) -> u32 {
+        match &self.storage {
+            ValueStorage::Inline { val_bits, xz_bits } => {
+                let v = val_bits & !xz_bits;
+                if v <= 1 {
+                    0
+                } else {
+                    64 - (v - 1).leading_zeros()
+                }
+            }
+            ValueStorage::Wide(bits) => {
+                let mut highest = None;
+                for (i, (&v, &x)) in bits.val.iter().zip(&bits.xz).enumerate().rev() {
+                    let v = v & !x;
+                    if v == 0 {
+                        continue;
+                    }
+                    if let Some(width) = highest {
+                        return width;
+                    }
+                    let width = i as u32 * 64 + (64 - v.leading_zeros());
+                    if !v.is_power_of_two() {
+                        return width;
+                    }
+                    highest = Some(width);
+                }
+                highest.map_or(0, |width| width - 1)
             }
         }
     }
@@ -2666,75 +2850,103 @@ impl Value {
         }
     }
 
+    /// `base ** exp` by square-and-multiply, `exp` as little-endian words
+    /// read up to its highest set bit; `mul` multiplies modulo the width.
+    fn pow_words<T>(mut base: T, one: T, exp: &[u64], mul: impl Fn(&T, &T) -> T) -> T {
+        let mut acc = one;
+        let Some(top) = exp.iter().rposition(|&w| w != 0) else {
+            return acc;
+        };
+        for (i, &word) in exp[..=top].iter().enumerate() {
+            let bits = if i == top {
+                64 - word.leading_zeros()
+            } else {
+                64
+            };
+            for b in 0..bits {
+                if (word >> b) & 1 == 1 {
+                    acc = mul(&acc, &base);
+                }
+                if i != top || b + 1 != bits {
+                    base = mul(&base, &base);
+                }
+            }
+        }
+        acc
+    }
+
     pub fn power(&self, other: &Value) -> Value {
         if self.is_real || other.is_real {
             return Value::from_f64(self.to_f64().powf(other.to_f64()));
         }
+        // §11.8.1, Table 11-21: the exponent is self-determined, so the base
+        // alone gives the result its type — `(-2) ** 2'd3` is -8, not
+        // 4294967288; the exponent's sign only says whether it is negative.
+        let result_signed = self.is_signed;
         if self.has_xz() || other.has_xz() {
-            return Value::new(self.width);
+            let mut v = Value::new(self.width);
+            v.is_signed = result_signed;
+            return v;
         }
-        // §11.8.1: the result of `**` is signed iff BOTH operands are signed.
-        // (Without this the two's-complement bits are right but the result reads
-        // as unsigned — `(-2)**3` prints 4294967288 instead of -8.)
-        let result_signed = self.is_signed && other.is_signed;
-        // §11.4.3: a negative integer exponent yields 0 for |base|>1, and 1 or
-        // -1 for base == 1 / -1 — not a huge unsigned loop count. Detect it via
-        // the signed operand rather than the wrapped u64.
-        let neg_exp = other.is_signed && other.to_i64().unwrap_or(0) < 0;
-        let result: u64 = if neg_exp {
-            match self.to_i64().unwrap_or(0) {
-                1 => 1,
-                // base -1: 1 for even exp, all-ones (-1 in the result width) for odd
-                -1 => {
-                    if other.to_i64().unwrap_or(0) % 2 == 0 {
-                        1
-                    } else {
-                        u64::MAX
-                    }
+        // §11.4.3 Table 11-4: classify the base and exponent at their full widths.
+        if other.is_signed
+            && other.width != 0
+            && other.get_bit(other.width as usize - 1) == LogicBit::One
+        {
+            let (low, high_zero) = match &self.storage {
+                ValueStorage::Inline { val_bits, .. } => (*val_bits & Self::mask(self.width), true),
+                ValueStorage::Wide(bits) => {
+                    let mut words = Self::wide_words(bits);
+                    let (low, _) = words.next().unwrap_or_default();
+                    (low, low <= 1 && words.all(|(word, _)| word == 0))
                 }
-                _ => 0,
-            }
+            };
+            let mut v = if low == 0 && high_zero {
+                Value::new(self.width)
+            } else if self.is_signed && self.reduce_and().get_bit(0) == LogicBit::One {
+                if other.get_bit(0) == LogicBit::One {
+                    Value::all_ones(self.width)
+                } else {
+                    Value::from_u64(1, self.width)
+                }
+            } else if low == 1 && high_zero {
+                Value::from_u64(1, self.width)
+            } else {
+                Value::zero(self.width)
+            };
+            v.is_signed = result_signed;
+            v
         } else {
-            // Accumulate in u128 so a WIDE result survives — `2**100` on a
-            // 128-bit operand computed in u64 wrapped to 0. The iteration cap
-            // grows with the width (an even base saturates to 0 well before
-            // it; an odd base cycles, and real designs don't raise to
-            // astronomic exponents).
-            let exp = other.to_u64().unwrap_or(0);
-            if self.width > 128 {
-                // Square-and-multiply modulo 2^width.
-                let mut base = self.arith_words(self.width, false);
-                let mut acc = vec![0u64; base.len()];
-                acc[0] = 1;
-                let mut e = exp;
-                while e != 0 {
-                    if e & 1 == 1 {
-                        acc = Self::words_mul(&acc, &base);
-                    }
-                    e >>= 1;
-                    if e != 0 {
-                        base = Self::words_mul(&base, &base);
-                    }
+            // Square-and-multiply modulo 2^width over every bit of the
+            // self-determined exponent (§11.4.3): its low 64 bits alone made
+            // `2 ** (128'd1 << 64)` read 1. A u128 accumulator keeps wide
+            // results like `2**100` for widths <= 128.
+            let inline_exp;
+            let wide_exp;
+            let exp: &[u64] = match &other.storage {
+                ValueStorage::Inline { val_bits, .. } => {
+                    inline_exp = [*val_bits & Self::mask(other.width)];
+                    &inline_exp
                 }
+                ValueStorage::Wide(_) => {
+                    wide_exp = other.arith_words(other.width, false);
+                    &wide_exp
+                }
+            };
+            if self.width > 128 {
+                let mut one = vec![0u64; WidePlanes::nwords(self.width)];
+                one[0] = 1;
+                let base = self.arith_words(self.width, false);
+                let acc = Self::pow_words(base, one, exp, |a, b| Self::words_mul(a, b));
                 let mut v = Value::from_words(&acc, self.width);
                 v.is_signed = result_signed;
                 return v;
             }
-            let base = self.to_u128();
-            let mut r: u128 = 1;
-            for _ in 0..exp.min(4096) {
-                r = r.wrapping_mul(base);
-                if r == 0 {
-                    break;
-                }
-            }
+            let r = Self::pow_words(self.to_u128(), 1u128, exp, |a, b| a.wrapping_mul(*b));
             let mut v = Value::from_u128(r, self.width);
             v.is_signed = result_signed;
-            return v;
-        };
-        let mut v = Value::from_u64(result, self.width);
-        v.is_signed = result_signed;
-        v
+            v
+        }
     }
 
     // === Bitwise ===
@@ -4372,6 +4584,126 @@ mod real_relational_tests;
 
 #[cfg(test)]
 mod tests {
+    /// §11.4.3 Table 11-4 and §11.8.1: use the declared bits and both operand signs.
+    #[test]
+    fn power_negative_integral_exponents() {
+        use super::*;
+
+        fn signed(mut v: Value) -> Value {
+            v.is_signed = true;
+            v
+        }
+
+        fn check(base: Value, exp: &Value, expected: Value) {
+            let actual = base.power(exp);
+            assert_eq!(actual.width, base.width);
+            assert_eq!(actual.is_signed, base.is_signed);
+            assert_eq!(actual.case_eq(&expected).to_u64(), Some(1));
+        }
+
+        let odd = signed(Value::from_u64(13, 4));
+        let even = signed(Value::from_u64(14, 4));
+        for width in [1, 4, 8, 32, 64, 65, 128, 256, 4097] {
+            let zero = Value::zero(width);
+            let one = Value::from_u64(1, width);
+            let ones = Value::all_ones(width);
+            for base in [zero.clone(), signed(zero.clone())] {
+                check(base, &odd, Value::new(width));
+            }
+            check(one.clone(), &odd, one.clone());
+            check(signed(ones.clone()), &odd, ones.clone());
+            check(signed(ones.clone()), &even, one.clone());
+            if width > 1 {
+                check(signed(one.clone()), &odd, one);
+                check(ones, &odd, zero.clone());
+                check(Value::from_u64(2, width), &odd, zero.clone());
+                check(signed(Value::from_u64(2, width)), &odd, zero);
+            }
+        }
+
+        let wide_zero = Value::zero(128);
+        let wide_one = Value::from_u64(1, 128);
+        let wide_odd = signed(Value::all_ones(128));
+        let wide_even = signed(Value::from_u128(u128::MAX << 64, 128));
+        check(wide_zero.clone(), &wide_odd, Value::new(128));
+        check(Value::zero(32), &wide_even, Value::new(32));
+        check(Value::from_u64(5, 128), &wide_odd, wide_zero.clone());
+        for low in [0, 1] {
+            let base = Value::from_u128((1 << 64) | low, 128);
+            check(base, &wide_odd, wide_zero.clone());
+        }
+        check(signed(Value::all_ones(128)), &wide_even, wide_one.clone());
+        check(wide_zero.clone(), &Value::zero(1), wide_one);
+        check(wide_zero.clone(), &Value::from_u64(1, 1), wide_zero);
+        check(
+            Value::from_u64(2, 128),
+            &Value::from_u64(100, 8),
+            Value::from_u128(1 << 100, 128),
+        );
+        let mut wide_positive = signed(Value::from_u64(u64::MAX, 128));
+        wide_positive.set_bit(64, LogicBit::One);
+        check(Value::zero(32), &wide_positive, Value::zero(32));
+        check(
+            signed(Value::all_ones(32)),
+            &wide_positive,
+            Value::all_ones(32),
+        );
+        check(Value::all_ones(64), &wide_positive, Value::all_ones(64));
+        let wide_pos_odd = signed(Value::from_u128((1u128 << 63) | 1, 65));
+        let wide_pos_even = signed(Value::from_u128(1u128 << 63, 65));
+        check(
+            signed(Value::all_ones(32)),
+            &wide_pos_odd,
+            Value::all_ones(32),
+        );
+        check(
+            signed(Value::all_ones(32)),
+            &wide_pos_even,
+            Value::from_u64(1, 32),
+        );
+    }
+
+    /// §11.8.1 Table 11-21: the base alone types a power (the exponent is
+    /// self-determined); §11.4.3: every bit of the exponent counts.
+    #[test]
+    fn power_type_and_full_width_exponent() {
+        use super::*;
+
+        fn signed(mut v: Value) -> Value {
+            v.is_signed = true;
+            v
+        }
+
+        // (-2) ** 2'd3 is -8, and an unsigned base stays unsigned under a signed
+        // exponent (8'd2 ** 4'sd3 is 8).
+        let r = signed(Value::from_u64(0xffff_fffe, 32)).power(&Value::from_u64(3, 2));
+        assert!(r.is_signed);
+        assert_eq!(r.to_u64(), Some(0xffff_fff8));
+        let r = Value::from_u64(2, 8).power(&signed(Value::from_u64(3, 4)));
+        assert!(!r.is_signed);
+        assert_eq!(r.to_u64(), Some(8));
+        let r = signed(Value::from_u64(1, 8)).power(&Value::new(4));
+        assert!(r.is_signed && r.has_xz());
+
+        // An exponent of 2^64 is not 0: 2 ** 2^64 wraps to 0, 3 ** 2^64 is
+        // 1 modulo 2^32, and 3 ** (2^64 + 1) is 3.
+        let e64 = Value::from_u128(1 << 64, 128);
+        let e64_1 = Value::from_u128((1 << 64) | 1, 128);
+        assert_eq!(Value::from_u64(2, 32).power(&e64).to_u64(), Some(0));
+        assert_eq!(Value::from_u64(3, 32).power(&e64).to_u64(), Some(1));
+        assert_eq!(Value::from_u64(3, 32).power(&e64_1).to_u64(), Some(3));
+        assert_eq!(Value::from_u64(2, 256).power(&e64), Value::zero(256));
+        assert_eq!(Value::from_u64(1, 256).power(&e64_1), Value::from_u64(1, 256));
+        // Parity past the old 4096-step cap: 3 ** 5001 = 0xe3 modulo 2^8.
+        assert_eq!(
+            Value::from_u64(3, 8).power(&Value::from_u64(5001, 32)).to_u64(),
+            Some(0xe3)
+        );
+        let mut top = Value::zero(256);
+        top.set_bit(255, LogicBit::One);
+        assert_eq!(Value::from_u64(2, 256).power(&Value::from_u64(255, 16)), top);
+    }
+
     /// §11.4.9: every reduction against a bit-by-bit model, on widths that
     /// straddle the inline/wide boundary and 4-state contents.
     #[test]
@@ -4792,6 +5124,29 @@ mod tests {
         assert_eq!(wide_target.get_bit(31), LogicBit::Zero);
         assert_eq!(wide_target.get_bit(160), LogicBit::Zero);
         assert!(!wide_target.copy_bits_from(32, &wide_source, 0, 128));
+    }
+
+    #[test]
+    fn clear_xz_with_mask_inline_and_wide() {
+        let mut v = Value::from_str_radix("xz10xz10", 2, 8);
+        let mask = Value::from_u64(0b1111_0000, 8);
+        assert!(v.clear_xz_with_mask(&mask));
+        assert_eq!(v.to_bin(), "0010xz10");
+        assert!(!v.clear_xz_with_mask(&mask));
+
+        let mut wide = Value::new(130);
+        wide.set_bit(129, LogicBit::Z);
+        let mut wmask = Value::zero(130);
+        wmask.set_bit(2, LogicBit::One);
+        wmask.set_bit(70, LogicBit::One);
+        wmask.set_bit(129, LogicBit::One);
+        assert!(wide.clear_xz_with_mask(&wmask));
+        assert_eq!(wide.get_bit(2), LogicBit::Zero);
+        assert_eq!(wide.get_bit(70), LogicBit::Zero);
+        assert_eq!(wide.get_bit(129), LogicBit::Zero);
+        assert_eq!(wide.get_bit(0), LogicBit::X);
+        assert_eq!(wide.get_bit(69), LogicBit::X);
+        assert!(!wide.clear_xz_with_mask(&wmask));
     }
 
     #[test]
@@ -6733,6 +7088,98 @@ impl Value {
                 is_signed: false,
                 is_real: false,
                 is_fill: false,
+            }
+        }
+    }
+
+    /// Create a value with all bits set to 1.
+    #[inline]
+    pub fn all_ones(width: u32) -> Self {
+        let width = Self::cap_width(width);
+        if width <= 64 {
+            Self {
+                storage: ValueStorage::Inline {
+                    val_bits: Self::mask(width),
+                    xz_bits: 0,
+                },
+                width,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
+            }
+        } else {
+            Self {
+                storage: ValueStorage::Wide(Box::new(WidePlanes::filled(width, LogicBit::One))),
+                width,
+                is_signed: false,
+                is_real: false,
+                is_fill: false,
+            }
+        }
+    }
+
+    /// Return the single bit value when every bit of this non-real, non-fill
+    /// integral value is identical (`0`, `1`, `X`, or `Z`), enabling compact
+    /// zero-allocation storage for wide default-initialized signals (#721).
+    pub fn uniform_bit(&self) -> Option<LogicBit> {
+        if self.is_real || self.is_fill || self.width == 0 || self.width != Self::cap_width(self.width) {
+            return None;
+        }
+        match &self.storage {
+            ValueStorage::Inline { val_bits, xz_bits } => {
+                if self.width > 64 {
+                    return None;
+                }
+                let mask = Self::mask(self.width);
+                match (*val_bits, *xz_bits) {
+                    (0, 0) => Some(LogicBit::Zero),
+                    (v, 0) if v == mask => Some(LogicBit::One),
+                    (0, x) if x == mask => Some(LogicBit::X),
+                    (v, x) if v == mask && x == mask => Some(LogicBit::Z),
+                    _ => None,
+                }
+            }
+            ValueStorage::Wide(planes) => {
+                if planes.nbits != self.width
+                    || planes.val.is_empty()
+                    || planes.val.len() != planes.xz.len()
+                    || planes.val.len() != WidePlanes::nwords(self.width)
+                {
+                    return None;
+                }
+                let last = planes.val.len() - 1;
+                let rem = self.width % 64;
+                let top_mask = if rem == 0 { u64::MAX } else { (1u64 << rem) - 1 };
+                let (bit, v_word, x_word) = if last == 0 {
+                    match (planes.val[0], planes.xz[0]) {
+                        (0, 0) => (LogicBit::Zero, 0, 0),
+                        (v, 0) if v == top_mask => (LogicBit::One, u64::MAX, 0),
+                        (0, x) if x == top_mask => (LogicBit::X, 0, u64::MAX),
+                        (v, x) if v == top_mask && x == top_mask => {
+                            (LogicBit::Z, u64::MAX, u64::MAX)
+                        }
+                        _ => return None,
+                    }
+                } else {
+                    match (planes.val[0], planes.xz[0]) {
+                        (0, 0) => (LogicBit::Zero, 0, 0),
+                        (u64::MAX, 0) => (LogicBit::One, u64::MAX, 0),
+                        (0, u64::MAX) => (LogicBit::X, 0, u64::MAX),
+                        (u64::MAX, u64::MAX) => (LogicBit::Z, u64::MAX, u64::MAX),
+                        _ => return None,
+                    }
+                };
+                for i in 1..last {
+                    if planes.val[i] != v_word || planes.xz[i] != x_word {
+                        return None;
+                    }
+                }
+                if planes.val[last] != (v_word & top_mask)
+                    || planes.xz[last] != (x_word & top_mask)
+                {
+                    return None;
+                }
+                Some(bit)
             }
         }
     }

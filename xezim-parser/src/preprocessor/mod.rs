@@ -11,6 +11,54 @@ use std::path::{Path, PathBuf};
 use crate::diagnostics::{self, Location};
 use crate::source_map::{LineMap, LineOrigin, MacroColumn, MapFile};
 
+/// Process-wide `include file-access counters for the opt-in memory and time
+/// diagnostics. Numbers only: no file name is kept.
+pub mod include_stats {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(super) static DIRECTIVES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static PROBES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static READS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static NANOS: AtomicU64 = AtomicU64::new(0);
+
+    /// `include directives resolved, existence probes of candidate paths,
+    /// header reads, bytes read, and the milliseconds spent in all of them.
+    pub fn snapshot() -> [(&'static str, usize); 5] {
+        [
+            ("include_directives", DIRECTIVES.load(Relaxed) as usize),
+            ("include_path_probes", PROBES.load(Relaxed) as usize),
+            ("include_file_reads", READS.load(Relaxed) as usize),
+            ("include_read_kib", (READ_BYTES.load(Relaxed) / 1024) as usize),
+            ("include_file_access_ms", (NANOS.load(Relaxed) / 1_000_000) as usize),
+        ]
+    }
+
+    pub(super) fn exists(path: &std::path::Path) -> bool {
+        PROBES.fetch_add(1, Relaxed);
+        path.exists()
+    }
+
+    pub(super) fn read(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        let bytes = std::fs::read(path)?;
+        READS.fetch_add(1, Relaxed);
+        READ_BYTES.fetch_add(bytes.len() as u64, Relaxed);
+        Ok(bytes)
+    }
+
+    pub(super) struct Timer(std::time::Instant);
+
+    pub(super) fn timer() -> Timer {
+        Timer(std::time::Instant::now())
+    }
+
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            NANOS.fetch_add(self.0.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MacroDef {
     pub name: String,
@@ -73,7 +121,7 @@ pub struct Preprocessor {
     /// §22.9: pull direction of the ACTIVE `unconnected_drive region
     /// (Some(true)=pull1, Some(false)=pull0), None outside a region.
     unconnected_pull: Option<bool>,
-    default_net_pull: Option<bool>,
+    default_net_type: &'static str,
     /// Macro-expansion-time strict errors (bad argument counts). Interior
     /// mutability because `expand_macros*` run behind `&self`; drained into
     /// `errors` after each line is expanded.
@@ -348,7 +396,7 @@ impl Preprocessor {
             errors: Vec::new(),
             design_element_depth: 0,
             unconnected_pull: None,
-            default_net_pull: None,
+            default_net_type: "wire",
             expansion_errors: std::cell::RefCell::new(Vec::new()),
             undefined_seen: std::cell::RefCell::new(Vec::new()),
             undefined_used: std::cell::RefCell::new(Vec::new()),
@@ -1248,6 +1296,16 @@ impl Preprocessor {
                     continue;
                 }
                 if !in_str && c == b'`' {
+                    if i > seg
+                        && !line[seg..i].trim().is_empty()
+                        && directive_word(&line[i..], "`default_nettype")
+                    {
+                        out.push_str(&line[seg..i]);
+                        out.push('\n');
+                        pos.push((ln, col_of(seg)));
+                        seg = i;
+                        break;
+                    }
                     if let Some((dir_len, takes_name)) = Self::conditional_directive_len(&line[i..])
                     {
                         let mut j = i + dir_len;
@@ -1337,8 +1395,10 @@ impl Preprocessor {
         let mut last_src: i64 = -1;
         // Origin for lines emitted on behalf of the current source line.
         let mut here = fixed.unwrap_or(LineOrigin::plain(self.cur_file_idx, 1, 0));
-        if starts_file && let Some(pull) = self.default_net_pull {
-            output.push_str(if pull { "`default_nettype tri1\n" } else { "`default_nettype tri0\n" });
+        if starts_file && self.default_net_type != "wire" {
+            output.push_str("`default_nettype ");
+            output.push_str(self.default_net_type);
+            output.push('\n');
             sink.fill(&output, here);
         }
         let mut joined: Vec<usize> = Vec::new();
@@ -1586,7 +1646,11 @@ impl Preprocessor {
                         {
                             // Lossy decode — tolerate stray non-UTF-8 bytes in
                             // included RTL (replace with U+FFFD, don't fail).
-                            match std::fs::read(&resolved).map(|b| {
+                            let include_read = {
+                                let _timer = include_stats::timer();
+                                include_stats::read(&resolved)
+                            };
+                            match include_read.map(|b| {
                                 String::from_utf8(b).unwrap_or_else(|e| {
                                     String::from_utf8_lossy(e.as_bytes()).into_owned()
                                 })
@@ -1676,24 +1740,43 @@ impl Preprocessor {
                 continue;
             }
             if directive_word(trimmed, "`default_nettype") {
-                let rest = trimmed.trim_start_matches("`default_nettype").trim();
-                if rest.starts_with("none") {
-                    crate::set_default_nettype_none_seen(true);
+                if crate::strict_checks() && self.design_element_depth > 0 {
+                    self.push_error_here(
+                        "`default_nettype is illegal inside a design element (IEEE 1800-2023 §22.8)".into(),
+                    );
                 }
-                let pull = match rest.split_whitespace().next() {
-                    Some("tri0") => Some(false),
-                    Some("tri1") => Some(true),
-                    _ => None,
-                };
-                if pull.is_some() || self.default_net_pull.is_some() {
-                    output.push_str(match pull {
-                        Some(true) => "`default_nettype tri1",
-                        Some(false) => "`default_nettype tri0",
-                        None => "`default_nettype wire",
-                    });
+                let expanded = self.expand_macros(trimmed["`default_nettype".len()..].trim_start());
+                self.flush_expansion_diagnostics();
+                let mut words = expanded.trim_start().splitn(2, char::is_whitespace);
+                let word = words.next().unwrap_or_default();
+                let valid = [
+                    "wire", "tri", "tri0", "tri1", "wand", "triand", "wor", "trior", "trireg",
+                    "uwire", "none",
+                ];
+                if let Some(kind) = valid.into_iter().find(|&kind| kind == word) {
+                    self.default_net_type = kind;
+                    if kind == "none" {
+                        crate::set_default_nettype_none_seen(true);
+                    }
+                    output.push_str("`default_nettype ");
+                    output.push_str(kind);
+                    output.push('\n');
+                    sink.fill(&output, here);
+                    if let Some(tail) = words.next().map(str::trim_start).filter(|t| !t.is_empty())
+                    {
+                        if crate::strict_checks() {
+                            Self::update_design_depth(tail, &mut self.design_element_depth);
+                        }
+                        self.note_design_elements(tail);
+                        output.push_str(tail);
+                        output.push('\n');
+                    }
+                } else {
+                    self.push_error_here(format!(
+                        "invalid `default_nettype value '{word}' (IEEE 1800-2023 §22.8)"
+                    ));
+                    output.push('\n');
                 }
-                self.default_net_pull = pull;
-                output.push('\n');
                 continue;
             }
             // IEEE 1800-2023 §22.14: `begin_keywords "<version>" pushes a
@@ -1754,8 +1837,10 @@ impl Preprocessor {
 
             // `timescale: parse it so the value is available downstream,
             // but emit no SV tokens (drop to a blank line). LRM §22.7.
-            if let Some(rest) = trimmed.strip_prefix("`timescale") {
-                let rest = rest.trim_start();
+            if Self::is_directive(trimmed, "timescale") {
+                // §22.5.1: directive operands can contain text macros.
+                let rest = self.expand_macros(trimmed["`timescale".len()..].trim_start());
+                let mut parsed = false;
                 if let Some(slash) = rest.find('/') {
                     let unit_str = rest[..slash].trim();
                     let prec_str = rest[slash + 1..]
@@ -1773,7 +1858,11 @@ impl Preprocessor {
                         // A directive in THIS file: modules that follow it here
                         // have an own-file timescale (not merely inherited).
                         self.current_file_ts = true;
+                        parsed = true;
                     }
+                }
+                if !parsed {
+                    self.warn_here("invalid `timescale directive (IEEE 1800-2023 §22.7)");
                 }
                 output.push('\n');
                 continue;
@@ -1879,7 +1968,8 @@ impl Preprocessor {
                 // §22.3: `\`resetall` resets all compiler directives to their
                 // defaults, including clearing the active `\`timescale`, so a
                 // module declared after it has no explicit source-level timescale.
-                if self.default_net_pull.take().is_some() {
+                if self.default_net_type != "wire" {
+                    self.default_net_type = "wire";
                     output.push_str("`default_nettype wire");
                 }
                 self.timescale = None;
@@ -2306,6 +2396,8 @@ impl Preprocessor {
     /// 1. The directory of the currently-processed source file
     /// 2. Each directory in include_dirs (in order)
     fn resolve_include(&self, filename: &str, source_dir: Option<&Path>) -> Option<PathBuf> {
+        let _timer = include_stats::timer();
+        include_stats::DIRECTIVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let found = self.resolve_include_first(filename, source_dir);
         if let Some(chosen) = &found {
             self.warn_shadowed_include(filename, chosen, source_dir);
@@ -2331,7 +2423,7 @@ impl Preprocessor {
                 return;
             }
         }
-        let chosen_bytes = std::fs::read(chosen).ok();
+        let chosen_bytes = include_stats::read(chosen).ok();
         let mut dirs: Vec<PathBuf> = Vec::new();
         if let Some(d) = source_dir {
             dirs.push(d.to_path_buf());
@@ -2339,10 +2431,10 @@ impl Preprocessor {
         dirs.extend(self.include_dirs.iter().cloned());
         for dir in dirs {
             let other = dir.join(filename);
-            if !other.exists() || same_file(&other, chosen) {
+            if !include_stats::exists(&other) || same_file(&other, chosen) {
                 continue;
             }
-            if std::fs::read(&other).ok() == chosen_bytes {
+            if include_stats::read(&other).ok() == chosen_bytes {
                 continue;
             }
             WARNED
@@ -2366,7 +2458,7 @@ impl Preprocessor {
 
         // If the include path is absolute, use it directly
         if inc_path.is_absolute() {
-            if inc_path.exists() {
+            if include_stats::exists(inc_path) {
                 return Some(inc_path.to_path_buf());
             }
             return None;
@@ -2375,7 +2467,7 @@ impl Preprocessor {
         // Search relative to the current source file's directory first
         if let Some(dir) = source_dir {
             let candidate = dir.join(inc_path);
-            if candidate.exists() {
+            if include_stats::exists(&candidate) {
                 return Some(candidate);
             }
         }
@@ -2383,7 +2475,7 @@ impl Preprocessor {
         // Search include directories
         for dir in &self.include_dirs {
             let candidate = dir.join(inc_path);
-            if candidate.exists() {
+            if include_stats::exists(&candidate) {
                 return Some(candidate);
             }
         }
@@ -2391,7 +2483,7 @@ impl Preprocessor {
         // Fallback: try relative to current working directory
         if let Ok(cwd) = std::env::current_dir() {
             let candidate = cwd.join(inc_path);
-            if candidate.exists() {
+            if include_stats::exists(&candidate) {
                 return Some(candidate);
             }
         }

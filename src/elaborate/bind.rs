@@ -32,7 +32,7 @@ pub fn audit_enabled() -> bool {
 }
 
 /// What a name resolves to beyond the current definition's tree.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DesignNames {
     /// §26.2: names each package declares, and the packages it exports from.
     packages: HashMap<String, HashSet<String>>,
@@ -54,7 +54,7 @@ pub struct DesignNames {
     tops: HashSet<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ClassNames {
     base: Option<String>,
     members: HashSet<String>,
@@ -91,29 +91,7 @@ impl DesignNames {
             };
             n.definitions.extend(def.map(|i| i.name.clone()));
             match d {
-                Description::Package(p) => {
-                    let mut names = HashSet::default();
-                    let mut exports = Vec::new();
-                    let mut imports = Vec::new();
-                    for item in &p.items {
-                        if let PackageItem::Import(i) = item {
-                            imports.extend(i.items.iter().map(|it| it.package.name.clone()));
-                        }
-                        if let PackageItem::Export(e) = item {
-                            exports.extend(e.items.iter().map(|i| {
-                                (
-                                    i.package.name.clone(),
-                                    i.item.as_ref().map(|n| n.name.clone()),
-                                )
-                            }));
-                        }
-                        package_item_names(item, &mut names);
-                        n.classes_in_package_item(item);
-                    }
-                    n.packages.insert(p.name.name.clone(), names);
-                    n.exports.insert(p.name.name.clone(), exports);
-                    n.imports.insert(p.name.name.clone(), imports);
-                }
+                Description::Package(p) => n.register_package(p),
                 Description::Module(m) => n.classes_in_items(&m.items),
                 Description::Interface(m) => n.classes_in_items(&m.items),
                 Description::Program(m) => n.classes_in_items(&m.items),
@@ -141,6 +119,31 @@ impl DesignNames {
             }
         }
         n
+    }
+
+    pub(crate) fn register_package(&mut self, p: &crate::ast::module::PackageDeclaration) {
+        self.definitions.insert(p.name.name.clone());
+        let mut names = HashSet::default();
+        let mut exports = Vec::new();
+        let mut imports = Vec::new();
+        for item in &p.items {
+            if let PackageItem::Import(i) = item {
+                imports.extend(i.items.iter().map(|it| it.package.name.clone()));
+            }
+            if let PackageItem::Export(e) = item {
+                exports.extend(e.items.iter().map(|i| {
+                    (
+                        i.package.name.clone(),
+                        i.item.as_ref().map(|n| n.name.clone()),
+                    )
+                }));
+            }
+            package_item_names(item, &mut names);
+            self.classes_in_package_item(item);
+        }
+        self.packages.insert(p.name.name.clone(), names);
+        self.exports.insert(p.name.name.clone(), exports);
+        self.imports.insert(p.name.name.clone(), imports);
     }
 
     fn unit_import(&mut self, i: &ImportDeclaration) {
@@ -526,6 +529,10 @@ impl<'a> Binder<'a> {
     /// the hierarchy (§23.8.1). `bare`: the name is the whole reference, not
     /// the head of a path (`a.b`).
     fn resolve(&self, name: &str, bare: bool) -> Outcome {
+        self.resolve_at(name, bare, None)
+    }
+
+    fn resolve_at(&self, name: &str, bare: bool, site: Option<Span>) -> Outcome {
         // A.2.2.3: the delay value `1step` is carried as a name.
         if name.is_empty()
             || name.contains("::")
@@ -551,7 +558,19 @@ impl<'a> Binder<'a> {
             while let Some(s) = at {
                 let scope = &tree.scopes[s.0 as usize];
                 if let Some(d) = scope.by_name.get(name) {
-                    match tree.decls[d.0 as usize].kind {
+                    let decl = &tree.decls[d.0 as usize];
+                    // §26.3: a value declared later in a generate block
+                    // cannot shadow an outer name used by a delay operand.
+                    let declared_later = site.is_some_and(|site| {
+                        matches!(scope.kind, ScopeKind::Generate { .. })
+                            && matches!(
+                                decl.kind,
+                                DeclKind::Data | DeclKind::Net | DeclKind::Param | DeclKind::EnumMember
+                            )
+                            && decl.span.start > site.start
+                    });
+                    match decl.kind {
+                        _ if declared_later => {}
                         DeclKind::ImplicitNet if depth == 0 => implicit = Some(*d),
                         _ if depth == 0 => return Outcome::Decl(*d),
                         // §23.8.1: a call finds the subroutine upward.
@@ -652,7 +671,8 @@ impl<'a> Binder<'a> {
         let outcome = if h.root.is_some() || h.bound == Bound::NO_TARGET {
             Outcome::None(Hide::Qualified)
         } else {
-            self.resolve(&first.name.name, h.path.len() == 1)
+            let site = (self.pos == "assign-delay" && !self.callee).then_some(first.name.span);
+            self.resolve_at(&first.name.name, h.path.len() == 1, site)
         };
         let bound = match outcome {
             Outcome::Decl(d) => {
@@ -670,6 +690,32 @@ impl<'a> Binder<'a> {
         if self.mentions.is_some() {
             let name = first.name.name.clone();
             self.note(h.span, &name, outcome);
+        }
+        self.callee = false;
+    }
+
+    fn head_ident(&mut self, id: &Identifier, bound: &mut Bound) {
+        let outcome = if *bound == Bound::NO_TARGET {
+            Outcome::None(Hide::Qualified)
+        } else {
+            self.resolve(&id.name, true)
+        };
+        let resolved = match outcome {
+            Outcome::Decl(d) => {
+                let decl = &self.tree.decls[d.0 as usize];
+                match decl.kind == DeclKind::ImplicitNet && decl.scope != self.tree.root {
+                    true => Bound::block_implicit_net(d),
+                    false => Bound::decl(d),
+                }
+            }
+            _ => outcome.bound(),
+        };
+        if bound.external_type_index().is_none() {
+            *bound = self.note_type_declaration_order(resolved, id.span);
+        }
+        if self.mentions.is_some() {
+            let name = id.name.clone();
+            self.note(id.span, &name, outcome);
         }
         self.callee = false;
     }
@@ -845,10 +891,12 @@ impl<'a> Binder<'a> {
             }
             ModuleItem::NetDeclaration(d) => {
                 self.data_type(&mut d.data_type);
-                [&mut d.delay, &mut d.delay_fall, &mut d.delay_off]
-                    .into_iter()
-                    .flatten()
-                    .for_each(|e| self.expr(e));
+                if let Some(ex) = d.extras.as_deref_mut() {
+                    [&mut ex.delay, &mut ex.delay_fall, &mut ex.delay_off]
+                        .into_iter()
+                        .flatten()
+                        .for_each(|e| self.expr(e));
+                }
                 for v in &mut d.declarators {
                     v.decl = self.own_decl(&v.name.name);
                     self.unpacked(&mut v.dimensions);
@@ -910,10 +958,15 @@ impl<'a> Binder<'a> {
                     i.decl = self.own_decl(&i.name.name);
                     self.with_pos("instance-dim", |b| b.unpacked(&mut i.dimensions));
                     for c in &mut i.connections {
-                        if let PortConnection::Named { expr: Some(e), .. }
-                        | PortConnection::Ordered(Some(e)) = c
-                        {
-                            self.with_pos("port", |b| b.expr(e));
+                        match c {
+                            PortConnection::Named { expr: Some(e), .. }
+                            | PortConnection::Ordered(Some(e)) => {
+                                self.with_pos("port", |b| b.expr(e));
+                            }
+                            PortConnection::NamedIdent { actual, bound, .. } => {
+                                self.with_pos("port", |b| b.head_ident(actual, bound));
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1593,11 +1646,11 @@ impl<'a> Binder<'a> {
                 }
                 self.stmt(body);
             }
-            StatementKind::ForeachTail { loop_var, body, .. } => {
-                if let Some(v) = loop_var {
+            StatementKind::ForeachTail(ft) => {
+                if let Some(v) = &ft.loop_var {
                     self.hide(v, Hide::Loop);
                 }
-                self.stmt(body);
+                self.stmt(&mut ft.body);
             }
             StatementKind::While { condition, body } => {
                 self.expr(condition);

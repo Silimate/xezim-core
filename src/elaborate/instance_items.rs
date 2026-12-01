@@ -2,6 +2,39 @@
 
 use super::*;
 
+// A collection member needs an object copy and collection sensitivity.
+// Registering its element as scalar leaves would mask the existing read.
+fn has_collection_member(s: &StructUnionType, elab: &ElaboratedModule) -> bool {
+    s.members.iter().any(|m| {
+        m.declarators.iter().any(|decl| {
+            struct_member_dims(&m.data_type, &decl.dimensions, &elab.typedef_unpacked_dims)
+                .iter()
+                .any(|d| match d {
+                    UnpackedDimension::Queue { .. } | UnpackedDimension::Unsized(_) => true,
+                    UnpackedDimension::Associative { .. } => {
+                        extract_array_range(std::slice::from_ref(d), &elab.parameters).is_none()
+                    }
+                    _ => false,
+                })
+        }) || matches!(resolve_typedef_chain(&m.data_type, &elab.typedef_types),
+            DataType::Struct(inner) if !inner.packed && has_collection_member(inner, elab))
+    })
+}
+
+fn register_struct_array_elements(
+    elab: &mut ElaboratedModule,
+    name: &str,
+    dt: &DataType,
+    lo: i64,
+    hi: i64,
+) {
+    if lo <= hi && lo.abs_diff(hi) < 4096 {
+        for i in lo..=hi {
+            register_unpacked_aggregate(elab, &format!("{name}[{i}]"), dt);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inline_instantiation_items(
     elab: &mut ElaboratedModule,
@@ -25,6 +58,17 @@ pub(super) fn inline_instantiation_items(
         || source_def.params().iter().any(|p| matches!(&p.kind, ParameterKind::Data { assignments, .. }
             if assignments.iter().any(|a| !a.dimensions.is_empty())));
     let nonlexical_params: std::cell::OnceCell<HashMap<String, Value>> = std::cell::OnceCell::new();
+    let wildcard_interfaces = std::cell::OnceCell::new();
+    // The type names this scope declares: its typedefs and type parameters
+    // (see `hide_local_typedefs`).
+    let mut parent_scope_types = std::borrow::Cow::Borrowed(parent_local_typedefs);
+    for p_decl in source_def.params_and_body_types() {
+        if let ParameterKind::Type { assignments } = &p_decl.kind {
+            parent_scope_types
+                .to_mut()
+                .extend(assignments.iter().map(|a| a.name.name.clone()));
+        }
+    }
     for item in items {
         let item_floor = *items_end;
         *items_end = (*items_end).max(match item {
@@ -62,7 +106,8 @@ pub(super) fn inline_instantiation_items(
                     prefix,
                     parent_local_names,
                     interface_map,
-                );
+                    source_def.default_net_type(),
+                )?;
                 continue;
             }
             // §23.3.2: only a primitive instance may omit its name.
@@ -100,9 +145,9 @@ pub(super) fn inline_instantiation_items(
                                     direction: None,
                                     value: if is_real {
                                         Value::from_f64(0.0)
-                                    } else {
+.into()                                    } else {
                                         Value::new(width)
-                                    },
+.into()                                    },
                                     is_real,
                                     type_name: Some(sub_mod_name.as_str().into()),
                                 },
@@ -131,7 +176,7 @@ pub(super) fn inline_instantiation_items(
                                     width: 1,
                                     is_signed: false,
                                     direction: None,
-                                    value: Value::zero(1),
+                                    value: Value::zero(1).into(),
                                     is_real: false,
                                     type_name: Some(sub_mod_name.as_str().into()),
                                 },
@@ -150,17 +195,7 @@ pub(super) fn inline_instantiation_items(
                                 let mut subst: HashMap<String, Expression> = HashMap::default();
                                 for (i, fname) in formals.iter().enumerate() {
                                     if let Some(conn) = hi.connections.get(i) {
-                                        let actual_opt = match conn {
-                                            crate::ast::decl::PortConnection::Ordered(e) => {
-                                                e.clone()
-                                            }
-                                            crate::ast::decl::PortConnection::Named {
-                                                expr,
-                                                ..
-                                            } => expr.clone(),
-                                            _ => None,
-                                        };
-                                        if let Some(e) = actual_opt {
+                                        if let Some(e) = conn.actual_expr_cloned() {
                                             subst.insert(fname.clone(), e);
                                         }
                                     }
@@ -214,19 +249,16 @@ pub(super) fn inline_instantiation_items(
                 // §3.3/§23.3.2: one instance name per scope. Accepting a
                 // duplicate elaborated BOTH instances and applied the second
                 // #() override to each (the override map is name-keyed) —
-                // silent parameter cross-contamination. decl_sites keeps
-                // first-seen spans, so the collision check is one lookup.
-                {
-                    let key = format!("\u{2}inst:{}", inst_prefix);
-                    if elab.decl_sites.contains_key(&key) {
-                        return Err(format!(
-                            "duplicate instance name '{}' in the same scope \
-                             (IEEE 1800-2017 \u{a7}23.3.2); a second #() override \
-                             would silently apply to both instances",
-                            inst_name
-                        ));
-                    }
-                    elab.note_decl_site(&key, hi.name.span, "instance", true);
+                // silent parameter cross-contamination. Share one `SharedName`
+                // between the collision set and `ElabInstance.path` (#721).
+                let inst_path_shared: SharedName = inst_prefix.trim_end_matches('.').into();
+                if !elab.seen_instance_paths.insert(inst_path_shared.clone()) {
+                    return Err(format!(
+                        "duplicate instance name '{}' in the same scope \
+                         (IEEE 1800-2017 \u{a7}23.3.2); a second #() override \
+                         would silently apply to both instances",
+                        inst_name
+                    ));
                 }
                 // §6.8: child-module declaration initializers that are NOT
                 // constant expressions are deferred to an initial-block
@@ -281,14 +313,18 @@ pub(super) fn inline_instantiation_items(
                     collect_port_connection_net_candidates(sub_mod.items(), &mut cands);
                     // §23.11: a bound instance is as if present at the end of
                     // this instance, so its connections name nets here too.
-                    if let Some(binds) = elab.resolved_binds.get(inst_prefix.trim_end_matches('.')) {
+                    if let Some(binds) = elab
+                        .resolved_binds
+                        .get(inst_prefix.trim_end_matches('.'))
+                        .or_else(|| cache.unit_module_binds.get(sub_mod_name))
+                    {
                         let bound: Vec<ModuleItem> = binds
                             .iter()
                             .map(|b| ModuleItem::ModuleInstantiation(b.instantiation.clone()))
                             .collect();
                         collect_port_connection_net_candidates(&bound, &mut cands);
                     }
-                    create_target_implicit_nets(elab, sub_mod, &inst_prefix, cands);
+                    create_target_implicit_nets(elab, sub_mod, &inst_prefix, cands)?;
                 }
 
                 iprof_since("ck1_after_implnet", __th);
@@ -330,22 +366,41 @@ pub(super) fn inline_instantiation_items(
                         .connections
                         .iter()
                         .any(|c| matches!(c, PortConnection::Wildcard));
-                    let has_named = hi
-                        .connections
-                        .iter()
-                        .any(|c| matches!(c, PortConnection::Named { .. }));
+                    let has_named = hi.connections.iter().any(|c| c.is_named());
                     if has_wildcard || has_named {
                         let mut explicit: std::collections::HashSet<String> =
                             std::collections::HashSet::default();
                         for conn in &hi.connections {
-                            if let PortConnection::Named {
-                                name,
-                                expr,
-                                implicit,
-                            } = conn
+                            let (name, expr_cow, implicit): (
+                                &crate::ast::Identifier,
+                                Option<std::borrow::Cow<'_, Expression>>,
+                                bool,
+                            ) = match conn {
+                                PortConnection::Named {
+                                    name,
+                                    expr,
+                                    implicit,
+                                } => (
+                                    name,
+                                    expr.as_deref().map(std::borrow::Cow::Borrowed),
+                                    *implicit,
+                                ),
+                                PortConnection::NamedIdent {
+                                    name,
+                                    actual,
+                                    bound,
+                                } => (
+                                    name,
+                                    Some(std::borrow::Cow::Owned(PortConnection::ident_expr(
+                                        actual, *bound,
+                                    ))),
+                                    false,
+                                ),
+                                _ => continue,
+                            };
                             {
                                 explicit.insert(name.name.clone());
-                                if let Some(e) = expr {
+                                if let Some(e) = expr_cow.as_deref() {
                                     let mut rewritten_e = rewrite_expr(
                                         e,
                                         prefix,
@@ -406,7 +461,7 @@ pub(super) fn inline_instantiation_items(
                                     } else {
                                         port_map.insert(name.name.clone(), rewritten_e);
                                     }
-                                } else if *implicit {
+                                } else if implicit {
                                     // `.p` — connect to the same-named parent net.
                                     // §23.3.2: the implicitly-connected actual is the
                                     // same-named net IN THE PARENT SCOPE — which may
@@ -500,6 +555,31 @@ pub(super) fn inline_instantiation_items(
                                     interface_map,
                                 );
                                 if is_if_port {
+                                    let sibling_ifaces = wildcard_interfaces.get_or_init(|| {
+                                        items.iter()
+                                            .filter_map(|item| match item {
+                                                ModuleItem::ModuleInstantiation(inst)
+                                                    if matches!(definitions.get(&inst.module_name.name), Some(Definition::Interface(_))) => Some(inst),
+                                                _ => None,
+                                            })
+                                            .flat_map(|inst| inst.instances.iter().map(|i| i.name.name.as_str()))
+                                            .collect::<std::collections::HashSet<_>>()
+                                    });
+                                    let mut scope = hi.name.name.rsplit_once('.').map_or("", |(scope, _)| scope);
+                                    let sibling = loop {
+                                        let candidate = if scope.is_empty() {
+                                            name.clone()
+                                        } else {
+                                            format!("{scope}.{name}")
+                                        };
+                                        if sibling_ifaces.contains(candidate.as_str()) {
+                                            break Some(cat2(prefix, &candidate));
+                                        }
+                                        if scope.is_empty() {
+                                            break None;
+                                        }
+                                        scope = scope.rsplit_once('.').map_or("", |(outer, _)| outer);
+                                    };
                                     if !parent_declares_interface(
                                         source_def,
                                         items,
@@ -512,7 +592,7 @@ pub(super) fn inline_instantiation_items(
                                     }
                                     sub_interface_map.insert(
                                         name,
-                                        whole_net_ident_name(&actual).unwrap_or(parent_name),
+                                        sibling.unwrap_or_else(|| whole_net_ident_name(&actual).unwrap_or(parent_name)),
                                     );
                                 } else {
                                     port_map.insert(name, actual);
@@ -600,6 +680,7 @@ pub(super) fn inline_instantiation_items(
                                 expr,
                                 implicit,
                             } if expr.is_some() || *implicit => Some(name.name.as_str()),
+                            PortConnection::NamedIdent { name, .. } => Some(name.name.as_str()),
                             PortConnection::Ordered(Some(_)) => {
                                 ports.get(i).map(|p| p.name.name.as_str())
                             }
@@ -642,6 +723,33 @@ pub(super) fn inline_instantiation_items(
                     }
                 }
 
+                // §23.3.2: a port left out of the connection list is legal
+                // but usually a slip; warn once per (module, port).
+                let omit_kind = match sub_mod {
+                    Definition::Interface(_) => Some("interface"),
+                    Definition::Program(_) => Some("program"),
+                    Definition::Module(_) => Some("module"),
+                    _ => None,
+                };
+                if let Some(omit_kind) = omit_kind
+                    && source_def.name() != crate::MULTI_TOP_WRAPPER
+                {
+                    for name in omitted_ports(sub_mod.ports(), &hi.connections) {
+                        if sub_iface_ports.contains(name) || sub_interface_map.contains_key(name) {
+                            continue;
+                        }
+                        warn_omitted_port(
+                            omit_kind,
+                            sub_mod_name,
+                            name,
+                            &inst_prefix,
+                            hi.span,
+                            elab,
+                            source_def.name(),
+                        );
+                    }
+                }
+
                 // §23.2.2.4: an input port left unconnected (empty ordered
                 // slot `dut(,x)`, named `.i()`, or absent from a short
                 // connection list) that declares a default value is driven by
@@ -676,7 +784,7 @@ pub(super) fn inline_instantiation_items(
                                     ..
                                 })
                             );
-                            port_defaults.push((name.clone(), def.clone(), is_string));
+                            port_defaults.push((name.clone(), def.as_ref().clone(), is_string));
                         } else if let Some(pull1) = pulled {
                             let lit = Expression::new(
                                 ExprKind::Number(NumberLiteral::UnbasedUnsized(if pull1 {
@@ -805,12 +913,12 @@ pub(super) fn inline_instantiation_items(
                                 });
                             }
                             return Some(DataType::TypeReference {
-                                name: TypeName {
+                                name: Box::new(TypeName {
                                     scopes,
                                     name: hier.path[hier.path.len() - 1].name.clone(),
                                     span: v.span,
                                     bound: Default::default(),
-                                },
+                                }),
                                 dimensions: Vec::new(),
                                 type_args: Vec::new(),
                                 span: v.span,
@@ -824,12 +932,12 @@ pub(super) fn inline_instantiation_items(
                     // deeper.
                     if let Some((scopes, leaf)) = member_access_chain_as_scopes(v) {
                         return Some(DataType::TypeReference {
-                            name: TypeName {
+                            name: Box::new(TypeName {
                                 scopes,
                                 name: leaf,
                                 span: v.span,
                                 bound: Default::default(),
-                            },
+                            }),
                             dimensions: Vec::new(),
                             type_args: Vec::new(),
                             span: v.span,
@@ -931,8 +1039,10 @@ pub(super) fn inline_instantiation_items(
                                         {
                                             if assignments.iter().any(|a| a.name.name == name.name)
                                             {
-                                                if is_type_real_resolved(data_type, &elab.typedef_types) {
-                                                    val = Value::from_f64(val.to_f64());
+                                                if let Some(r) =
+                                                    conform_to_real_type(data_type, &elab.typedef_types, &val)
+                                                {
+                                                    val = r;
                                                 } else if matches!(data_type, DataType::Implicit { dimensions, .. } if dimensions.is_empty())
                                                     && val.is_real
                                                 {
@@ -1023,6 +1133,16 @@ pub(super) fn inline_instantiation_items(
                                 if let Some(ParamValue::Expr(v)) = value {
                                     if let Some(FlatSlot::Data(data_type, a)) = flat_slots.get(i) {
                                         let data_type: &DataType = data_type;
+                                        let v = &prebind_bits_of_signals(
+                                            v,
+                                            &elab.signals,
+                                            scoped_eval_params,
+                                            prefix,
+                                            &elab.typedefs,
+                                            &elab.typedef_types,
+                                            &elab.packed_struct_fields,
+                                            &elab.arrays,
+                                        );
                                         // §13.4.3: const-fn calls, as in the
                                         // Named branch.
                                         let subbed_ov;
@@ -1051,8 +1171,10 @@ pub(super) fn inline_instantiation_items(
                                                 val.to_u64().unwrap_or(0)
                                             );
                                         }
-                                        if is_type_real_resolved(data_type, &elab.typedef_types) {
-                                            val = Value::from_f64(val.to_f64());
+                                        if let Some(r) =
+                                            conform_to_real_type(data_type, &elab.typedef_types, &val)
+                                        {
+                                            val = r;
                                         } else if matches!(data_type, DataType::Implicit { dimensions, .. } if dimensions.is_empty())
                                             && val.is_real
                                         {
@@ -1225,8 +1347,23 @@ pub(super) fn inline_instantiation_items(
                         (name, shape, dims, width)
                     })
                     .collect();
+                // §3.12.1, §23.2: the instance's body resolves a bare type
+                // name in its own definition's scope, so the instantiating
+                // module's typedefs and type parameters give way to the outer
+                // ones (`$unit`) for the duration of the instance, beneath the
+                // instance's own bindings installed below. A nested module
+                // (§23.4) sees its enclosing module's types, so it keeps them.
+                // The actuals above were resolved in the instantiating scope.
+                let hidden_parent_typedefs = if matches!(sub_mod, Definition::Module(m)
+                    if m.lexical_parent.is_some())
+                {
+                    Vec::new()
+                } else {
+                    hide_local_typedefs(elab, &parent_scope_types)
+                };
                 let mut type_overrides = Vec::with_capacity(actuals.len());
                 for (tp_name, resolved_dt, dims, w) in actuals {
+                    note_outer_typedef(elab, &tp_name, false);
                     saved_type_binds.push((
                         tp_name.clone(),
                         elab.typedefs.get(&tp_name).copied(),
@@ -1424,8 +1561,15 @@ pub(super) fn inline_instantiation_items(
                                                         };
                                                     let mut val =
                                                         eval_const_expr_val(init, local_map);
-                                                    if is_type_real_resolved(data_type, &elab_ro.typedef_types) {
-                                                        val = Value::from_f64(val.to_f64());
+                                                    // A body typedef is read
+                                                    // from `local_types`.
+                                                    if let Some(r) = conform_to_real_type(
+                                                        bind_local_type(data_type, local_types)
+                                                            .unwrap_or(data_type),
+                                                        &elab_ro.typedef_types,
+                                                        &val,
+                                                    ) {
+                                                        val = r;
                                                     } else if let DataType::Implicit {
                                                         signing,
                                                         dimensions,
@@ -1669,7 +1813,7 @@ pub(super) fn inline_instantiation_items(
                         && fd.name.scopes.is_empty()
                     {
                         elab.functions
-                            .insert_if_absent_with(fd.name.name.name.clone(), || fd.clone());
+                            .insert_if_absent_with(fd.name.name.name.clone(), || fd.as_ref().clone());
                     }
                 }
                 // Incremental — the full-snapshot refresh here was O(N²), see
@@ -1916,15 +2060,19 @@ pub(super) fn inline_instantiation_items(
                                                         )
                                                         .to_dec_string(),
                                                     };
-                                                    let val_v = eval_init_for_target(
+                                                    let real = real_kind_resolved(
+                                                        data_type,
+                                                        &elab.typedef_types,
+                                                    );
+                                                    let mut val_v = eval_init_for_target(
                                                         v,
                                                         &sub_local_params,
                                                         elem_w,
-                                                        is_type_real_resolved(
-                                                            data_type,
-                                                            &elab.typedef_types,
-                                                        ),
+                                                        real.is_some(),
                                                     );
+                                                    if let Some(kind) = real {
+                                                        val_v = conform_to_real_kind(&val_v, kind);
+                                                    }
                                                     let sname =
                                                         format!("{}[{}]", arr_full, key_str);
                                                     signals_insert_traced(
@@ -1938,7 +2086,7 @@ pub(super) fn inline_instantiation_items(
                                                             is_signed: is_type_signed(data_type),
                                                             is_real: false,
                                                             direction: None,
-                                                            value: val_v,
+                                                            value: val_v.into(),
                                                             type_name: None,
                                                         },
                                                     );
@@ -1997,8 +2145,10 @@ pub(super) fn inline_instantiation_items(
                                         init
                                     };
                                     let mut val = eval_const_expr_val(init_eval, &sub_local_params);
-                                    if is_type_real_resolved(data_type, &elab.typedef_types) {
-                                        val = Value::from_f64(val.to_f64());
+                                    if let Some(r) =
+                                        conform_to_real_type(data_type, &elab.typedef_types, &val)
+                                    {
+                                        val = r;
                                     } else if matches!(data_type, DataType::Implicit { dimensions, .. } if dimensions.is_empty())
                                         && val.is_real
                                     {
@@ -2067,6 +2217,13 @@ pub(super) fn inline_instantiation_items(
                                         val = pv;
                                     }
                                     sub_local_params.insert(assign.name.name.clone(), val);
+                                    register_struct_member_constants(
+                                        &mut sub_local_params,
+                                        &assign.name.name,
+                                        data_type,
+                                        &elab.typedefs,
+                                        &elab.typedef_types,
+                                    );
                                 }
                             } else if assign.dimensions.is_empty() {
                                 // §7.2.1: an OVERRIDDEN parameter skips the
@@ -2111,6 +2268,13 @@ pub(super) fn inline_instantiation_items(
                                         scoped_eval_params,
                                         t,
                                     ))
+                                } else if let Some(r) =
+                                    conform_to_real_type(data_type, &elab.typedef_types, cur)
+                                {
+                                    // §6.12: a `shortreal` formal holds the
+                                    // binary32 rounding of a `#(…)` or
+                                    // defparam value.
+                                    Some(r)
                                 } else if let Some(s) = no_range_signing.filter(|_| !cur.is_real) {
                                     let mut v = cur.clone();
                                     v.is_signed = s;
@@ -2121,6 +2285,13 @@ pub(super) fn inline_instantiation_items(
                                 if let Some(v) = conv {
                                     sub_local_params.insert(assign.name.name.clone(), v);
                                 }
+                                register_struct_member_constants(
+                                    &mut sub_local_params,
+                                    &assign.name.name,
+                                    data_type,
+                                    &elab.typedefs,
+                                    &elab.typedef_types,
+                                );
                             }
                         }
                     }
@@ -2175,6 +2346,10 @@ pub(super) fn inline_instantiation_items(
                                 scoped_eval_params,
                                 t,
                             );
+                            sub_local_params.insert(a.name.name.clone(), v);
+                        } else if let Some(v) =
+                            conform_to_real_type(data_type, &elab.typedef_types, cur)
+                        {
                             sub_local_params.insert(a.name.name.clone(), v);
                         } else if let DataType::Implicit {
                             signing: Some(s),
@@ -2506,7 +2681,7 @@ pub(super) fn inline_instantiation_items(
                             is_signed: val.is_signed,
                             is_real: val.is_real,
                             direction: None,
-                            value: val.clone(),
+                            value: val.clone().into(),
                             type_name: None,
                         },
                     );
@@ -2580,8 +2755,12 @@ pub(super) fn inline_instantiation_items(
                 // register the field layout under the SCOPED name so runtime
                 // member selects (`C.a` inside the instance → "c0.C" + field
                 // slice) resolve; without it they read x.
-                let mut struct_member_entries: Vec<(String, Value, Vec<(String, u32, u32)>)> =
-                    Vec::new();
+                let mut struct_member_entries: Vec<(
+                    String,
+                    Value,
+                    Vec<(String, u32, u32)>,
+                    Vec<bool>,
+                )> = Vec::new();
                 for p_decl in
                     sub_mod
                         .params()
@@ -2625,6 +2804,11 @@ pub(super) fn inline_instantiation_items(
                             &elab.typedef_types,
                         ) {
                             if !fields.is_empty() {
+                                let signs = struct_member_signs(
+                                    inlined.as_ref().unwrap_or(data_type),
+                                    &fields,
+                                    &elab.typedef_types,
+                                );
                                 for assign in assignments {
                                     let scoped = cat2(&inst_prefix, &assign.name.name);
                                     // §6.20.2: each member is a constant of
@@ -2643,11 +2827,13 @@ pub(super) fn inline_instantiation_items(
                                             &scoped,
                                             &val,
                                             &fields,
+                                            &signs,
                                         );
                                         struct_member_entries.push((
                                             assign.name.name.clone(),
                                             val,
                                             fields.clone(),
+                                            signs.clone(),
                                         ));
                                     }
                                     elab.packed_struct_fields.insert(scoped, fields.clone());
@@ -2657,7 +2843,7 @@ pub(super) fn inline_instantiation_items(
                         }
                     }
                 }
-                for (name, val, fields) in struct_member_entries {
+                for (name, val, fields, signs) in struct_member_entries {
                     register_struct_param_members(
                         |k, v| {
                             params_insert_traced(&mut sub_merged_params, line!(), k, v);
@@ -2665,8 +2851,10 @@ pub(super) fn inline_instantiation_items(
                         &name,
                         &val,
                         &fields,
+                        &signs,
                     );
                 }
+                let mut inst_flat_cache = FlattenStructCache::default();
 
                 // Bind NON-overridden `parameter type` DEFAULTS as scoped
                 // typedefs, resolving their width against the sub-instance's
@@ -2697,6 +2885,7 @@ pub(super) fn inline_instantiation_items(
                                 Some(&sub_merged_params),
                                 Some(&elab.typedefs),
                             );
+                            note_outer_typedef(elab, &a.name.name, false);
                             saved_type_binds.push((
                                 a.name.name.clone(),
                                 elab.typedefs.get(&a.name.name).copied(),
@@ -2808,11 +2997,13 @@ pub(super) fn inline_instantiation_items(
                                 let fields = if member_wise {
                                     None
                                 } else {
-                                    flatten_struct_fields(
+                                    inst_flat_cache.flatten_cached(
                                         dt,
                                         &sub_merged_params,
+                                        sub_merged_params.len(),
                                         &elab.typedefs,
                                         &elab.typedef_types,
+                                        false,
                                     )
                                 };
                                 if let Some(fields) = fields {
@@ -2874,6 +3065,39 @@ pub(super) fn inline_instantiation_items(
                                 // which is what made this look type-specific.
                                 let resolved_dt =
                                     resolve_typedef_chain(dt, &elab.typedef_types).clone();
+                                // §7.2.2, §7.4.2, §23.3.3.2: the copies need
+                                // the same typed leaves as a body declaration.
+                                // The connection already pairs elements in declared
+                                // order (§7.6, §23.3.3.5). An open implicit input
+                                // net keeps Z (§23.2.2.3, §23.3.3.3).
+                                if member_wise
+                                    && let Some(&[(left, right)]) =
+                                        elab.unpacked_decl_dims.get(&sig_name).map(|d| d.as_slice())
+                                    && matches!(
+                                        port.direction,
+                                        Some(PortDirection::Input | PortDirection::Output)
+                                    )
+                                    && ansi_port_net_type(port).is_none()
+                                    && (port.var_kw
+                                        || port.direction == Some(PortDirection::Output)
+                                        || port_map.contains_key(&port.name.name))
+                                    && let DataType::TypeReference { name, .. } = dt
+                                    && lookup_scoped_type(name, &elab.nettype_resolvers).is_none()
+                                    && (port.dimensions.is_empty()
+                                        || lookup_scoped_type(name, &elab.typedef_unpacked_dims)
+                                            .is_none())
+                                    && let DataType::Struct(s) = &resolved_dt
+                                    && s.kind == StructUnionKind::Struct
+                                    && !has_collection_member(s, elab)
+                                {
+                                    register_struct_array_elements(
+                                        elab,
+                                        &sig_name,
+                                        dt,
+                                        left.min(right),
+                                        left.max(right),
+                                    );
+                                }
                                 if matches!(
                                     resolved_dt,
                                     DataType::Simple { kind: SimpleType::String, .. }
@@ -3054,7 +3278,7 @@ pub(super) fn inline_instantiation_items(
                                                 is_real,
                                                 ansi_port_net_type(port),
                                             )
-                                        }),
+                                        }).into(),
                                         type_name: port
                                             .data_type
                                             .as_ref()
@@ -3103,6 +3327,14 @@ pub(super) fn inline_instantiation_items(
                 iprof_since("ck4_before_loopB", __th);
                 for sub_item in &prepared_sub.effective_items {
                     if let ModuleItem::TypedefDeclaration(td) = sub_item {
+                        if !td.forward {
+                            check_hard_packed_union_widths_with_params(
+                                &td.data_type,
+                                &sub_merged_params,
+                                elab,
+                                td.span,
+                            )?;
+                        }
                         if let DataType::Enum(et) = &td.data_type {
                             let base_width = et
                                 .base_type
@@ -3170,7 +3402,7 @@ pub(super) fn inline_instantiation_items(
                                             width: base_width,
                                             is_signed: false,
                                             direction: None,
-                                            value: v,
+                                            value: v.into(),
                                             type_name: None,
                                             is_real: false,
                                         },
@@ -3204,7 +3436,7 @@ pub(super) fn inline_instantiation_items(
                                         width: base_width,
                                         is_signed: false,
                                         direction: None,
-                                        value: sv,
+                                        value: sv.into(),
                                         type_name: None,
                                         is_real: false,
                                     },
@@ -3219,6 +3451,7 @@ pub(super) fn inline_instantiation_items(
                                 .entry(td.name.name.clone())
                                 .or_insert(inst_members);
                             // Prior-or-keep restore — see the non-enum twin below.
+                            note_outer_typedef(elab, &td.name.name, false);
                             saved_type_binds.push((
                                 td.name.name.clone(),
                                 elab.typedefs.get(&td.name.name).copied(),
@@ -3287,6 +3520,7 @@ pub(super) fn inline_instantiation_items(
                             // own member writes through the FIRST instance's
                             // baked layout — 39-bit field offsets in a 68-bit
                             // struct, order-dependent on instance order.
+                            note_outer_typedef(elab, &td.name.name, false);
                             saved_type_binds.push((
                                 td.name.name.clone(),
                                 elab.typedefs.get(&td.name.name).copied(),
@@ -3597,7 +3831,7 @@ pub(super) fn inline_instantiation_items(
                                             width,
                                             port_is_real,
                                             port_decl_net_type(pd),
-                                        ),
+                                        ).into(),
                                         is_real: port_is_real,
                                         type_name: scope_local_type_name(
                                             get_type_name(&pd.data_type),
@@ -3779,20 +4013,37 @@ pub(super) fn inline_instantiation_items(
                                         sub_mod.name(),
                                     ),
                                 );
-                                if matches!(resolve_typedef_chain(&nd.data_type, &elab.typedef_types),
-                                    DataType::Struct(su) if su.packed)
-                                    && let Some(fields) = flatten_struct_fields(
-                                    &nd.data_type, &sub_merged_params,
-                                    &elab.typedefs, &elab.typedef_types,
-                                ) {
-                                    if !fields.is_empty() {
-                                        let element_width = fields.iter().map(|(_, o, w)| o + w).max().unwrap_or(0);
-                                        if element_width > 0 && width > element_width && width % element_width == 0 {
-                                            elab.packed_signal_elem_widths.insert(sig_name.clone(), element_width);
-                                        }
-                                        tls_register_struct_layout(&sig_name, &fields);
-                                        elab.packed_struct_fields.insert(sig_name.clone(), fields);
+                                let is_packed_struct = matches!(
+                                    resolve_typedef_chain(&nd.data_type, &elab.typedef_types),
+                                    DataType::Struct(su) if su.packed
+                                );
+                                let packed_fields = if is_packed_struct {
+                                    inst_flat_cache.flatten_cached(
+                                        &nd.data_type,
+                                        &sub_merged_params,
+                                        sub_merged_params.len(),
+                                        &elab.typedefs,
+                                        &elab.typedef_types,
+                                        false,
+                                    )
+                                } else {
+                                    None
+                                };
+                                if let Some(ref fields) = packed_fields
+                                    && !fields.is_empty()
+                                {
+                                    let element_width =
+                                        fields.iter().map(|(_, o, w)| o + w).max().unwrap_or(0);
+                                    if element_width > 0
+                                        && width > element_width
+                                        && width % element_width == 0
+                                    {
+                                        elab.packed_signal_elem_widths
+                                            .insert(sig_name.clone(), element_width);
                                     }
+                                    tls_register_struct_layout(&sig_name, fields);
+                                    elab.packed_struct_fields
+                                        .insert(sig_name.clone(), fields.clone());
                                 }
                                 let net_is_real =
                                     is_type_real_resolved(&nd.data_type, &elab.typedef_types);
@@ -3805,20 +4056,8 @@ pub(super) fn inline_instantiation_items(
                                 // §7.2.1, §6.7.1: a packed-struct NET's declared
                                 // type and field layout, as the top-level net
                                 // arm and this instance's variable and port arms
-                                // register them. Without the layout a member
-                                // read (`n.a`) did not resolve to the net's
-                                // bits, so a reader was never woken by the net
-                                // and kept a stale value; the same declaration
-                                // in the top module worked.
-                                if let DataType::Struct(su) =
-                                    resolve_typedef_chain(&nd.data_type, &elab.typedef_types)
-                                    && su.packed
-                                    && let Some(fields) = flatten_struct_fields(
-                                        &nd.data_type,
-                                        &sub_merged_params,
-                                        &elab.typedefs,
-                                        &elab.typedef_types,
-                                    )
+                                // register them.
+                                if let Some(fields) = packed_fields
                                     && !fields.is_empty()
                                 {
                                     elab.var_decl_types.insert(
@@ -3854,7 +4093,7 @@ pub(super) fn inline_instantiation_items(
                                         // twin (§6.6.7).
                                         is_real: net_is_real,
                                         direction: None,
-                                        value: init_value,
+                                        value: init_value.into(),
                                         type_name: scope_local_type_name(
                                             get_type_name(&nd.data_type),
                                             &sub_typedef_names_all,
@@ -3939,7 +4178,7 @@ pub(super) fn inline_instantiation_items(
                                             is_signed: false,
                                             is_real: false,
                                             direction: None,
-                                            value: v,
+                                            value: v.into(),
                                             type_name: None,
                                         },
                                     );
@@ -4399,7 +4638,7 @@ pub(super) fn inline_instantiation_items(
                                             width,
                                             decl_is_real,
                                             None,
-                                        );
+                                        ).into();
                                     }
                                     if is_type_two_state_resolved(
                                         &dd.data_type,
@@ -4466,26 +4705,115 @@ pub(super) fn inline_instantiation_items(
                                         }
                                     }
                                 }
+                                let dyn_outer_fixed_tail = effective_decl_dims.len() >= 2
+                                    && effective_decl_dims.first().is_some_and(|d| {
+                                        matches!(
+                                            d,
+                                            UnpackedDimension::Unsized(_)
+                                                | UnpackedDimension::Queue { .. }
+                                        )
+                                    })
+                                    && effective_decl_dims[1..].iter().all(|d| {
+                                        matches!(
+                                            d,
+                                            UnpackedDimension::Range { .. }
+                                                | UnpackedDimension::Expression { .. }
+                                        )
+                                    });
                                 match effective_decl_dims.first() {
                                     Some(UnpackedDimension::Unsized(_))
                                     | Some(UnpackedDimension::Queue { .. }) => {
                                         elab.dynamic_arrays.insert(sig_name.clone());
+                                        if let Some(UnpackedDimension::Queue {
+                                            max_size, ..
+                                        }) = effective_decl_dims.first()
+                                        {
+                                            elab.queue_vars.insert(sig_name.clone());
+                                            if let Some(ms) = max_size
+                                                && let Some(n) = const_eval_i64_with_params(
+                                                    ms,
+                                                    Some(&sub_merged_params),
+                                                )
+                                                .filter(|n| *n >= 0)
+                                            {
+                                                elab.queue_max_sizes
+                                                    .insert(sig_name.clone(), (n + 1) as u32);
+                                            }
+                                        }
+                                        let dt_for_type = instance_decl_type(
+                                            &mut cache.decl_types,
+                                            &dd.data_type,
+                                            &sub_typedef_names_all,
+                                            &inst_prefix,
+                                            sub_mod.name(),
+                                        );
+                                        if is_type_two_state_resolved(
+                                            &dt_for_type,
+                                            &elab.typedef_types,
+                                        ) || is_type_two_state_resolved(
+                                            &dd.data_type,
+                                            &elab.typedef_types,
+                                        ) {
+                                            elab.two_state_signals.insert(sig_name.clone());
+                                        }
+                                        if let DataType::TypeReference { name: tn, .. } =
+                                            &dd.data_type
+                                        {
+                                            elab.array_elem_class
+                                                .insert(sig_name.clone(), tn.name.name.clone());
+                                        }
                                         // The ELEMENT type, under the scoped
                                         // name — without it a queue of unpacked
                                         // structs inside an instance evaluated
                                         // `push_back(item)` as one packed value
                                         // (always x) instead of copying member
                                         // signals, so the queue filled with x.
-                                        elab.var_decl_types.insert_shared(
-                                            sig_name.clone(),
-                                            instance_decl_type(
-                                                &mut cache.decl_types,
-                                                &dd.data_type,
-                                                &sub_typedef_names_all,
-                                                &inst_prefix,
-                                                sub_mod.name(),
-                                            ),
-                                        );
+                                        elab.var_decl_types
+                                            .insert_shared(sig_name.clone(), dt_for_type);
+                                        if dyn_outer_fixed_tail {
+                                            let inner: Option<Vec<(i64, i64)>> =
+                                                effective_decl_dims[1..]
+                                                    .iter()
+                                                    .map(|d| {
+                                                        extract_array_range(
+                                                            std::slice::from_ref(d),
+                                                            &sub_merged_params,
+                                                        )
+                                                    })
+                                                    .collect();
+                                            if let Some(inner) = inner.filter(|sh| {
+                                                sh.iter()
+                                                    .all(|&(lo, hi)| hi >= lo && hi - lo < 4096)
+                                            }) {
+                                                if let Some(dd_inner) = declared_unpacked_dims(
+                                                    &effective_decl_dims[1..],
+                                                    &sub_merged_params,
+                                                ) {
+                                                    let mut all = vec![(0i64, 63i64)];
+                                                    all.extend(dd_inner);
+                                                    elab.unpacked_decl_dims
+                                                        .insert(sig_name.clone(), all);
+                                                }
+                                                if inner.len() == 1 {
+                                                    elab.arrays_2d.insert(
+                                                        sig_name.clone(),
+                                                        ((0, 63), inner[0], width),
+                                                    );
+                                                } else {
+                                                    let mut shape = vec![(0i64, 63i64)];
+                                                    shape.extend(inner.iter().copied());
+                                                    elab.arrays_nd
+                                                        .insert(sig_name.clone(), (shape, width));
+                                                }
+                                                if let Some(init_expr) = &decl.init {
+                                                    deferred_decl_inits.push((
+                                                        sig_name.clone(),
+                                                        init_expr.as_ref().clone(),
+                                                    ));
+                                                }
+                                                continue;
+                                            }
+                                        }
                                     }
                                     Some(UnpackedDimension::Associative {
                                         data_type: kdt, ..
@@ -4500,6 +4828,11 @@ pub(super) fn inline_instantiation_items(
                                             )
                                         });
                                         elab.associative_arrays.insert(sig_name.clone(), is_str);
+                                        register_assoc_key_kind_meta(
+                                            elab,
+                                            &sig_name,
+                                            kdt.as_deref(),
+                                        );
                                         // §10.7: the element width, under the SCOPED name — the runtime
                                         // looks it up by resolved signal name, and a bare leaf would
                                         // collide with a same-named array in another module.
@@ -4613,18 +4946,76 @@ pub(super) fn inline_instantiation_items(
                                                     })),
                                                     _ => None,
                                                 };
-                                                let assoc_key_info = match qd {
+                                                let (assoc_kdt, assoc_key_info) = match qd {
                                                     UnpackedDimension::Associative {
                                                         data_type,
                                                         ..
-                                                    } => assoc_key_type_info(
+                                                    } => (
                                                         data_type.as_deref(),
-                                                        &sub_merged_params,
-                                                        &elab.typedefs,
-                                                        &elab.typedef_types,
+                                                        assoc_key_type_info(
+                                                            data_type.as_deref(),
+                                                            &sub_merged_params,
+                                                            &elab.typedefs,
+                                                            &elab.typedef_types,
+                                                        ),
                                                     ),
-                                                    _ => (None, None),
+                                                    _ => (None, (None, None)),
                                                 };
+                                                let is_queue = matches!(
+                                                    qd,
+                                                    UnpackedDimension::Queue { .. }
+                                                );
+                                                let tail = &effective_decl_dims[split + 1..];
+                                                let tail_shape: Option<Vec<(i64, i64)>> =
+                                                    (!tail.is_empty()
+                                                        && assoc_key.is_none()
+                                                        && tail.iter().all(|d| {
+                                                            matches!(
+                                                                d,
+                                                                UnpackedDimension::Range { .. }
+                                                                    | UnpackedDimension::Expression { .. }
+                                                            )
+                                                        }))
+                                                    .then(|| {
+                                                        tail.iter()
+                                                            .map(|d| {
+                                                                extract_array_range(
+                                                                    std::slice::from_ref(d),
+                                                                    &sub_merged_params,
+                                                                )
+                                                            })
+                                                            .collect::<Option<Vec<_>>>()
+                                                    })
+                                                    .flatten()
+                                                    .filter(|sh| {
+                                                        sh.iter().all(|&(lo, hi)| {
+                                                            hi >= lo && hi - lo < 4096
+                                                        })
+                                                    });
+                                                let tail_decl = tail_shape.as_ref().and_then(|_| {
+                                                    declared_unpacked_dims(
+                                                        tail,
+                                                        &sub_merged_params,
+                                                    )
+                                                });
+                                                let shared_dt = instance_decl_type(
+                                                    &mut cache.decl_types,
+                                                    &dd.data_type,
+                                                    &sub_typedef_names_all,
+                                                    &inst_prefix,
+                                                    sub_mod.name(),
+                                                );
+                                                let is_two_state = is_type_two_state_resolved(
+                                                    &shared_dt,
+                                                    &elab.typedef_types,
+                                                ) || is_type_two_state_resolved(
+                                                    &dd.data_type,
+                                                    &elab.typedef_types,
+                                                );
+                                                if is_two_state {
+                                                    elab.two_state_signals
+                                                        .insert(sig_name.clone());
+                                                }
                                                 for suffix in index_tuples(&shape) {
                                                     let en = format!("{}{}", sig_name, suffix);
                                                     if let Some(is_str) = assoc_key {
@@ -4633,28 +5024,63 @@ pub(super) fn inline_instantiation_items(
                                                         register_assoc_element_key_type(
                                                             elab,
                                                             en,
+                                                            assoc_kdt,
                                                             is_str,
                                                             width,
                                                             &assoc_key_info,
                                                         );
                                                         continue;
                                                     }
+                                                    if is_two_state {
+                                                        elab.two_state_signals.insert(en.clone());
+                                                    }
                                                     elab.dynamic_arrays.insert(en.clone());
+                                                    if is_queue {
+                                                        elab.queue_vars.insert(en.clone());
+                                                    }
                                                     if let Some(m) = qmax {
                                                         elab.queue_max_sizes.insert(en.clone(), m);
                                                     }
-                                                    elab.arrays.insert(en, (0, 63, width));
+                                                    if let Some(inner) = &tail_shape {
+                                                        if let Some(td) = &tail_decl {
+                                                            let mut all = vec![(0i64, 63i64)];
+                                                            all.extend(td.iter().copied());
+                                                            elab.unpacked_decl_dims
+                                                                .insert(en.clone(), all);
+                                                        }
+                                                        if inner.len() == 1 {
+                                                            elab.arrays_2d.insert(
+                                                                en.clone(),
+                                                                ((0, 63), inner[0], width),
+                                                            );
+                                                        } else {
+                                                            let mut full = vec![(0i64, 63i64)];
+                                                            full.extend(inner.iter().copied());
+                                                            elab.arrays_nd
+                                                                .insert(en.clone(), (full, width));
+                                                        }
+                                                        elab.var_decl_types.insert_shared(
+                                                            en.clone(),
+                                                            std::rc::Rc::clone(&shared_dt),
+                                                        );
+                                                        if let DataType::TypeReference {
+                                                            name: tn,
+                                                            ..
+                                                        } = &dd.data_type
+                                                        {
+                                                            elab.array_elem_class
+                                                                .insert(en, tn.name.name.clone());
+                                                        }
+                                                    } else {
+                                                        elab.var_decl_types.insert_shared(
+                                                            en.clone(),
+                                                            std::rc::Rc::clone(&shared_dt),
+                                                        );
+                                                        elab.arrays.insert(en, (0, 63, width));
+                                                    }
                                                 }
-                                                elab.var_decl_types.insert_shared(
-                                                    sig_name.clone(),
-                                                    instance_decl_type(
-                                                        &mut cache.decl_types,
-                                                        &dd.data_type,
-                                                        &sub_typedef_names_all,
-                                                        &inst_prefix,
-                                                        sub_mod.name(),
-                                                    ),
-                                                );
+                                                elab.var_decl_types
+                                                    .insert_shared(sig_name.clone(), shared_dt);
                                                 continue;
                                             }
                                         }
@@ -4681,12 +5107,26 @@ pub(super) fn inline_instantiation_items(
                                     )
                                     .filter(|sh| sh.len() > 1)
                                     {
+                                        let dt_for_type = instance_decl_type(
+                                            &mut cache.decl_types,
+                                            &dd.data_type,
+                                            &sub_typedef_names_all,
+                                            &inst_prefix,
+                                            sub_mod.name(),
+                                        );
+                                        let two_state = is_type_two_state_resolved(
+                                            &dt_for_type,
+                                            &elab.typedef_types,
+                                        ) || is_type_two_state_resolved(
+                                            &dd.data_type,
+                                            &elab.typedef_types,
+                                        );
                                         register_fixed_unpacked_array(
                                             elab,
                                             &sig_name,
                                             &shape,
                                             width,
-                                            is_type_two_state(&dd.data_type),
+                                            two_state,
                                         );
                                         // Same §7.6 order as the 1-D instance path.
                                         // `register_fixed_unpacked_array` records the
@@ -4703,16 +5143,8 @@ pub(super) fn inline_instantiation_items(
                                             elab.unpacked_decl_dims
                                                 .insert(sig_name.clone(), declared);
                                         }
-                                        elab.var_decl_types.insert_shared(
-                                            sig_name.clone(),
-                                            instance_decl_type(
-                                                &mut cache.decl_types,
-                                                &dd.data_type,
-                                                &sub_typedef_names_all,
-                                                &inst_prefix,
-                                                sub_mod.name(),
-                                            ),
-                                        );
+                                        elab.var_decl_types
+                                            .insert_shared(sig_name.clone(), dt_for_type);
                                         // §6.8: its initializer is deferred like every
                                         // other instance declaration's (one whole-pattern
                                         // assignment, rewritten into the instance scope).
@@ -4800,17 +5232,14 @@ pub(super) fn inline_instantiation_items(
                                         if !su.packed
                                             && !(matches!(su.kind, StructUnionKind::Union)
                                                 && !su.tagged)
-                                            && hi >= lo
-                                            && (hi - lo) < 4096
                                         {
-                                            for i in lo..=hi {
-                                                let ebase = format!("{}[{}]", sig_name, i);
-                                                register_unpacked_aggregate(
-                                                    elab,
-                                                    &ebase,
-                                                    &dd.data_type,
-                                                );
-                                            }
+                                            register_struct_array_elements(
+                                                elab,
+                                                &sig_name,
+                                                &dd.data_type,
+                                                lo,
+                                                hi,
+                                            );
                                         }
                                     }
                                     if is_type_two_state_resolved(
@@ -5007,7 +5436,7 @@ pub(super) fn inline_instantiation_items(
                                                     v.is_signed = is_signed;
                                                 }
                                                 v
-                                            },
+.into()                                            },
                                             is_real: is_type_real_resolved(
                                                 &dd.data_type,
                                                 &elab.typedef_types,
@@ -5025,6 +5454,12 @@ pub(super) fn inline_instantiation_items(
                         _ => {}
                     }
                 }
+
+                // §23.3.2: the connections below read the instantiating
+                // scope's types (an actual's declared type); the instance's
+                // own view is reinstalled after them.
+                let shown_parent_typedefs =
+                    show_local_typedefs(elab, &hidden_parent_typedefs, &sub_typedef_names_all);
 
                 // §10.11: an `alias` statement in the child's body names ONE
                 // physical net. The operands are the child's OWN port and net
@@ -5118,7 +5553,7 @@ pub(super) fn inline_instantiation_items(
                                         if let Some(asig) = elab.signals.get_mut(&an) {
                                             asig.width = fw;
                                             asig.type_name = ftn;
-                                            asig.value = Value::all_z(fw);
+                                            asig.value = Value::all_z(fw).into();
                                         }
                                         elab.var_decl_types.insert(an.clone(), dt.clone());
                                         for i in lo..=hi {
@@ -5139,9 +5574,9 @@ pub(super) fn inline_instantiation_items(
                                             }
                                             asig.value = if freal {
                                                 Value::from_f64(0.0)
-                                            } else {
+.into()                                            } else {
                                                 Value::all_z(fw)
-                                            };
+.into()                                            };
                                         }
                                     }
                                     // §6.6.8: the interconnect ARRAY's
@@ -5212,9 +5647,9 @@ pub(super) fn inline_instantiation_items(
                                 dst.is_signed = src.is_signed;
                                 dst.type_name = src.type_name.clone();
                                 if dst.is_real {
-                                    dst.value = Value::from_f64(0.0);
+                                    dst.value = Value::from_f64(0.0).into();
                                 } else {
-                                    dst.value = Value::zero(src.width.max(1));
+                                    dst.value = Value::zero(src.width.max(1)).into();
                                 }
                             }
                         }
@@ -5255,13 +5690,13 @@ pub(super) fn inline_instantiation_items(
                         for (sub_expr, parent_elem) in pairs {
                             match prepared_sub.port_directions.get(port_name) {
                                 Some(PortDirection::Input) | Some(PortDirection::Inout) => {
-                                    elab.continuous_assigns.push(ContinuousAssignment {
-                                        lhs: sub_expr,
-                                        rhs: parent_elem,
-                                        delay: 0,
-                                        rhs_parent_scoped: true,
-                                        extras: None,
-                                    });
+                                    elab.continuous_assigns.push(
+                                        ContinuousAssignment::plain_scoped(
+                                            sub_expr,
+                                            parent_elem,
+                                            true,
+                                        ),
+                                    );
                                 }
                                 Some(PortDirection::Output) => {
                                     elab.continuous_assigns.push(ContinuousAssignment::plain(
@@ -5383,7 +5818,7 @@ pub(super) fn inline_instantiation_items(
                     {
                         elab.net_delays.remove(&sub_sig_name);
                     }
-                    let sub_expr = make_ident_expr(&sub_sig_name);
+                    let plain_parent = ContinuousAssignment::plain_ident_name(parent_expr);
                     match prepared_sub.port_directions.get(port_name) {
                         Some(PortDirection::Input) | Some(PortDirection::Inout) => {
                             // §23.3.3.6: a port connection is an implicit
@@ -5405,37 +5840,23 @@ pub(super) fn inline_instantiation_items(
                                 prepared_sub.port_directions.get(port_name),
                                 Some(PortDirection::Inout)
                             );
-                            let mut rhs = parent_expr.clone();
-                            let fw = elab
-                                .signals
-                                .get(&sub_sig_name)
-                                .map(|s| s.width)
-                                .unwrap_or(0);
-                            let is_real_port = elab
-                                .signals
-                                .get(&sub_sig_name)
-                                .map(|s| s.is_real)
-                                .unwrap_or(false);
-                            if is_inout && !is_real_port && fw > 0 {
-                                if let Some(aw) = port_conn_width(parent_expr, elab) {
-                                    if aw > 0 && aw < fw {
-                                        let span = parent_expr.span;
-                                        let zfill = Expression::new(
-                                            ExprKind::Number(
-                                                crate::ast::expr::NumberLiteral::Integer {
-                                                    size: Some(fw - aw),
-                                                    signed: false,
-                                                    base: crate::ast::expr::NumberBase::Binary,
-                                                    value: "z".to_string(),
-                                                    cached_val: crate::ast::cache::LiteralCache::new(None),
-                                                },
-                                            ),
-                                            span,
-                                        );
-                                        rhs = Expression::new(
-                                            ExprKind::Concatenation(vec![zfill, rhs]),
-                                            span,
-                                        );
+                            let mut zfill_width: Option<u32> = None;
+                            if is_inout {
+                                let fw = elab
+                                    .signals
+                                    .get(&sub_sig_name)
+                                    .map(|s| s.width)
+                                    .unwrap_or(0);
+                                let is_real_port = elab
+                                    .signals
+                                    .get(&sub_sig_name)
+                                    .map(|s| s.is_real)
+                                    .unwrap_or(false);
+                                if !is_real_port && fw > 0 {
+                                    if let Some(aw) = port_conn_width(parent_expr, elab) {
+                                        if aw > 0 && aw < fw {
+                                            zfill_width = Some(fw - aw);
+                                        }
                                     }
                                 }
                             }
@@ -5443,28 +5864,71 @@ pub(super) fn inline_instantiation_items(
                                 input_connects
                                     .push((port_name.clone(), elab.continuous_assigns.len()));
                             }
-                            elab.continuous_assigns.push(ContinuousAssignment {
-                                lhs: sub_expr,
-                                rhs,
-                                delay: 0,
-                                rhs_parent_scoped: true,
-                                extras: None,
-                            });
+                            if zfill_width.is_none()
+                                && let Some(parent_name) = plain_parent
+                            {
+                                elab.continuous_assigns.push(ContinuousAssignment::plain_link(
+                                    sub_sig_name.as_str(),
+                                    parent_name,
+                                    true,
+                                ));
+                            } else {
+                                let sub_expr = make_ident_expr(&sub_sig_name);
+                                let mut rhs = parent_expr.clone();
+                                if let Some(zw) = zfill_width {
+                                    let span = parent_expr.span;
+                                    let zfill = Expression::new(
+                                        ExprKind::Number(
+                                            crate::ast::expr::NumberLiteral::Integer {
+                                                size: Some(zw),
+                                                signed: false,
+                                                base: crate::ast::expr::NumberBase::Binary,
+                                                value: "z".to_string(),
+                                                cached_val: crate::ast::cache::LiteralCache::new(
+                                                    None,
+                                                ),
+                                            },
+                                        ),
+                                        span,
+                                    );
+                                    rhs = Expression::new(
+                                        ExprKind::Concatenation(vec![zfill, rhs]),
+                                        span,
+                                    );
+                                }
+                                elab.continuous_assigns.push(ContinuousAssignment::plain_scoped(
+                                    sub_expr, rhs, true,
+                                ));
+                            }
                         }
                         Some(PortDirection::Output) => {
-                            elab.continuous_assigns.push(ContinuousAssignment::plain(
-                                parent_expr.clone(),
-                                sub_expr,
-                            ));
+                            if let Some(parent_name) = plain_parent {
+                                elab.continuous_assigns.push(ContinuousAssignment::plain_link(
+                                    parent_name,
+                                    sub_sig_name.as_str(),
+                                    false,
+                                ));
+                            } else {
+                                elab.continuous_assigns.push(ContinuousAssignment::plain(
+                                    parent_expr.clone(),
+                                    make_ident_expr(&sub_sig_name),
+                                ));
+                            }
                         }
                         _ => {
-                            elab.continuous_assigns.push(ContinuousAssignment {
-                                lhs: sub_expr,
-                                rhs: parent_expr.clone(),
-                                delay: 0,
-                                rhs_parent_scoped: true,
-                                extras: None,
-                            });
+                            if let Some(parent_name) = plain_parent {
+                                elab.continuous_assigns.push(ContinuousAssignment::plain_link(
+                                    sub_sig_name.as_str(),
+                                    parent_name,
+                                    true,
+                                ));
+                            } else {
+                                elab.continuous_assigns.push(ContinuousAssignment::plain_scoped(
+                                    make_ident_expr(&sub_sig_name),
+                                    parent_expr.clone(),
+                                    true,
+                                ));
+                            }
                         }
                     }
                 }
@@ -5733,14 +6197,10 @@ pub(super) fn inline_instantiation_items(
                     // read went x while the whole-port read stayed right —
                     // the same conversion block worked when the parent net
                     // happened to be struct-typed. Keep the formal's signal
-                    // unless the actual is a whole net carrying a layout.
-                    // Only for a PLAIN struct formal (an array-of-structs
-                    // formal carries element widths and takes the packed
-                    // element path, where substitution is right), and only
-                    // when the actual's ROOT net carries no layout at all —
-                    // an element/part select of a struct array keeps its
-                    // parent's layout through the select and substitutes
-                    // fine; a flat vector or a concat does not.
+                    // unless the actual carries the same member layout.
+                    // A selected struct array element keeps its parent's field
+                    // layout. A selected packed vector has element widths
+                    // but no field names (#1645).
                     let formal_key = cat2(&inst_prefix, &pname);
                     if is_input
                         && elab.packed_struct_fields.contains_key(&formal_key)
@@ -5755,11 +6215,9 @@ pub(super) fn inline_instantiation_items(
                                 _ => break,
                             }
                         }
-                        let root_has_layout = whole_net_ident_name(root).is_some_and(|n| {
-                            elab.packed_struct_fields.contains_key(&n)
-                                || elab.packed_signal_elem_widths.contains_key(&n)
-                        });
-                        if !root_has_layout {
+                        let actual_layout = whole_net_ident_name(root)
+                            .and_then(|n| elab.packed_struct_fields.get(&n));
+                        if actual_layout != elab.packed_struct_fields.get(&formal_key) {
                             no_subst_ports.insert(pname.clone());
                         }
                     }
@@ -5925,19 +6383,20 @@ pub(super) fn inline_instantiation_items(
                                 )
                             ) && !elab.checker_decls.contains_key(name)
                         };
-                        let bind_blocks_elision = match bind_state.as_deref_mut() {
-                            Some(bs)
-                                if bs.filter.has_non_plain_bind
-                                    && bs.filter.matches(
-                                        inst_prefix.trim_end_matches('.'),
-                                        sub_mod_name,
-                                    ) =>
-                            {
-                                bs.kept_bound_ports = true;
-                                true
-                            }
-                            _ => false,
-                        };
+                        let bind_blocks_elision = cache.unit_module_binds.contains_key(sub_mod_name)
+                            || match bind_state.as_deref_mut() {
+                                Some(bs)
+                                    if bs.filter.has_non_plain_bind
+                                        && bs.filter.matches(
+                                            inst_prefix.trim_end_matches('.'),
+                                            sub_mod_name,
+                                        ) =>
+                                {
+                                    bs.kept_bound_ports = true;
+                                    true
+                                }
+                                _ => false,
+                            };
                         if !bind_blocks_elision
                             && !port_elision_blocked_by_items(
                                 &prepared_sub.effective_items,
@@ -5970,10 +6429,10 @@ pub(super) fn inline_instantiation_items(
                                         pname,
                                     )
                                     && elab.continuous_assigns.get(*idx).is_some_and(|ca| {
-                                        ca.delay == 0
+                                        ca.delay() == 0
                                             && ca.delay_fall().is_none()
                                             && ca.delay_off().is_none()
-                                            && ident_flat_name(&ca.lhs).as_deref()
+                                            && ca.lhs_ident_name().as_deref()
                                                 == Some(formal.as_str())
                                     });
                                 if elidable {
@@ -6014,6 +6473,7 @@ pub(super) fn inline_instantiation_items(
                 // the duplicated port-map entries (on c910: ~10.8M -> ~1.2M),
                 // the dominant elaboration memory cost. `local_names` was already
                 // Rc-shared across sibling instances.
+                restore_local_typedefs(elab, shown_parent_typedefs);
                 // Per-instance type-parameter bindings for statement
                 // substitution — see `RewriteCtx::type_binds`.
                 let mut pend_type_binds: HashMap<String, DataType> = HashMap::default();
@@ -6040,6 +6500,26 @@ pub(super) fn inline_instantiation_items(
                                 lsdd_data_type(&mut resolved, &sub_merged_params);
                                 pend_type_binds.insert(a.name.name.clone(), resolved);
                             }
+                        }
+                    }
+                }
+                // §3.12.1, §23.2: a name the top module's own type shadows
+                // names the outer (`$unit`) type in this instance's
+                // statements too, which are resolved after inlining against
+                // the bare tables that keep the top module's entry. A nested
+                // module (§23.4) sees the top module's type, and a package
+                // import may supply the name, so neither is bound here.
+                if !matches!(sub_mod, Definition::Module(m) if m.lexical_parent.is_some())
+                    && !prepared_sub
+                        .effective_items
+                        .iter()
+                        .any(|it| matches!(it, ModuleItem::ImportDeclaration(_)))
+                {
+                    for (name, dt) in top_shadowed_outer_types() {
+                        if !sub_typedef_names_all.contains(&name)
+                            && definition_mentions(&sub_mod, &name)
+                        {
+                            pend_type_binds.entry(name).or_insert(dt);
                         }
                     }
                 }
@@ -6138,17 +6618,18 @@ pub(super) fn inline_instantiation_items(
                 // §6.6.7, §10.3.1: a nettype net's initializer drives the net
                 // like a net declaration assignment, in the instance's scope.
                 for (name, init_expr) in nettype_decl_inits.drain(..) {
-                    elab.pending_cont_assign.push(PendingContAssign {
-                        lhs_source: std::rc::Rc::new(make_ident_expr(&name)),
-                        lhs_is_net_initializer: true,
-                        origin_span: Some(init_expr.span),
-                        rhs_source: std::rc::Rc::new(init_expr),
-                        ctx: std::rc::Rc::clone(&pend_ctx),
-                        strength: None,
-                        delay_source: None,
-                        delay_fall_source: None,
-                        delay_off_source: None,
-                    });
+                    let span = init_expr.span;
+                    elab.pending_cont_assign.push(PendingContAssign::new(
+                        std::rc::Rc::new(make_ident_expr(&name)),
+                        true,
+                        std::rc::Rc::new(init_expr),
+                        std::rc::Rc::clone(&pend_ctx),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(span),
+                    ));
                 }
 
                 crate::oom_trace::checkpoint(
@@ -6227,7 +6708,7 @@ pub(super) fn inline_instantiation_items(
                 // §13.3/#721: only callable signatures need these literal
                 // expressions. Empty instances must not copy every ancestor's
                 // parameters into another retained map at each hierarchy level.
-                let param_expr_map: HashMap<String, Expression> = if prepared_sub.has_subroutines {
+                let mut param_expr_map: HashMap<String, Expression> = if prepared_sub.has_subroutines {
                     sub_merged_params
                         .iter()
                         .filter_map(|(k, v)| {
@@ -6257,6 +6738,14 @@ pub(super) fn inline_instantiation_items(
                 } else {
                     HashMap::default()
                 };
+                let member_replacements: Vec<_> = param_expr_map
+                    .iter()
+                    .filter(|(name, _)| name.contains('.'))
+                    .map(|(name, expr)| {
+                        (format!("{}{name}", expr_rewrite::PARAM_MEMBER_KEY_PREFIX), expr.clone())
+                    })
+                    .collect();
+                param_expr_map.extend(member_replacements);
                 let no_local: std::collections::HashSet<String> =
                     std::collections::HashSet::default();
                 let no_iface: HashMap<String, String> = HashMap::default();
@@ -6338,7 +6827,7 @@ pub(super) fn inline_instantiation_items(
                     .effective_items
                     .iter()
                     .filter_map(|item| match item {
-                        ModuleItem::ClassDeclaration(c) => Some(c),
+                        ModuleItem::ClassDeclaration(c) => Some(c.as_ref()),
                         _ => None,
                     })
                     .collect();
@@ -6348,7 +6837,7 @@ pub(super) fn inline_instantiation_items(
                     .zip(prepared_sub.body_sources.iter())
                 {
                     if let ModuleItem::FunctionDeclaration(fd) = sub_item {
-                        let mut new_fd = fd.clone();
+                        let mut new_fd = fd.as_ref().clone();
                         new_fd.name.name.name = cat2(&inst_prefix, &fd.name.name.name);
                         // Return-type width can also use a module parameter.
                         new_fd.return_type = scope_local_typeref(&rewrite_data_type_genvar(
@@ -6377,13 +6866,13 @@ pub(super) fn inline_instantiation_items(
                             }
                             for p in &mut new_fd.ports {
                                 if let Some(def) = &p.default {
-                                    p.default = Some(rewrite_expr(
+                                    p.default = Some(Box::new(rewrite_expr(
                                         def,
                                         &inst_prefix,
                                         &rewrite_port_map,
                                         &fn_locals,
                                         &sub_interface_map,
-                                    ));
+                                    )));
                                 }
                             }
                         }
@@ -6488,7 +6977,7 @@ pub(super) fn inline_instantiation_items(
                         register_instance_dpi_export(e, &inst_prefix, elab);
                     }
                     if let ModuleItem::TaskDeclaration(td) = sub_item {
-                        let mut new_td = td.clone();
+                        let mut new_td = td.as_ref().clone();
                         new_td.name.name.name = cat2(&inst_prefix, &td.name.name.name);
                         for p in &mut new_td.ports {
                             bake_formal_type(p);
@@ -6504,13 +6993,13 @@ pub(super) fn inline_instantiation_items(
                             }
                             for p in &mut new_td.ports {
                                 if let Some(def) = &p.default {
-                                    p.default = Some(rewrite_expr(
+                                    p.default = Some(Box::new(rewrite_expr(
                                         def,
                                         &inst_prefix,
                                         &rewrite_port_map,
                                         &task_locals,
                                         &sub_interface_map,
-                                    ));
+                                    )));
                                 }
                             }
                         }
@@ -6584,7 +7073,7 @@ pub(super) fn inline_instantiation_items(
                             cg_locals.remove(&p.name.name);
                             cg_ports.remove(&p.name.name);
                         }
-                        let mut new_cg = cg.clone();
+                        let mut new_cg = cg.as_ref().clone();
                         new_cg.for_each_expr_mut(&mut |e| {
                             *e = rewrite_expr(
                                 e,
@@ -6625,7 +7114,7 @@ pub(super) fn inline_instantiation_items(
                                 _ => cat2(&inst_prefix, &name),
                             }
                         };
-                        let mut new_cd = cd.clone();
+                        let mut new_cd = cd.as_ref().clone();
                         new_cd.name.name = cat2(&inst_prefix, &cd.name.name);
                         if let Some(clk) = &cd.clock_signal {
                             new_cd.clock_signal = Some(crate::ast::Identifier {
@@ -6693,24 +7182,24 @@ pub(super) fn inline_instantiation_items(
                             .map(|d| std::rc::Rc::new(d.clone()));
                         if let BodySource::ContAssign(pairs) = body_src {
                             for (lhs_rc, rhs_rc) in pairs {
-                                elab.pending_cont_assign.push(PendingContAssign {
-                                    lhs_source: std::rc::Rc::clone(lhs_rc),
-                                    lhs_is_net_initializer: false,
-                                    rhs_source: std::rc::Rc::clone(rhs_rc),
-                                    ctx: std::rc::Rc::clone(&pend_ctx),
-                                    strength: ca_item.strength.clone(),
-                                    delay_source: delay_rc.clone(),
-                                    delay_fall_source: delay_fall_rc.clone(),
-                                    delay_off_source: delay_off_rc.clone(),
-                                    origin_span: Some(ca_item.span),
-                                });
+                                elab.pending_cont_assign.push(PendingContAssign::new(
+                                    std::rc::Rc::clone(lhs_rc),
+                                    false,
+                                    std::rc::Rc::clone(rhs_rc),
+                                    std::rc::Rc::clone(&pend_ctx),
+                                    ca_item.strength.clone(),
+                                    delay_rc.clone(),
+                                    delay_fall_rc.clone(),
+                                    delay_off_rc.clone(),
+                                    Some(ca_item.span),
+                                ));
                             }
                         }
                     }
                     if let ModuleItem::GateInstantiation(gi) = sub_item {
                         // §28.8 switches produce no assign pairs; record them
                         // with terminals rewritten into this instance's scope.
-                        record_tran_switches(gi, elab, |e| {
+                        record_tran_switches(gi, elab, sub_mod.default_net_type(), |e| {
                             rewrite_expr(
                                 e,
                                 &pend_ctx.prefix,
@@ -6725,10 +7214,10 @@ pub(super) fn inline_instantiation_items(
                             // delay, so a parameter they name (`and #(D)`)
                             // resolves per instance at materialize time.
                             // Passing None ran every inlined gate undelayed.
-                            let delay_rc = gi.delay.as_ref().map(|d| std::rc::Rc::new(d.clone()));
+                            let delay_rc = gi.delay.as_deref().map(|d| std::rc::Rc::new(d.clone()));
                             let delay_fall_rc =
-                                gi.delay_fall.as_ref().map(|d| std::rc::Rc::new(d.clone()));
-                            let delay_off_rc = gi.delay_off.as_ref().cloned().map(std::rc::Rc::new);
+                                gi.delay_fall.as_deref().map(|d| std::rc::Rc::new(d.clone()));
+                            let delay_off_rc = gi.delay_off.as_deref().cloned().map(std::rc::Rc::new);
                             for (lhs_rc, rhs_rc) in pairs {
                                 // §28.4: mark the driven net gate-driven, as
                                 // `gate_inst_to_assigns` does at the top level,
@@ -6743,17 +7232,17 @@ pub(super) fn inline_instantiation_items(
                                 if let Some(n) = ident_flat_name(&lhs) {
                                     elab.gate_driven_nets.insert(n);
                                 }
-                                elab.pending_cont_assign.push(PendingContAssign {
-                                    lhs_source: std::rc::Rc::clone(lhs_rc),
-                                    lhs_is_net_initializer: false,
-                                    rhs_source: std::rc::Rc::clone(rhs_rc),
-                                    ctx: std::rc::Rc::clone(&pend_ctx),
-                                    strength: None,
-                                    delay_source: delay_rc.clone(),
-                                    delay_fall_source: delay_fall_rc.clone(),
-                                    delay_off_source: delay_off_rc.clone(),
-                                    origin_span: None,
-                                });
+                                elab.pending_cont_assign.push(PendingContAssign::new(
+                                    std::rc::Rc::clone(lhs_rc),
+                                    false,
+                                    std::rc::Rc::clone(rhs_rc),
+                                    std::rc::Rc::clone(&pend_ctx),
+                                    None,
+                                    delay_rc.clone(),
+                                    delay_fall_rc.clone(),
+                                    delay_off_rc.clone(),
+                                    None,
+                                ));
                             }
                         }
                     }
@@ -6767,24 +7256,24 @@ pub(super) fn inline_instantiation_items(
                             let rc =
                                 |d: Option<&Expression>| d.map(|d| std::rc::Rc::new(d.clone()));
                             let (delay_rc, delay_fall_rc, delay_off_rc) = (
-                                rc(nd.delay.as_deref()),
-                                rc(nd.delay_fall.as_deref()),
-                                rc(nd.delay_off.as_deref()),
+                                rc(nd.delay()),
+                                rc(nd.delay_fall()),
+                                rc(nd.delay_off()),
                             );
                             for (lhs_rc, rhs_rc) in inits {
-                                elab.pending_cont_assign.push(PendingContAssign {
-                                    lhs_source: std::rc::Rc::clone(lhs_rc),
-                                    lhs_is_net_initializer: true,
-                                    rhs_source: std::rc::Rc::clone(rhs_rc),
-                                    ctx: std::rc::Rc::clone(&pend_ctx),
+                                elab.pending_cont_assign.push(PendingContAssign::new(
+                                    std::rc::Rc::clone(lhs_rc),
+                                    true,
+                                    std::rc::Rc::clone(rhs_rc),
+                                    std::rc::Rc::clone(&pend_ctx),
                                     // §6.7: `wire (weak0, weak1) w = v;`
                                     // drives with the declaration's strength.
-                                    strength: nd.strength.clone(),
-                                    delay_source: delay_rc.clone(),
-                                    delay_fall_source: delay_fall_rc.clone(),
-                                    delay_off_source: delay_off_rc.clone(),
-                                    origin_span: Some(rhs_rc.span),
-                                });
+                                    nd.strength().map(str::to_string),
+                                    delay_rc.clone(),
+                                    delay_fall_rc.clone(),
+                                    delay_off_rc.clone(),
+                                    Some(rhs_rc.span),
+                                ));
                             }
                         }
                     }
@@ -6949,8 +7438,15 @@ pub(super) fn inline_instantiation_items(
                 // Record the instance before descending. Inlining is about to
                 // dissolve this module into the parent, so this is the only
                 // place the (path, definition) pair still exists.
+                let default_net_type = sub_mod.default_net_type();
+                if default_net_type != Some(NetType::Wire)
+                    && !elab.default_net_types.contains_key(sub_mod_name)
+                {
+                    elab.default_net_types
+                        .insert(sub_mod_name.clone(), default_net_type);
+                }
                 elab.instances.push(ElabInstance {
-                    path: inst_prefix.trim_end_matches('.').into(),
+                    path: inst_path_shared,
                     def_name: sub_mod_name.as_str().into(),
                     parent: prefix.trim_end_matches('.').into(),
                     src_pos: (hi.span.start as usize).max(item_floor),
@@ -7134,8 +7630,41 @@ pub(super) fn inline_instantiation_items(
                         }
                     }
                 }
+                restore_local_typedefs(elab, hidden_parent_typedefs);
             }
         }
     }
     Ok(())
+}
+
+/// §6.20.2, §7.2.1: the `name.member` constants of a struct-typed parameter
+/// of an instance being bound, each with its member's own signedness, so a
+/// later parameter of the same instance (`localparam int N = H.c < 0;`) reads
+/// the member instead of an unsigned slice of `name`.
+fn register_struct_member_constants(
+    params: &mut HashMap<String, Value>,
+    name: &str,
+    data_type: &DataType,
+    typedefs: &HashMap<String, u32>,
+    typedef_types: &HashMap<String, DataType>,
+) {
+    let Some(fields) = flatten_struct_fields(data_type, params, typedefs, typedef_types) else {
+        return;
+    };
+    if fields.is_empty() {
+        return;
+    }
+    let Some(whole) = params.get(name).cloned() else {
+        return;
+    };
+    let signs = struct_member_signs(data_type, &fields, typedef_types);
+    register_struct_param_members(
+        |k, v| {
+            params.insert(k, v);
+        },
+        name,
+        &whole,
+        &fields,
+        &signs,
+    );
 }

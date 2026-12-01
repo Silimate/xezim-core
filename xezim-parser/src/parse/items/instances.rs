@@ -264,12 +264,12 @@ impl<'a> Parser<'a> {
             let type_args = self.parse_type_args_hash(start);
             let dimensions = self.parse_packed_dimensions();
             let dt = DataType::TypeReference {
-                name: TypeName {
+                name: Box::new(TypeName {
                     scopes,
                     name: second_name,
                     span: self.span_from(start),
                     bound: Default::default(),
-                },
+                }),
                 dimensions,
                 type_args,
                 span: self.span_from(start),
@@ -307,8 +307,8 @@ impl<'a> Parser<'a> {
             self.bump(); // .
             let modport = self.parse_identifier();
             let dt = DataType::Interface {
-                name: first_name.clone(),
-                modport: Some(modport),
+                name: Box::new(first_name.clone()),
+                modport: Some(Box::new(modport)),
                 type_args: Vec::new(),
                 span: self.span_from(start),
             };
@@ -324,17 +324,11 @@ impl<'a> Parser<'a> {
                 span: self.span_from(start),
             });
         }
-        // §29.3: `udp_identifier [drive_strength] [delay2] udp_instance`.
-        // A `(` opening with a strength keyword is the drive strength; xezim
-        // does not model strengths (as for gates, §28.4), so it is consumed.
-        // Taken for the terminal list, it read `(strong0, weak1)` as ports.
-        if self.at(TokenKind::LParen) && self.peek_kind().is_strength_keyword() {
-            self.bump(); // (
-            while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
-                self.bump();
-            }
-            self.expect(TokenKind::RParen);
-        }
+        // A strength before the terminals belongs to a UDP instantiation (§29).
+        let strength = self
+            .parse_drive_strength()
+            .as_deref()
+            .map(PrimitiveStrength::from_text);
         let params = self.parse_instantiation_params();
 
         // §8.25.1: `Cls#(args)::td var;` — a parameterized class used as a
@@ -381,12 +375,12 @@ impl<'a> Parser<'a> {
             }
             let dimensions = self.parse_packed_dimensions();
             let dt = DataType::TypeReference {
-                name: TypeName {
+                name: Box::new(TypeName {
                     scopes,
                     name: tn_name,
                     span: self.span_from(start),
                     bound: Default::default(),
-                },
+                }),
                 dimensions,
                 type_args: Vec::new(),
                 span: self.span_from(start),
@@ -418,12 +412,12 @@ impl<'a> Parser<'a> {
                 None => Vec::new(),
             };
             let dt = DataType::TypeReference {
-                name: TypeName {
+                name: Box::new(TypeName {
                     scopes: Vec::new(),
                     name: first_name,
                     span: self.span_from(start),
                     bound: Default::default(),
-                },
+                }),
                 dimensions,
                 type_args,
                 span: self.span_from(start),
@@ -472,6 +466,7 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::Semicolon);
             return ModuleItem::ModuleInstantiation(ModuleInstantiation {
                 module_name: first_name,
+                strength,
                 params,
                 instances,
                 scope: None,
@@ -520,12 +515,12 @@ impl<'a> Parser<'a> {
                     None => Vec::new(),
                 };
                 let dt = DataType::TypeReference {
-                    name: TypeName {
+                    name: Box::new(TypeName {
                         scopes: Vec::new(),
                         name: first_name,
                         span: self.span_from(start),
                         bound: Default::default(),
-                    },
+                    }),
                     dimensions: Vec::new(),
                     type_args,
                     span: self.span_from(start),
@@ -545,6 +540,7 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::Semicolon);
                 ModuleItem::ModuleInstantiation(ModuleInstantiation {
                     module_name: first_name,
+                    strength,
                     params,
                     instances,
                     scope: None,
@@ -553,12 +549,12 @@ impl<'a> Parser<'a> {
             }
         } else {
             let dt = DataType::TypeReference {
-                name: TypeName {
+                name: Box::new(TypeName {
                     scopes: Vec::new(),
                     name: first_name,
                     span: self.span_from(start),
                     bound: Default::default(),
-                },
+                }),
                 dimensions: Vec::new(),
                 type_args: Vec::new(),
                 span: self.span_from(start),
@@ -626,25 +622,41 @@ impl<'a> Parser<'a> {
                     conns.push(PortConnection::Wildcard);
                 } else {
                     let nm = self.parse_identifier();
-                    let (ex, had_parens) = if self.eat(TokenKind::LParen).is_some() {
-                        let e = if !self.at(TokenKind::RParen) {
-                            Some(self.parse_port_actual())
+                    if self.eat(TokenKind::LParen).is_some() {
+                        if self.let_live == 0
+                            && self.rs_values.is_empty()
+                            && (self.at(TokenKind::Identifier)
+                                || self.at(TokenKind::EscapedIdentifier))
+                            && self.peek_kind() == TokenKind::RParen
+                        {
+                            let actual = self.parse_identifier();
+                            self.bump(); // RParen
+                            conns.push(PortConnection::NamedIdent {
+                                name: nm,
+                                actual,
+                                bound: crate::ast::binding::Bound::UNSET,
+                            });
                         } else {
-                            None
-                        };
-                        self.expect(TokenKind::RParen);
-                        (e, true)
+                            let e = if !self.at(TokenKind::RParen) {
+                                Some(self.parse_port_actual())
+                            } else {
+                                None
+                            };
+                            self.expect(TokenKind::RParen);
+                            conns.push(PortConnection::make_named(nm, e, false));
+                        }
                     } else {
-                        (None, false)
-                    };
-                    conns.push(PortConnection::Named {
-                        name: nm,
-                        expr: ex,
-                        implicit: !had_parens,
-                    });
+                        conns.push(PortConnection::Named {
+                            name: nm,
+                            expr: None,
+                            implicit: true,
+                        });
+                    }
                 }
             } else {
-                conns.push(PortConnection::Ordered(Some(self.parse_port_actual())));
+                conns.push(PortConnection::Ordered(Some(Box::new(
+                    self.parse_port_actual(),
+                ))));
             }
             if self.eat(TokenKind::Comma).is_none() {
                 break;

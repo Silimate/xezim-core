@@ -629,8 +629,8 @@ pub(super) fn check_module_use_before_decl(
                     }
                     self.stmt(body, &inner);
                 }
-                K::ForeachTail { body, .. }
-                | K::Forever { body }
+                K::ForeachTail(ft) => self.stmt(&ft.body, scope),
+                K::Forever { body }
                 | K::ForeverTail { body }
                 | K::RsAction { body } => self.stmt(body, scope),
                 K::SeqBlock { stmts, .. } | K::ParBlock { stmts, .. } => self.stmts(stmts, scope),
@@ -1022,6 +1022,9 @@ pub(super) fn check_module_use_before_decl(
                     match c {
                         PortConnection::Ordered(Some(e))
                         | PortConnection::Named { expr: Some(e), .. } => self.expr(e, scope),
+                        PortConnection::NamedIdent { actual, .. } => {
+                            self.name(&actual.name, scope)
+                        }
                         PortConnection::Named {
                             name,
                             expr: None,
@@ -1044,7 +1047,7 @@ pub(super) fn check_module_use_before_decl(
                 match it {
                     ModuleItem::NetDeclaration(d) => {
                         self.ty(&d.data_type, scope);
-                        for e in [&d.delay, &d.delay_fall, &d.delay_off]
+                        for e in [d.delay(), d.delay_fall(), d.delay_off()]
                             .into_iter()
                             .flatten()
                         {

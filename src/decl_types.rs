@@ -34,9 +34,9 @@ use std::sync::OnceLock;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct DeclTypeMap {
-    map: HashMap<String, Rc<DataType>>,
+    map: SharedNameMap<Rc<DataType>>,
     #[serde(skip)]
-    dotted: OnceLock<BTreeSet<String>>,
+    dotted: OnceLock<BTreeSet<SharedName>>,
 }
 
 impl DeclTypeMap {
@@ -68,7 +68,7 @@ impl DeclTypeMap {
         assert!(prefix.contains('.'));
         let keys = self.dotted.get_or_init(|| {
             self.map
-                .keys()
+                .shared_keys()
                 .filter(|key| key.contains('.'))
                 .cloned()
                 .collect()
@@ -88,13 +88,14 @@ impl DeclTypeMap {
     }
     /// Record a type that other signals hold too.
     pub fn insert_shared(&mut self, name: String, ty: Rc<DataType>) -> Option<Rc<DataType>> {
+        let key: SharedName = name.into();
         if let Some(keys) = self.dotted.get_mut()
-            && name.contains('.')
-            && !self.map.contains_key(&name)
+            && key.contains('.')
+            && !self.map.contains_key(key.as_str())
         {
-            keys.insert(name.clone());
+            keys.insert(key.clone());
         }
-        self.map.insert(name, ty)
+        self.map.insert(key, ty)
     }
     pub fn remove(&mut self, name: &str) -> Option<Rc<DataType>> {
         if name.contains('.')
@@ -114,10 +115,10 @@ impl DeclTypeMap {
         self.map.retain(|name, ty| keep(name, ty));
     }
     /// The entries themselves, for code that moves them between tables.
-    pub fn as_map(&self) -> &HashMap<String, Rc<DataType>> {
+    pub fn as_map(&self) -> &SharedNameMap<Rc<DataType>> {
         &self.map
     }
-    pub fn as_map_mut(&mut self) -> &mut HashMap<String, Rc<DataType>> {
+    pub fn as_map_mut(&mut self) -> &mut SharedNameMap<Rc<DataType>> {
         // The caller may change any key.
         self.dotted.take();
         &mut self.map
@@ -125,7 +126,7 @@ impl DeclTypeMap {
     pub fn iter(&self) -> Iter<'_> {
         Iter(self.map.iter())
     }
-    pub fn keys(&self) -> hash_map::Keys<'_, String, Rc<DataType>> {
+    pub fn keys(&self) -> shared_names::Keys<'_, Rc<DataType>> {
         self.map.keys()
     }
     pub fn values(&self) -> impl Iterator<Item = &DataType> {
@@ -140,7 +141,7 @@ impl std::ops::Index<&str> for DeclTypeMap {
     }
 }
 
-pub struct Entry<'a>(hash_map::Entry<'a, String, Rc<DataType>>);
+pub struct Entry<'a>(hash_map::Entry<'a, SharedName, Rc<DataType>>);
 
 impl Entry<'_> {
     pub fn or_insert_with(self, make: impl FnOnce() -> DataType) {
@@ -149,9 +150,12 @@ impl Entry<'_> {
     pub fn or_insert(self, ty: DataType) {
         self.0.or_insert_with(|| Rc::new(ty));
     }
+    pub fn or_insert_shared(self, ty: &Rc<DataType>) {
+        self.0.or_insert_with(|| Rc::clone(ty));
+    }
 }
 
-pub struct Iter<'a>(hash_map::Iter<'a, String, Rc<DataType>>);
+pub struct Iter<'a>(shared_names::Iter<'a, Rc<DataType>>);
 
 impl<'a> Iterator for Iter<'a> {
     type Item = (&'a String, &'a DataType);
@@ -294,6 +298,125 @@ impl DeclTypeInterner {
     }
 }
 
+thread_local! {
+    static TOP_DECL_TYPES: std::cell::RefCell<Option<DeclTypeInterner>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct TopDeclTypesScope {
+    prev: Option<DeclTypeInterner>,
+}
+
+impl Drop for TopDeclTypesScope {
+    fn drop(&mut self) {
+        TOP_DECL_TYPES.with(|slot| *slot.borrow_mut() = self.prev.take());
+    }
+}
+
+/// Start a scoped type interner for root-module and generate-block
+/// declarations so repeated `wire [7:0]` / `logic [7:0]` declarations share
+/// one `Rc<DataType>` instead of cloning the type tree per signal (#721).
+pub(crate) fn top_decl_types_scope() -> TopDeclTypesScope {
+    let prev = TOP_DECL_TYPES.with(|slot| slot.borrow_mut().replace(DeclTypeInterner::default()));
+    TopDeclTypesScope { prev }
+}
+
+/// Strip source spans from simple leaf/vector types before interning into
+/// `var_decl_types`, which never reports source locations (those live in
+/// `decl_sites`). Collapses thousands of identical `wire [7:0]` lines into one
+/// shared `Rc<DataType>`.
+fn canonicalize_simple_decl_type(ty: &DataType) -> Option<DataType> {
+    use crate::ast::{
+        Span,
+        expr::{ExprKind, Expression, NumberLiteral},
+        types::PackedDimension,
+    };
+    fn canon_const_expr(e: &Expression) -> Option<Expression> {
+        match &e.kind {
+            ExprKind::Number(NumberLiteral::Integer {
+                size,
+                signed,
+                base,
+                value,
+                cached_val,
+            }) => Some(Expression::new(
+                ExprKind::Number(NumberLiteral::Integer {
+                    size: *size,
+                    signed: *signed,
+                    base: *base,
+                    value: value.clone(),
+                    cached_val: cached_val.clone(),
+                }),
+                Span::dummy(),
+            )),
+            _ => None,
+        }
+    }
+    fn canon_dims(dims: &[PackedDimension]) -> Option<Vec<PackedDimension>> {
+        let mut out = Vec::with_capacity(dims.len());
+        for d in dims {
+            match d {
+                PackedDimension::Range { left, right, .. } => out.push(PackedDimension::Range {
+                    left: Box::new(canon_const_expr(left)?),
+                    right: Box::new(canon_const_expr(right)?),
+                    span: Span::dummy(),
+                }),
+                PackedDimension::Unsized(_) => out.push(PackedDimension::Unsized(Span::dummy())),
+            }
+        }
+        Some(out)
+    }
+    match ty {
+        DataType::IntegerVector {
+            kind,
+            signing,
+            dimensions,
+            ..
+        } => Some(DataType::IntegerVector {
+            kind: *kind,
+            signing: *signing,
+            dimensions: canon_dims(dimensions)?,
+            span: Span::dummy(),
+        }),
+        DataType::Implicit {
+            signing,
+            dimensions,
+            ..
+        } => Some(DataType::Implicit {
+            signing: *signing,
+            dimensions: canon_dims(dimensions)?,
+            span: Span::dummy(),
+        }),
+        DataType::IntegerAtom { kind, signing, .. } => Some(DataType::IntegerAtom {
+            kind: *kind,
+            signing: *signing,
+            span: Span::dummy(),
+        }),
+        DataType::Real { kind, .. } => Some(DataType::Real {
+            kind: *kind,
+            span: Span::dummy(),
+        }),
+        _ => None,
+    }
+}
+
+/// Return a shared `Rc<DataType>` for a top-level or generate-block
+/// declaration, interning across the active `top_decl_types_scope` when present.
+pub(crate) fn intern_top_decl_type(ty: &DataType) -> Rc<DataType> {
+    TOP_DECL_TYPES.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(pool) = slot.as_mut() {
+            if let Some(canon) = canonicalize_simple_decl_type(ty) {
+                pool.intern(&canon, "")
+            } else {
+                pool.intern(ty, "")
+            }
+        } else {
+            Rc::new(ty.clone())
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,23 +519,43 @@ mod tests {
         assert!(Rc::ptr_eq(map.get_shared("u1.d").unwrap(), &shared));
         assert_eq!(map.len(), 3);
 
-        // The same inserts into the plain map it replaces write the same bytes.
+        // It keeps the format of the plain map it replaces: each reads what
+        // the other writes. Entry order is that of the hash table and is not
+        // part of the format, so compare the entries, not the bytes.
         let mut plain: HashMap<String, DataType> = HashMap::default();
         plain.insert("u1.d".to_string(), vector("7", 40));
         plain.insert("u2.d".to_string(), vector("7", 40));
         plain.insert("top.q".to_string(), vector("3", 90));
         let config = crate::xez_bincode_config();
+        let entries = |pairs: Vec<(String, &DataType)>| {
+            let mut out: Vec<(String, Vec<u8>)> = pairs
+                .into_iter()
+                .map(|(k, v)| (k, bincode::serde::encode_to_vec(v, config).unwrap()))
+                .collect();
+            out.sort();
+            out
+        };
+        let plain_entries =
+            entries(plain.iter().map(|(k, v)| (k.clone(), v)).collect());
         let bytes = bincode::serde::encode_to_vec(&map, config).unwrap();
-        assert_eq!(
-            bytes,
-            bincode::serde::encode_to_vec(&plain, config).unwrap()
-        );
-        let (loaded, _): (DeclTypeMap, usize) =
+        let (as_plain, _): (HashMap<String, DataType>, usize) =
             bincode::serde::decode_from_slice(&bytes, config).unwrap();
+        assert_eq!(
+            entries(as_plain.iter().map(|(k, v)| (k.clone(), v)).collect()),
+            plain_entries
+        );
+        let plain_bytes = bincode::serde::encode_to_vec(&plain, config).unwrap();
+        let (loaded, _): (DeclTypeMap, usize) =
+            bincode::serde::decode_from_slice(&plain_bytes, config).unwrap();
         assert_eq!(loaded.len(), 3);
         assert_eq!(
-            bincode::serde::encode_to_vec(&loaded, config).unwrap(),
-            bytes
+            entries(
+                ["u1.d", "u2.d", "top.q"]
+                    .into_iter()
+                    .map(|k| (k.to_string(), loaded.get(k).unwrap()))
+                    .collect()
+            ),
+            plain_entries
         );
         assert!(!std::ptr::eq(
             loaded.get("u1.d").unwrap(),
@@ -481,7 +624,7 @@ mod tests {
         // Bulk mutable access may replace keys without changing the length.
         let raw = types.as_map_mut();
         raw.remove("s.a.b");
-        raw.insert("s.d".into(), Rc::new(ty.clone()));
+        raw.insert("s.d", Rc::new(ty.clone()));
         assert_eq!(members(&types), ["s.c", "s.d"]);
         types.entry("s.e".into()).or_insert(ty.clone());
         types.retain(|name, _| name != "s.c");

@@ -14,8 +14,11 @@ use super::*;
 /// follow-up pass, the cont-assign can't resolve its LHS signal_id and
 /// gets dropped silently — symptom: c910 wid_for_axi4's `create_en`
 /// stayed X forever, freezing the wid-tracking FIFO.
-pub(super) fn create_implicit_nets_for_pending(elab: &mut ElaboratedModule) {
-    let mut names_to_add: Vec<String> = Vec::new();
+pub(super) fn create_implicit_nets_for_pending(
+    elab: &mut ElaboratedModule,
+    definitions: &HashMap<String, Definition>,
+) -> Result<(), String> {
+    let mut names_to_add = Vec::new();
     for pending in &elab.pending_cont_assign {
         let prefix = &pending.ctx.prefix;
         let mut bare = Vec::new();
@@ -102,13 +105,17 @@ pub(super) fn create_implicit_nets_for_pending(elab: &mut ElaboratedModule) {
                 && !elab.parameters.contains_key(&prefixed)
                 && !elab.nets.contains(&prefixed)
             {
-                names_to_add.push(prefixed);
+                let kind = definitions
+                    .get(&pending.ctx.owner)
+                    .copied()
+                    .map_or(elab.default_net_type, Definition::default_net_type);
+                names_to_add.push((prefixed, require_implicit_net_kind(&name, kind)?));
             }
         }
     }
-    names_to_add.sort();
+    names_to_add.sort_by(|(a, _), (b, _)| a.cmp(b));
     names_to_add.dedup();
-    for name in names_to_add {
+    for (name, kind) in names_to_add {
         if crate::implicit_net_warn() {
             crate::elab_diag(format!(
                 "[xezim][warning] implicit 1-bit net created for undeclared identifier '{}' \
@@ -116,24 +123,9 @@ pub(super) fn create_implicit_nets_for_pending(elab: &mut ElaboratedModule) {
                 name
             ));
         }
-        signals_insert_traced(
-            &mut elab.signals,
-            line!(),
-            name.clone(),
-            Signal {
-                is_const: false,
-                name: name.clone().into(),
-                width: 1,
-                is_signed: false,
-                direction: None,
-                value: Value::new(1),
-                is_real: false,
-                type_name: None,
-            },
-        );
-        elab.implicit_nets.insert(name.clone());
-        elab.nets.insert(name);
+        store_implicit_net(elab, name, kind);
     }
+    Ok(())
 }
 
 /// True when every identifier in `e` already has a value in `params`.
@@ -281,24 +273,41 @@ pub(super) fn collect_nettype_port_actuals(
             ModuleItem::ModuleInstantiation(inst) => {
                 for hi in &inst.instances {
                     for (idx, c) in hi.connections.iter().enumerate() {
-                        let (expr, pname) = match c {
-                            PortConnection::Ordered(Some(e)) => (e, None),
+                        let (bare_name, pname) = match c {
+                            PortConnection::NamedIdent {
+                                name,
+                                actual,
+                                bound,
+                            } => {
+                                let mut bare = Vec::new();
+                                collect_implicit_net_ident(&actual.name, *bound, &mut bare);
+                                let Some(n) = bare.pop() else { continue };
+                                (n, Some(name.name.as_str()))
+                            }
+                            PortConnection::Ordered(Some(e)) => {
+                                let mut bare = Vec::new();
+                                collect_implicit_net_candidates(e, &mut bare);
+                                if bare.len() != 1 {
+                                    continue;
+                                }
+                                (bare.pop().unwrap(), None)
+                            }
                             PortConnection::Named {
                                 name,
                                 expr: Some(e),
                                 implicit: false,
-                            } => (e, Some(name.name.as_str())),
+                            } => {
+                                let mut bare = Vec::new();
+                                collect_implicit_net_candidates(e, &mut bare);
+                                if bare.len() != 1 {
+                                    continue;
+                                }
+                                (bare.pop().unwrap(), Some(name.name.as_str()))
+                            }
                             _ => continue,
                         };
-                        let mut bare = Vec::new();
-                        collect_implicit_net_candidates(expr, &mut bare);
-                        // Only a WHOLE-net actual coerces; a concatenation or
-                        // select of undeclared names is not a nettype value.
-                        if bare.len() != 1 {
-                            continue;
-                        }
                         if let Some(nt) = port_nettype(&inst.module_name.name, pname, idx) {
-                            out.entry(bare.pop().unwrap()).or_insert(nt);
+                            out.entry(bare_name).or_insert(nt);
                         }
                     }
                 }
@@ -329,6 +338,9 @@ pub(super) fn collect_port_connection_net_candidates(items: &[ModuleItem], out: 
                                 implicit: false,
                                 ..
                             } => collect_implicit_net_candidates(e, out),
+                            PortConnection::NamedIdent { actual, bound, .. } => {
+                                collect_implicit_net_ident(&actual.name, *bound, out)
+                            }
                             _ => {}
                         }
                     }
@@ -340,9 +352,108 @@ pub(super) fn collect_port_connection_net_candidates(items: &[ModuleItem], out: 
     }
 }
 
-/// §6.10, §27: a port actual of an instance in a generate block that is an
-/// implicit net of the block (renamed `g[0].n`) is a scalar net of that key.
-/// Module-level port actuals are `create_implicit_nets`'.
+pub(super) fn require_implicit_net_kind(
+    name: &str,
+    kind: Option<NetType>,
+) -> Result<NetType, String> {
+    kind.ok_or_else(|| {
+        format!(
+            "Implicit net '{}' under `default_nettype none (IEEE 1800-2023 §6.10)",
+            name,
+        )
+    })
+}
+
+pub(super) fn store_implicit_net(elab: &mut ElaboratedModule, name: String, kind: NetType) {
+    signals_insert_traced(
+        &mut elab.signals,
+        line!(),
+        name.clone(),
+        Signal {
+            is_const: false,
+            name: name.as_str().into(),
+            width: 1,
+            is_signed: false,
+            direction: None,
+            value: default_net_value(kind, 1, false).into(),
+            is_real: false,
+            type_name: None,
+        },
+    );
+    register_net_type(elab, &name, kind, None);
+    elab.implicit_nets.insert(name);
+}
+
+/// Like [`collect_port_connection_net_candidates`], but skips names already
+/// declared in `elab.signals` or `elab.parameters` so explicitly declared
+/// netlists allocate zero temporary candidate strings (#721).
+pub(super) fn collect_port_connection_net_candidates_undeclared(
+    items: &[ModuleItem],
+    elab: &ElaboratedModule,
+    out: &mut Vec<String>,
+) {
+    let mut tmp = Vec::new();
+    for item in items {
+        match item {
+            ModuleItem::ModuleInstantiation(inst) => {
+                for hi in &inst.instances {
+                    for c in &hi.connections {
+                        match c {
+                            PortConnection::NamedIdent { actual, bound, .. } => {
+                                if !elab.signals.contains_key(&actual.name)
+                                    && !elab.parameters.contains_key(&actual.name)
+                                {
+                                    collect_implicit_net_ident(&actual.name, *bound, out);
+                                }
+                            }
+                            PortConnection::Ordered(Some(e))
+                            | PortConnection::Named {
+                                expr: Some(e),
+                                implicit: false,
+                                ..
+                            } => {
+                                tmp.clear();
+                                collect_implicit_net_candidates(e, &mut tmp);
+                                for n in tmp.drain(..) {
+                                    if !elab.signals.contains_key(&n)
+                                        && !elab.parameters.contains_key(&n)
+                                    {
+                                        out.push(n);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            ModuleItem::GenerateRegion(g) => {
+                collect_port_connection_net_candidates_undeclared(&g.items, elab, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn declare_block_port_implicit_net_name(
+    name: &str,
+    elab: &mut ElaboratedModule,
+) -> Result<(), String> {
+    if elab.signals.contains_key(name) || elab.nets.contains(name) {
+        return Ok(());
+    }
+    let kind = require_implicit_net_kind(name, elab.default_net_type)?;
+    if crate::implicit_net_warn() {
+        crate::elab_diag(format!(
+            "[xezim][warning] implicit 1-bit net created for undeclared identifier '{}' \
+             (IEEE 1800-2017 §6.10). Add an explicit declaration to silence.",
+            name
+        ));
+    }
+    store_implicit_net(elab, name.to_string(), kind);
+    Ok(())
+}
+
 pub(super) fn declare_block_port_implicit_nets(
     e: &Expression,
     elab: &mut ElaboratedModule,
@@ -351,41 +462,7 @@ pub(super) fn declare_block_port_implicit_nets(
         ExprKind::Ident(h)
             if h.root.is_none() && h.path.len() == 1 && h.bound.is_block_implicit_net() =>
         {
-            let name = &h.path[0].name.name;
-            if elab.signals.contains_key(name) || elab.nets.contains(name) {
-                return Ok(());
-            }
-            if sv_parser::default_nettype_none_seen() {
-                return Err(format!(
-                    "Implicit net '{}' under `default_nettype none (IEEE 1800-2017 §6.10)",
-                    name
-                ));
-            }
-            if crate::implicit_net_warn() {
-                crate::elab_diag(format!(
-                    "[xezim][warning] implicit 1-bit net created for undeclared identifier '{}' \
-                     (IEEE 1800-2017 §6.10). Add an explicit declaration to silence.",
-                    name
-                ));
-            }
-            signals_insert_traced(
-                &mut elab.signals,
-                line!(),
-                name.clone(),
-                Signal {
-                    is_const: false,
-                    name: name.clone().into(),
-                    width: 1,
-                    is_signed: false,
-                    direction: None,
-                    value: Value::new(1),
-                    is_real: false,
-                    type_name: None,
-                },
-            );
-            elab.implicit_nets.insert(name.clone());
-            elab.nets.insert(name.clone());
-            Ok(())
+            declare_block_port_implicit_net_name(&h.path[0].name.name, elab)
         }
         ExprKind::Concatenation(parts) => {
             for p in parts {
@@ -405,8 +482,16 @@ pub(super) fn create_implicit_nets(
     let mut implicit_names = Vec::new();
     let mut lhs_names = Vec::new();
     for ca in &elab.continuous_assigns {
-        collect_assign_net_names(&ca.lhs, &mut lhs_names);
-        collect_assign_net_names(&ca.rhs, &mut implicit_names);
+        match ca {
+            ContinuousAssignment::PlainLink { lhs, rhs, .. } => {
+                lhs_names.push(lhs.to_string());
+                implicit_names.push(rhs.to_string());
+            }
+            ContinuousAssignment::Full(f) => {
+                collect_assign_net_names(&f.lhs, &mut lhs_names);
+                collect_assign_net_names(&f.rhs, &mut implicit_names);
+            }
+        }
     }
     implicit_names.extend(lhs_names.iter().cloned());
     let lhs_names: HashSet<String> = lhs_names.into_iter().collect();
@@ -418,7 +503,6 @@ pub(super) fn create_implicit_nets(
     // wired to each other directly).
     implicit_names.sort();
     implicit_names.dedup();
-    let none_active = sv_parser::default_nettype_none_seen();
     for name in implicit_names {
         if !elab.signals.contains_key(&name) && !elab.parameters.contains_key(&name) {
             // An UNPACKED collection (array/queue/assoc/dynamic) is a genuine
@@ -445,12 +529,11 @@ pub(super) fn create_implicit_nets(
             if declared_collection && !lhs_names.contains(&name) {
                 continue;
             }
-            if none_active && !declared_collection {
-                return Err(format!(
-                    "Implicit net '{}' under `default_nettype none (IEEE 1800-2017 §6.10)",
-                    name
-                ));
-            }
+            let kind = if declared_collection {
+                NetType::Wire
+            } else {
+                require_implicit_net_kind(&name, elab.default_net_type)?
+            };
             if !declared_collection && crate::implicit_net_warn() {
                 crate::elab_diag(format!(
                     "[xezim][warning] implicit 1-bit net created for undeclared identifier '{}' \
@@ -458,23 +541,7 @@ pub(super) fn create_implicit_nets(
                     name
                 ));
             }
-            signals_insert_traced(
-                &mut elab.signals,
-                line!(),
-                name.clone(),
-                Signal {
-                    is_const: false,
-                    name: name.clone().into(),
-                    width: 1,
-                    is_signed: false,
-                    direction: None,
-                    value: Value::new(1),
-                    is_real: false,
-                    type_name: None,
-                },
-            );
-            elab.implicit_nets.insert(name.clone());
-            elab.nets.insert(name);
+            store_implicit_net(elab, name, kind);
         }
     }
 
@@ -500,12 +567,7 @@ pub(super) fn create_implicit_nets(
         {
             continue;
         }
-        if none_active {
-            return Err(format!(
-                "Implicit net '{}' under `default_nettype none (IEEE 1800-2017 §6.10)",
-                name
-            ));
-        }
+        let kind = require_implicit_net_kind(&name, elab.default_net_type)?;
         // §6.6.8: an implicit net connected to a port of a USER-DEFINED
         // NETTYPE takes that nettype, rather than the §6.10 scalar default —
         // the "nets are automatically coerced" rule that lets an analog node be
@@ -538,9 +600,9 @@ pub(super) fn create_implicit_nets(
                     direction: None,
                     value: if is_real {
                         Value::from_f64(0.0)
-                    } else {
+.into()                    } else {
                         Value::new(width.max(1))
-                    },
+.into()                    },
                     is_real,
                     type_name: Some(nt.as_str().into()),
                 },
@@ -569,23 +631,7 @@ pub(super) fn create_implicit_nets(
                 name
             ));
         }
-        signals_insert_traced(
-            &mut elab.signals,
-            line!(),
-            name.clone(),
-            Signal {
-                is_const: false,
-                name: name.clone().into(),
-                width: 1,
-                is_signed: false,
-                direction: None,
-                value: Value::new(1),
-                is_real: false,
-                type_name: None,
-            },
-        );
-        elab.implicit_nets.insert(name.clone());
-        elab.nets.insert(name);
+        store_implicit_net(elab, name, kind);
     }
     Ok(())
 }
@@ -603,20 +649,23 @@ pub(super) fn create_implicit_nets(
 /// `.i(op == SYS_CSR)`) is no candidate. As one it joined the inlined
 /// module's local names, so every use of it in the module took the instance
 /// path (`m.l.SYS_CSR`), which names nothing, and read x.
+pub(super) fn collect_implicit_net_ident(name: &str, bound: Bound, out: &mut Vec<String>) {
+    // §3.12.1: a name the compilation unit declares is declared; the
+    // hierarchy root holds its storage.
+    let unit = match crate::sv_parser::strip_unit_scope_name(name) {
+        Some(plain) => unit_storage::declares(plain),
+        None => bound.as_decl().is_none() && unit_storage::declares(name),
+    };
+    if unit || bound == Bound::NO_TARGET {
+        return;
+    }
+    out.push(name.to_string());
+}
+
 pub(super) fn collect_implicit_net_candidates(expr: &Expression, out: &mut Vec<String>) {
     match &expr.kind {
         ExprKind::Ident(hier) if hier.path.len() == 1 && hier.path[0].selects.is_empty() => {
-            // §3.12.1: a name the compilation unit declares is declared; the
-            // hierarchy root holds its storage.
-            let name = hier.path[0].name.name.as_str();
-            let unit = match crate::sv_parser::strip_unit_scope_name(name) {
-                Some(plain) => unit_storage::declares(plain),
-                None => hier.bound.as_decl().is_none() && unit_storage::declares(name),
-            };
-            if unit || hier.bound == Bound::NO_TARGET {
-                return;
-            }
-            out.push(hier.path[0].name.name.clone());
+            collect_implicit_net_ident(&hier.path[0].name.name, hier.bound, out);
         }
         ExprKind::MemberAccess { .. } => {}
         ExprKind::Unary { operand, .. } => collect_implicit_net_candidates(operand, out),

@@ -17,7 +17,7 @@ mod stdio;
 // opts out with `default-features = false`.
 #[cfg(feature = "mimalloc-allocator")]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: alloc_trace::Tracing<mimalloc::MiMalloc> = alloc_trace::Tracing(mimalloc::MiMalloc);
 
 #[cfg(feature = "mimalloc-allocator")]
 unsafe extern "C" {
@@ -73,6 +73,7 @@ pub(crate) fn elab_phase(label: &str, since: &mut std::time::Instant) {
 }
 
 mod ast_intern;
+pub mod alloc_trace;
 pub mod oom_trace;
 pub mod bits2;
 pub mod decl_types;
@@ -312,9 +313,31 @@ pub use value::Value;
 ///         `HierarchicalIdentifier::root` as `HierRoot`.
 /// \x70 compact `Span` (`u32`, `u32`), compact AST caches, and streaming pending-body
 ///         serialization merged with upstream driver-transition and scope fixes (#721).
-/// \x71 keeps downstream wildcard-import relaxation with the upstream enum, driver, and
-///         compact-cache elaboration (§26.3).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x71";
+/// \x71 retains edge and condition metadata on module paths for SDF matching.
+/// \x72 drops elaboration-only `decl_sites` from compiled artifacts (#721).
+/// \x73 stores compact `SignalValue` and `ContinuousAssignment::PlainLink` encodings (#721).
+/// \x74 preserves the bound expressions of parameter-sized static class arrays (§8.25).
+/// \x75 retains bounded class queue declarations (§7.10, §8.25).
+/// \x76 retains a design definition's default net type (§22.8).
+/// \x77 retains primitive drive strengths and distinguishes supply and unresolved nets.
+/// \x78 records member signals for bounded unpacked structure-array input and output ports
+///         (§7.2.2, §7.4.2, §7.6, §23.2.2.3, §23.3.3.2–§23.3.3.3, §23.3.3.5).
+/// \x79 adds `wildcard_assoc_arrays`, `assoc_key_struct_types` and their class counterparts,
+///         `CollShape::queue_bounds`, `TypeQueryDims::is_string`, mixed fixed and dynamic array
+///         shapes and bulk array-copy continuous assignments (§7.4–§7.11, aionhw/xezim#1661–#1664).
+/// \x7a groups sequence repetitions, `?:`, `->` and `<->` by A.2.10 and keeps `dist` sequence
+///         operands as `inside` (§16.9.2, §16.14.2, aionhw/xezim#1692); rounds `shortreal`
+///         parameter values to binary32 and resolves an instance's bare type names outside the
+///         instantiating module's types (§6.12, §6.20.2, §23.2, aionhw/xezim#1687).
+/// \x7b invalidates elaborated constants affected by integral powers (negative and wide
+///         exponents, base-typed results), typedef-typed parameters and the signedness of
+///         struct-parameter member constants (§6.20.2, §7.2.1, §11.4.3, §11.8.1,
+///         aionhw/xezim#1725); drops the `Void` placeholder of a forward class declaration from
+///         the type tables (§6.18, aionhw/xezim#1722); keeps the adopted `-v`/`-y` library files
+///         and their texts in the elaborated design (§37.17, aionhw/xezim#1723).
+/// \x7c keeps downstream wildcard-import relaxation and unconnected-interface-port checks
+///         (downstream's earlier `\x71`) with upstream through `\x7b` (§25.3, §26.3).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7c";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -921,6 +944,17 @@ pub fn elab_diag_capture_take() -> Vec<String> {
     ELAB_DIAG_SINK.with(|c| c.borrow_mut().take().unwrap_or_default())
 }
 
+/// Print a parser warning and record it like an elaboration diagnostic, so
+/// a warm design-cache hit, which skips parsing too, replays it.
+fn parse_warning(msg: String) {
+    eprintln!("{}", msg);
+    ELAB_DIAG_SINK.with(|c| {
+        if let Some(v) = c.borrow_mut().as_mut() {
+            v.push(msg);
+        }
+    });
+}
+
 /// How many times one KIND of elaboration diagnostic is reported before the
 /// rest are summarized away. A design with hundreds of implicit nets (or
 /// width-mismatched ports) otherwise buries every other message.
@@ -1085,6 +1119,55 @@ pub fn adopted_lib_files() -> Vec<(std::path::PathBuf, Vec<String>)> {
         .lock()
         .map(|v| v.clone())
         .unwrap_or_default()
+}
+
+/// One adopted library file as `ElaboratedModule::adopted_libs` keeps it:
+/// the `adopted_lib_files` entry and the `preprocess_adopted_lib` text.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AdoptedLib {
+    /// The file's path, as text (a path that is not UTF-8 is kept lossily
+    /// rather than failing the artifact write).
+    pub path: String,
+    pub modules: Vec<String>,
+    pub text: Option<std::sync::Arc<str>>,
+}
+
+/// The adopted-library record of the last elaboration with its texts, in
+/// adoption order. The texts are shared, not copied.
+fn adopted_lib_records() -> Vec<AdoptedLib> {
+    let files = adopted_lib_files();
+    let texts = adopted_lib_texts_cell().lock().ok();
+    files
+        .into_iter()
+        .map(|(path, modules)| {
+            let text = texts.as_ref().and_then(|t| t.get(&path).cloned().flatten());
+            AdoptedLib {
+                path: path.to_string_lossy().into_owned(),
+                modules,
+                text,
+            }
+        })
+        .collect()
+}
+
+/// Make `libs` the adopted-library record, as if the elaboration that
+/// produced them had just run: a design loaded from the design cache then
+/// answers `adopted_lib_files` and `preprocess_adopted_lib` as the run that
+/// elaborated it did (aionhw/xezim#1723).
+pub fn restore_adopted_libs(libs: &[AdoptedLib]) {
+    clear_adopted_libs();
+    if let Ok(mut v) = adopted_lib_files_cell().lock() {
+        v.extend(
+            libs.iter()
+                .map(|l| (std::path::PathBuf::from(&l.path), l.modules.clone())),
+        );
+    }
+    if let Ok(mut t) = adopted_lib_texts_cell().lock() {
+        t.extend(
+            libs.iter()
+                .map(|l| (std::path::PathBuf::from(&l.path), l.text.clone())),
+        );
+    }
 }
 
 /// The text each adopted library file's definitions were parsed from, as
@@ -1272,10 +1355,24 @@ pub fn render_parse_diagnostics(
 /// (for its own diagnostics) can hand the result to
 /// `parse_and_elaborate_multi_preprocessed` instead of paying for a second,
 /// identical pass.
+/// Compact content fingerprint (`(byte_len, fnv1a_64)`) for a raw source text
+/// so `PreprocessedSources` can verify cache reuse without retaining a second
+/// full copy of every source file in memory (#721).
+fn source_fingerprint(src: &str) -> (usize, u64) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in src.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (src.len(), h)
+}
+
 pub struct PreprocessedSources {
-    /// The inputs the texts were produced from; a consumer checks these
-    /// before reusing the texts.
-    pub sources: Vec<String>,
+    /// Content fingerprints of the raw inputs the texts were produced from; a
+    /// consumer checks these before reusing the texts.
+    pub source_fingerprints: Vec<(usize, u64)>,
+    /// Line counts of the raw pre-preprocessing sources (parallel to `texts`).
+    pub source_orig_lines: Vec<u32>,
     pub source_files: Vec<String>,
     pub include_dirs: Vec<String>,
     pub defines: Vec<(String, Option<String>)>,
@@ -1298,6 +1395,7 @@ fn new_design_preprocessor(
     include_dirs: &[String],
     defines: &[(String, Option<String>)],
 ) -> preprocessor::Preprocessor {
+    sv_parser::set_default_nettype_none_seen(false);
     let mut pp = preprocessor::Preprocessor::new();
     for dir in include_dirs {
         pp.add_include_dir(std::path::PathBuf::from(dir));
@@ -1341,7 +1439,8 @@ pub fn preprocess_design(
         line_maps.push(pp.take_line_map());
     }
     PreprocessedSources {
-        sources: sources.to_vec(),
+        source_fingerprints: sources.iter().map(|s| source_fingerprint(s)).collect(),
+        source_orig_lines: sources.iter().map(|s| s.lines().count() as u32).collect(),
         source_files: source_files.to_vec(),
         include_dirs: include_dirs.to_vec(),
         defines: defines.to_vec(),
@@ -1369,10 +1468,15 @@ impl PreprocessedSources {
     ) -> bool {
         self.errors.is_empty()
             && self.texts.len() == sources.len()
+            && self.source_fingerprints.len() == sources.len()
             && self.source_files == source_files
             && self.include_dirs == include_dirs
             && self.defines == defines
-            && self.sources == sources
+            && self
+                .source_fingerprints
+                .iter()
+                .zip(sources.iter())
+                .all(|(&fp, s)| fp == source_fingerprint(s))
     }
 }
 
@@ -1399,6 +1503,32 @@ pub fn parse_and_elaborate_multi(
     )
 }
 
+/// Parse and elaborate directly from a completed [`PreprocessedSources`],
+/// allowing callers (such as `--compile`) to drop the raw source buffers before
+/// lexing, parsing, and hierarchy expansion (#721).
+pub fn parse_and_elaborate_preprocessed_owned(
+    pre: PreprocessedSources,
+    top_module_name: Option<&str>,
+    include_dirs: &[String],
+    defines: &[(String, Option<String>)],
+) -> Result<
+    (
+        crate::hasher::HashMap<String, SourceDefinition>,
+        elaborate::ElaboratedModule,
+    ),
+    String,
+> {
+    let source_files = pre.source_files.clone();
+    parse_and_elaborate_multi_inner(
+        None,
+        top_module_name,
+        include_dirs,
+        &source_files,
+        defines,
+        Some(pre),
+    )
+}
+
 /// `parse_and_elaborate_multi` reusing an earlier `preprocess_design` pass
 /// over the same inputs (checked with `PreprocessedSources::matches`; a
 /// mismatch preprocesses afresh).
@@ -1416,9 +1546,61 @@ pub fn parse_and_elaborate_multi_preprocessed(
     ),
     String,
 > {
+    let pre = pre.filter(|p| p.matches(sources, source_files, include_dirs, defines));
+    parse_and_elaborate_multi_inner(
+        Some(sources),
+        top_module_name,
+        include_dirs,
+        source_files,
+        defines,
+        pre,
+    )
+}
+
+fn parse_and_elaborate_multi_inner(
+    sources: Option<&[String]>,
+    top_module_name: Option<&str>,
+    include_dirs: &[String],
+    source_files: &[String],
+    defines: &[(String, Option<String>)],
+    pre: Option<PreprocessedSources>,
+) -> Result<
+    (
+        crate::hasher::HashMap<String, SourceDefinition>,
+        elaborate::ElaboratedModule,
+    ),
+    String,
+> {
     let _oom_trace = oom_trace::session();
+    let result = parse_and_elaborate_multi_traced(
+        sources,
+        top_module_name,
+        include_dirs,
+        source_files,
+        defines,
+        pre,
+    );
+    if let Err(message) = &result {
+        oom_trace::failure(message);
+    }
+    result
+}
+
+fn parse_and_elaborate_multi_traced(
+    sources: Option<&[String]>,
+    top_module_name: Option<&str>,
+    include_dirs: &[String],
+    source_files: &[String],
+    defines: &[(String, Option<String>)],
+    mut pre: Option<PreprocessedSources>,
+) -> Result<
+    (
+        crate::hasher::HashMap<String, SourceDefinition>,
+        elaborate::ElaboratedModule,
+    ),
+    String,
+> {
     let _census_session = sv_parser::census_session();
-    let mut pre = pre.filter(|p| p.matches(sources, source_files, include_dirs, defines));
     if let Some(p) = pre.as_ref() {
         if p.default_nettype_none {
             sv_parser::set_default_nettype_none_seen(true);
@@ -1427,6 +1609,15 @@ pub fn parse_and_elaborate_multi_preprocessed(
             sv_parser::record_unconnected_drive(name, *pull1);
         }
     }
+    let file_count = pre
+        .as_ref()
+        .map_or_else(|| sources.map_or(0, |s| s.len()), |p| p.texts.len());
+    let pre_orig_lines = pre
+        .as_mut()
+        .map(|p| std::mem::take(&mut p.source_orig_lines));
+    let pre_raw_lens: Option<Vec<usize>> = pre
+        .as_ref()
+        .map(|p| p.source_fingerprints.iter().map(|&(len, _)| len).collect());
     let mut pre_files = pre.as_mut().map(|p| {
         (
             std::mem::take(&mut p.texts).into_iter(),
@@ -1439,11 +1630,11 @@ pub fn parse_and_elaborate_multi_preprocessed(
     // `Span` is a byte offset into ITS file's preprocessed text, so these
     // are what runtime diagnostics need to turn a span into `file:line`
     // (see `ElaboratedModule::source_texts`).
-    let mut preprocessed_texts: Vec<String> = Vec::with_capacity(sources.len());
+    let mut preprocessed_texts: Vec<String> = Vec::with_capacity(file_count);
     // Line map of each preprocessed text back to the original files, for
     // `file:line:col` diagnostics through `include`s and macros.
     let mut line_maps: Vec<Option<sv_parser::source_map::LineMap>> =
-        Vec::with_capacity(sources.len());
+        Vec::with_capacity(file_count);
     // Which file defined each module/interface/program, by name. Captured
     // HERE — the only point where a description's originating file is still
     // known — and handed to runtime diagnostics via
@@ -1453,20 +1644,34 @@ pub fn parse_and_elaborate_multi_preprocessed(
     let mut pp = new_design_preprocessor(include_dirs, defines);
     let mut duplicate_definitions = duplicate_definitions::DuplicateDefinitions::default();
 
-    for (i, source) in sources.iter().enumerate() {
+    for i in 0..file_count {
+        let source_bytes = sources
+            .and_then(|s| s.get(i).map(String::len))
+            .or_else(|| pre_raw_lens.as_ref().and_then(|lens| lens.get(i).copied()))
+            .unwrap_or(0);
         let source_path = source_files.get(i).map(std::path::PathBuf::from);
         let label = source_files
             .get(i)
             .map(|s| s.as_str())
             .unwrap_or("<unnamed>");
-        let _oom_source = oom_trace::scope("preprocess", label, "", "");
+        // With the text preprocessed earlier, only lexing and parsing remain.
+        let _oom_source = oom_trace::scope(
+            if pre_files.is_some() {
+                "parse source"
+            } else {
+                "preprocess"
+            },
+            label,
+            "",
+            "",
+        );
         if compile_verbose() {
-            eprintln!("[compile] ({}/{}) parsing {}", i + 1, sources.len(), label);
+            eprintln!("[compile] ({}/{}) parsing {}", i + 1, file_count, label);
         } else {
             progress_status(&format!(
                 "[compile] parsing {}/{}: {}",
                 i + 1,
-                sources.len(),
+                file_count,
                 label.rsplit('/').next().unwrap_or(label)
             ));
         }
@@ -1479,6 +1684,10 @@ pub fn parse_and_elaborate_multi_preprocessed(
                 maps.next().unwrap_or_default(),
             ),
             None => {
+                let source = sources
+                    .and_then(|s| s.get(i))
+                    .map(String::as_str)
+                    .unwrap_or("");
                 pp.begin_top_level_file();
                 let text = pp.preprocess_file(source, source_path.as_deref());
                 (text, pp.take_line_map())
@@ -1495,7 +1704,7 @@ pub fn parse_and_elaborate_multi_preprocessed(
                 "Preprocessing failed in '{}' (file {} of {}):\n{}",
                 label,
                 i + 1,
-                sources.len(),
+                file_count,
                 pp.errors().join("\n")
             ));
         }
@@ -1503,7 +1712,7 @@ pub fn parse_and_elaborate_multi_preprocessed(
         oom_trace::checkpoint(
             "lex",
             &[
-                ("source_bytes", source.len()),
+                ("source_bytes", source_bytes),
                 ("preprocessed_bytes", preprocessed.len()),
             ],
         );
@@ -1536,7 +1745,7 @@ pub fn parse_and_elaborate_multi_preprocessed(
                 "Parse errors in '{}' (file {} of {}):\n{}",
                 label,
                 i + 1,
-                sources.len(),
+                file_count,
                 errs.join("\n")
             ));
         }
@@ -1548,10 +1757,15 @@ pub fn parse_and_elaborate_multi_preprocessed(
             shown.push(diagnostics::Severity::Info);
         }
         for sev in shown {
+            let warning = sev == diagnostics::Severity::Warning;
             for w in render_parse_diagnostics(&diags, sev, &preprocessed, line_map.as_ref(), label)
             {
                 progress_clear();
-                eprintln!("{}", w);
+                if warning {
+                    parse_warning(w);
+                } else {
+                    eprintln!("{}", w);
+                }
             }
         }
         if compile_verbose() {
@@ -1574,7 +1788,7 @@ pub fn parse_and_elaborate_multi_preprocessed(
                 "Strict check failed in '{}' (file {} of {}):\n{}",
                 label,
                 i + 1,
-                sources.len(),
+                file_count,
                 errs.join("\n")
             ));
         }
@@ -1598,7 +1812,7 @@ pub fn parse_and_elaborate_multi_preprocessed(
                 "Duplicate definition in '{}' (file {} of {}):\n{}",
                 label,
                 i + 1,
-                sources.len(),
+                file_count,
                 dup.errors.join("\n")
             ));
         }
@@ -1617,8 +1831,8 @@ pub fn parse_and_elaborate_multi_preprocessed(
                 ast::Description::Package(p) => Some(&p.name.name),
                 // File-scope classes, for the file:line of their methods in
                 // code coverage.
-                ast::Description::Class(c)
-                | ast::Description::PackageItem(ast::decl::PackageItem::Class(c)) => {
+                ast::Description::Class(c) => Some(&c.name.name),
+                ast::Description::PackageItem(ast::decl::PackageItem::Class(c)) => {
                     Some(&c.name.name)
                 }
                 _ => None,
@@ -1736,7 +1950,7 @@ pub fn parse_and_elaborate_multi_preprocessed(
     if !compile_verbose() {
         progress_status(&format!(
             "[compile] elaborating design ({} files parsed, {} definitions)...",
-            sources.len(),
+            file_count,
             all_descriptions.len()
         ));
     }
@@ -1759,8 +1973,14 @@ pub fn parse_and_elaborate_multi_preprocessed(
     elab.src_file_of_module = src_file_of_module;
     // Captured from the RAW sources — the only place the pre-preprocessing
     // line counts are still known.
-    elab.source_orig_lines = sources.iter().map(|s| s.lines().count() as u32).collect();
+    elab.source_orig_lines = match pre_orig_lines {
+        Some(lines) => lines,
+        None => sources
+            .map(|s| s.iter().map(|t| t.lines().count() as u32).collect())
+            .unwrap_or_default(),
+    };
     elab.source_orig_lines.extend(extra_orig_lines);
+    elab.adopted_libs = adopted_lib_records();
     Ok((defs, elab))
 }
 
@@ -2134,6 +2354,17 @@ fn parse_and_elaborate(
     scope_tree::build_design(&mut all_descriptions);
     oom_trace::checkpoint("prepare.scope_tree.ready", &[]);
     let cli = module_timescale_cli();
+    let lib_cli = library_cli_cell().lock().unwrap().clone();
+    elaborate::set_elab_library_sources(Default::default());
+    clear_adopted_libs();
+    // §3.14, §22.7: discover adopted library definitions before choosing the
+    // global precision. An unused library definition must not refine the tick.
+    let (mut library_defs, library_timescales) =
+        if !lib_cli.lib_dirs.is_empty() || !lib_cli.lib_files.is_empty() {
+            resolve_library_modules(&all_descriptions, include_dirs, lib_macros, &lib_cli)?
+        } else {
+            Default::default()
+        };
     // Deterministic: `module_timescale_exp` is filled by walking this map,
     // and its serialized order follows the order entries are inserted in.
     let mut eff_ts: crate::hasher::HashMap<String, (f64, f64)> = crate::hasher::HashMap::default();
@@ -2257,6 +2488,43 @@ fn parse_and_elaborate(
                     (elaborate::exp_to_secs(u), elaborate::exp_to_secs(p)),
                 );
             }
+        }
+    }
+    for (name, def) in &library_defs {
+        let items = match def {
+            SourceDefinition::Module(m) => &m.items,
+            SourceDefinition::Interface(i) => &i.items,
+            SourceDefinition::Program(p) => &p.items,
+            _ => continue,
+        };
+        let named = cli.named.get(name).copied();
+        if named.is_some() {
+            named_matched.insert(name.clone());
+        }
+        let directive = library_timescales.get(name).copied();
+        let mut unit = None;
+        let mut precision = None;
+        for item in items {
+            if let ast::decl::ModuleItem::TimeunitsDecl(td) = item {
+                if let Some(value) = &td.unit {
+                    unit = Some(elaborate::time_literal_to_exp(value));
+                }
+                if let Some(value) = &td.precision {
+                    precision = Some(elaborate::time_literal_to_exp(value));
+                }
+            }
+        }
+        let explicit = directive.is_some() || unit.is_some() || precision.is_some();
+        let effective = cli.force.or_else(|| {
+            if explicit {
+                let (du, dp) = directive.unwrap_or((-9, -9));
+                Some((unit.unwrap_or(du), precision.unwrap_or(dp)))
+            } else {
+                named.or(cli.global)
+            }
+        });
+        if let Some((u, p)) = effective {
+            eff_ts.insert(name.clone(), (elaborate::exp_to_secs(u), elaborate::exp_to_secs(p)));
         }
     }
     // §3.14.2.2 — a design that MIXES timed and untimed modules is a common
@@ -2580,6 +2848,7 @@ fn parse_and_elaborate(
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Checker(c)) => {
                 let m = ast::module::ModuleDeclaration {
+                    default_net_type: Some(ast::types::NetType::Wire),
                     lexical_parent: None,
                     attrs: Vec::new(),
                     kind: ast::module::ModuleKind::Module,
@@ -2595,23 +2864,23 @@ fn parse_and_elaborate(
                 definitions.insert(name, SourceDefinition::Module(Rc::new(m)));
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Let(l)) => {
-                top_level_lets.push(l);
+                top_level_lets.push(*l);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Function(mut f)) => {
                 let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
                 elaborate::rewrite_scope_time_semantics(&mut f.items, u, p, tick_s);
-                top_level_functions.push(f);
+                top_level_functions.push(*f);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Task(mut t)) => {
                 let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
                 elaborate::rewrite_scope_time_semantics(&mut t.items, u, p, tick_s);
-                top_level_tasks.push(t);
+                top_level_tasks.push(*t);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Nettype(n)) => {
-                top_level_nettypes.push(n);
+                top_level_nettypes.push(*n);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::DPIImport(di)) => {
-                top_level_dpi_imports.push(di);
+                top_level_dpi_imports.push(*di);
             }
             ast::Description::DPIImport(di) => {
                 top_level_dpi_imports.push(di);
@@ -2620,7 +2889,7 @@ fn parse_and_elaborate(
                 top_level_dpi_exports.push(e);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::DPIExport(e)) => {
-                top_level_dpi_exports.push(e);
+                top_level_dpi_exports.push(*e);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Parameter(p)) => {
                 top_level_params.push(p);
@@ -2634,7 +2903,7 @@ fn parse_and_elaborate(
                 top_level_nets.push(n);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Covergroup(cg)) => {
-                top_level_covergroups.push(cg);
+                top_level_covergroups.push(*cg);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Property(pd)) => {
                 top_level_assertion_decls.push(ast::decl::ModuleItem::PropertyDeclaration(pd));
@@ -2875,7 +3144,6 @@ fn parse_and_elaborate(
     // may contain hierarchical references into these definitions that this
     // scan cannot see yet. Keep all candidates until those sources can be
     // included in the dependency scan as well.
-    let lib_cli = library_cli_cell().lock().unwrap().clone();
     if !lib_cli.lib_dirs.is_empty() || !lib_cli.lib_files.is_empty() {
         needed_unit_params.extend(unit_param_usage.references(&top_level_params));
         needed_unit_assertions.extend(unit_assertion_usage.references(&top_level_assertion_decls));
@@ -3110,7 +3378,7 @@ fn parse_and_elaborate(
                     if let Some(items) = subst_body(&f.items, &f.ports) {
                         f.items = items.into();
                     }
-                    items.insert(0, ast::decl::ModuleItem::FunctionDeclaration(f));
+                    items.insert(0, ast::decl::ModuleItem::FunctionDeclaration(Box::new(f)));
                 }
                 for t in top_level_tasks.iter().rev() {
                     if needed_unit_subs.as_ref().is_some_and(|needed| {
@@ -3122,10 +3390,13 @@ fn parse_and_elaborate(
                     if let Some(items) = subst_body(&t.items, &t.ports) {
                         t.items = items.into();
                     }
-                    items.insert(0, ast::decl::ModuleItem::TaskDeclaration(t));
+                    items.insert(0, ast::decl::ModuleItem::TaskDeclaration(Box::new(t)));
                 }
                 for n in top_level_nettypes.iter().rev() {
-                    items.insert(0, ast::decl::ModuleItem::NettypeDeclaration(n.clone()));
+                    items.insert(
+                        0,
+                        ast::decl::ModuleItem::NettypeDeclaration(Box::new(n.clone())),
+                    );
                 }
                 for di in top_level_dpi_imports.iter().rev() {
                     let name = unit_subroutine_usage::dpi_import_name(di);
@@ -3181,7 +3452,10 @@ fn parse_and_elaborate(
                             if x.name.name == cg.name.name)
                     });
                     if !own {
-                        items.insert(0, ast::decl::ModuleItem::CovergroupDeclaration(cg.clone()));
+                        items.insert(
+                            0,
+                            ast::decl::ModuleItem::CovergroupDeclaration(Box::new(cg.clone())),
+                        );
                     }
                 }
                 // §3.12.1: keep shadowed constants under their qualified
@@ -3330,58 +3604,38 @@ fn parse_and_elaborate(
     // as the top and run. An include dir is a search path, not a compile list.
     let explicit_def_names: std::collections::HashSet<String> =
         definitions.keys().cloned().collect();
-    // A previous elaboration's library files on this thread must not locate
-    // this design's spans.
-    elaborate::set_elab_library_sources(Default::default());
-    // Nor may the library files it adopted, or the texts they were
-    // preprocessed to, reach this design's `--dump-merged-sv` or VPI model:
-    // both records are process-wide.
-    clear_adopted_libs();
-    if !lib_cli.lib_dirs.is_empty() || !lib_cli.lib_files.is_empty() {
-        resolve_library_modules(
-            &mut definitions,
-            include_dirs,
-            lib_macros,
-            &lib_cli,
-            &top_level_binds,
-        )?;
+    if !library_defs.is_empty() {
+        for (name, def) in &mut library_defs {
+            let (items, params) = match def {
+                SourceDefinition::Module(m) => {
+                    let m = Rc::make_mut(m);
+                    (&mut m.items, &mut m.params)
+                }
+                SourceDefinition::Interface(i) => {
+                    let i = Rc::make_mut(i);
+                    (&mut i.items, &mut i.params)
+                }
+                SourceDefinition::Program(p) => {
+                    let p = Rc::make_mut(p);
+                    (&mut p.items, &mut p.params)
+                }
+                _ => continue,
+            };
+            if let Some(&(unit_s, prec_s)) = eff_ts.get(name) {
+                elaborate::rewrite_module_delays_pub(items, unit_s, prec_s, tick_s);
+                elaborate::scope_time_param_ports_pub(params, unit_s, prec_s);
+            }
+        }
+        for (name, def) in library_defs {
+            if !definitions.contains_key(&name)
+                || matches!(definitions.get(&name), Some(SourceDefinition::Typedef(t)) if t.forward)
+            {
+                definitions.insert(name, def);
+            }
+        }
         let lib_hits = apply_param_overrides(&mut definitions, Some(&explicit_def_names))?;
         for (h, n) in param_override_hits.iter_mut().zip(lib_hits) {
             *h += n;
-        }
-
-        // A `-v`/`-y` library module is adopted AFTER the primary-source delay
-        // rewrite (above), so it never received a timescale — its `#delay`s
-        // stayed raw tick-unit values while the same module compiled as a
-        // primary source would be scaled. Apply `--module-timescale` (named,
-        // else global) to each newly-adopted library module so its delays scale
-        // consistently. Library modules with no CLI timescale keep tick units
-        // (their own `` `timescale `` directive is a separate, not-yet-captured
-        // path).
-        if cli.global.is_some() || !cli.named.is_empty() {
-            let lib_names: Vec<String> = definitions
-                .keys()
-                .filter(|n| !explicit_def_names.contains(*n))
-                .cloned()
-                .collect();
-            for name in lib_names {
-                let ts = cli.named.get(&name).copied().or(cli.global);
-                let Some((u, p)) = ts else { continue };
-                let unit_s = elaborate::exp_to_secs(u);
-                let prec_s = elaborate::exp_to_secs(p);
-                if let Some(SourceDefinition::Module(rc)) = definitions.get_mut(&name) {
-                    let m = Rc::make_mut(rc);
-                    elaborate::rewrite_module_delays_pub(&mut m.items, unit_s, prec_s, tick_s);
-                    elaborate::scope_time_param_ports_pub(&mut m.params, unit_s, prec_s);
-                    module_timescale_exp.insert(
-                        name.clone(),
-                        (
-                            elaborate::secs_to_exp(unit_s),
-                            elaborate::secs_to_exp(elaborate::exp_to_secs(p)),
-                        ),
-                    );
-                }
-            }
         }
     }
 
@@ -3924,9 +4178,10 @@ fn parse_and_elaborate(
             // two tops a net's resolution function never ran and the
             // one-driver rule was never checked.
             for n in top_level_nettypes.iter().rev() {
-                wrapper
-                    .items
-                    .insert(0, ast::decl::ModuleItem::NettypeDeclaration(n.clone()));
+                wrapper.items.insert(
+                    0,
+                    ast::decl::ModuleItem::NettypeDeclaration(Box::new(n.clone())),
+                );
             }
             let wrapper_name = wrapper.name.name.clone();
             definitions.insert(
@@ -4028,7 +4283,7 @@ fn parse_and_elaborate(
             top_level_functions
                 .iter()
                 .cloned()
-                .map(ast::decl::ModuleItem::FunctionDeclaration),
+                .map(|f| ast::decl::ModuleItem::FunctionDeclaration(Box::new(f))),
         );
         elaborate::elaborate_module_with_defs(
             elaborate::Definition::Module(&unit),
@@ -4090,13 +4345,23 @@ fn parse_and_elaborate(
                 target
             ));
         }
+        drop(bind_resolver);
     } else {
+        // Release the Pass-1 bind index before rebuilding so it does not stay
+        // resident across the second expansion pass (#721).
+        drop(bind_resolver);
         for pass in 0..64 {
             let binds = std::mem::take(&mut elab.resolved_binds);
             let timescales = std::mem::take(&mut elab.module_timescale_exp);
             let without_timescale = std::mem::take(&mut elab.modules_without_timescale);
             let unit = elab.timeunit_exp;
             let precision = elab.timeprecision_exp;
+            // Drop the previous elaborated design and return freed pages to the
+            // OS BEFORE starting the replacement elaboration so Pass 1 and Pass
+            // 2 never overlap in RAM (#721).
+            drop(elab);
+            release_free_memory();
+            oom_trace::checkpoint("bind_rebuild.memory_released", &[("rebuild_pass", pass + 1)]);
             elab = elaborate::elaborate_module_with_defs(
                 elab_def,
                 &params,
@@ -4168,6 +4433,7 @@ fn parse_and_elaborate(
     elaborate::expand_whole_struct_continuous_assigns(&mut elab);
     elab_phase("whole-struct assign expansion", &mut phase_t);
     // §28.8: bidirectional switches need every terminal's drivers in hand.
+    elaborate::validate_uwire_drivers(&elab)?;
     elaborate::resolve_bidirectional_switches(&mut elab);
     // §6.6.7: fold user-defined nettype drivers — after inlining, so drivers
     // arriving from several instances through ports resolve together with any
@@ -4229,9 +4495,16 @@ fn parse_and_elaborate(
             }
         }
     }
+    // Every class is registered now (the hoists above included).
+    elaborate::drop_forward_class_placeholders(&mut elab);
     // Instance-scoped class handles (an interface's `proxy` handle) are only
     // known after inlining; the root pass above never saw them.
     elaborate::null_init_class_handles(&mut elab);
+    // `decl_sites` and `seen_instance_paths` are only needed during
+    // elaboration; release them before artifact writing or simulator
+    // initialization (#721).
+    elab.decl_sites = crate::shared_names::SharedNameMap::default();
+    elab.seen_instance_paths = crate::hasher::HashSet::default();
     if std::env::var("XEZIM_ELAB_STATS").is_ok() {
         eprintln!(
             "[elab-stats] always_blocks={} initial_blocks={} cont_assigns={} pending_always={} pending_initial={} pending_cont_assign={} signals={} parameters={} arrays={} arrays_2d={} arrays_nd={} packed_struct_fields={}",
@@ -4425,10 +4698,10 @@ fn collect_bind_ancestors<'a>(scope: &'a str) -> Vec<&'a str> {
     ancestors
 }
 
-fn find_lexical_bind_target(
+fn find_lexical_bind_target<T: std::borrow::Borrow<str> + Eq + std::hash::Hash>(
     ancestors: &[&str],
     target_module: &str,
-    host_paths: &crate::hasher::HashSet<String>,
+    host_paths: &crate::hasher::HashSet<T>,
 ) -> Option<String> {
     ancestors
         .iter()
@@ -4438,13 +4711,13 @@ fn find_lexical_bind_target(
         .find(|candidate| host_paths.contains(candidate.as_str()))
 }
 
-fn eval_bind_path_target(
+fn eval_bind_path_target<T: std::borrow::Borrow<str> + Eq + std::hash::Hash>(
     path: &[ast::expr::HierPathSegment],
     target_module_name: &str,
     top_name: &str,
     unit_scope: bool,
     ancestors: &[&str],
-    host_paths: &crate::hasher::HashSet<String>,
+    host_paths: &crate::hasher::HashSet<T>,
     constants: &mut BindConstants<'_>,
 ) -> Result<Option<String>, String> {
     let mut joined = String::new();
@@ -4496,8 +4769,11 @@ fn eval_bind_path_target(
 struct IncrementalBindResolver<'a> {
     unit_binds: &'a [ast::decl::BindDirective],
     unit_params: &'a crate::hasher::HashMap<String, Value>,
-    host_paths: crate::hasher::HashSet<String>,
-    hosts_of: crate::hasher::HashMap<String, Vec<String>>,
+    host_paths: crate::hasher::HashSet<crate::shared_names::SharedName>,
+    hosts_of: crate::hasher::HashMap<
+        crate::shared_names::SharedName,
+        Vec<crate::shared_names::SharedName>,
+    >,
     indexed_instances: usize,
     top_indexed: bool,
     scanned_bind_sites: usize,
@@ -4536,20 +4812,24 @@ impl<'a> IncrementalBindResolver<'a> {
             crate::hasher::HashMap::default();
         if !self.top_indexed {
             self.top_indexed = true;
-            self.host_paths.insert(String::new());
-            let list = self.hosts_of.entry(elab.name.clone()).or_default();
+            let empty = crate::shared_names::SharedName::from("");
+            self.host_paths.insert(empty.clone());
+            let list = self
+                .hosts_of
+                .entry(crate::shared_names::SharedName::from(elab.name.as_str()))
+                .or_default();
             new_hosts_start
                 .entry(elab.name.as_str())
                 .or_insert(list.len());
-            list.push(String::new());
+            list.push(empty);
         }
         for inst in &elab.instances[self.indexed_instances..] {
-            self.host_paths.insert(inst.path.to_string());
-            let list = self.hosts_of.entry(inst.def_name.to_string()).or_default();
+            self.host_paths.insert(inst.path.clone());
+            let list = self.hosts_of.entry(inst.def_name.clone()).or_default();
             new_hosts_start
                 .entry(inst.def_name.as_str())
                 .or_insert(list.len());
-            list.push(inst.path.to_string());
+            list.push(inst.path.clone());
         }
         self.indexed_instances = elab.instances.len();
 
@@ -4621,7 +4901,7 @@ impl<'a> IncrementalBindResolver<'a> {
                         } else {
                             all_hosts.len()
                         };
-                        targets.extend(all_hosts[start..].iter().cloned());
+                        targets.extend(all_hosts[start..].iter().map(|p| p.to_string()));
                     }
                 } else {
                     let mut total_paths = 0usize;
@@ -4742,12 +5022,12 @@ fn resolve_instance_binds(
     }
     // A target names an instance by path or a module by name: index both
     // once, so selecting a target is a lookup rather than a scan.
-    let mut host_paths = crate::hasher::HashSet::default();
+    let mut host_paths: crate::hasher::HashSet<&str> = crate::hasher::HashSet::default();
     let mut hosts_of = crate::hasher::HashMap::<&str, Vec<&str>>::default();
-    host_paths.insert(String::new());
+    host_paths.insert("");
     hosts_of.entry(elab.name.as_str()).or_default().push("");
     for i in &elab.instances {
-        host_paths.insert(i.path.to_string());
+        host_paths.insert(i.path.as_str());
         hosts_of
             .entry(i.def_name.as_str())
             .or_default()
@@ -4881,6 +5161,7 @@ fn make_multi_top_wrapper(modules: &[String]) -> ast::module::ModuleDeclaration 
         .iter()
         .map(|name| {
             ast::decl::ModuleItem::ModuleInstantiation(ModuleInstantiation {
+                strength: None,
                 module_name: ast::Identifier {
                     name: name.clone(),
                     span: ast::Span::dummy(),
@@ -4903,6 +5184,7 @@ fn make_multi_top_wrapper(modules: &[String]) -> ast::module::ModuleDeclaration 
         })
         .collect();
     ast::module::ModuleDeclaration {
+        default_net_type: Some(ast::types::NetType::Wire),
         lexical_parent: None,
         attrs: vec![],
         kind: ast::module::ModuleKind::Module,
@@ -4920,12 +5202,16 @@ fn make_multi_top_wrapper(modules: &[String]) -> ast::module::ModuleDeclaration 
 }
 
 fn resolve_library_modules(
-    definitions: &mut crate::hasher::HashMap<String, SourceDefinition>,
+    primary: &[ast::Description],
     include_dirs: &[String],
     mut lib_macros: LibraryMacros,
     lib_cli: &LibraryCli,
-    unit_binds: &[ast::decl::BindDirective],
-) -> Result<(), String> {
+) -> Result<(
+    crate::hasher::HashMap<String, SourceDefinition>,
+    crate::hasher::HashMap<String, (i32, i32)>,
+), String> {
+    let mut definitions = crate::hasher::HashMap::default();
+    let mut timescales = crate::hasher::HashMap::default();
     fn collect_sv_files(
         dir: &std::path::Path,
         exts: &[String],
@@ -5010,6 +5296,10 @@ fn resolve_library_modules(
     // Per entry of `lib_sources.files`: its file, and whether it preprocessed
     // without errors (see `preprocess_adopted_lib`).
     let mut indexed: Vec<(std::path::PathBuf, bool)> = Vec::new();
+    fn library_unit_name(file: u32) -> String {
+        format!("$__xz_lib_unit_{file}")
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn index_library_file(
         path: std::path::PathBuf,
@@ -5024,6 +5314,7 @@ fn resolve_library_modules(
         lib_origins: &mut crate::hasher::HashMap<String, (std::path::PathBuf, bool, &'static str)>,
         lib_sources: &mut elaborate::LibrarySources,
         indexed: &mut Vec<(std::path::PathBuf, bool)>,
+        timescales: &mut crate::hasher::HashMap<String, (i32, i32)>,
     ) {
         let source = match read_library_file(&path) {
             Ok(s) => s,
@@ -5142,54 +5433,110 @@ fn resolve_library_modules(
             }
             parse_issue_files.push(path.clone());
         }
-        // §3.12.1 / §33.3: a library file is its own compilation unit, so a
-        // subroutine declared at ITS top level (typically an `include`d
-        // simulation-helper header) is visible, unqualified, to every module
-        // in that file. The primary-file path injects `$unit` subroutines into
-        // every module; mirror that here for the file's own modules — before
-        // this they were dropped on adoption, and a call to one was reported
-        // as an undeclared identifier.
-        let unit_subs: Vec<ast::decl::ModuleItem> = result
-            .source
-            .descriptions
-            .iter()
-            .filter_map(|d| match d {
-                ast::Description::PackageItem(ast::decl::PackageItem::Function(f)) => {
-                    Some(ast::decl::ModuleItem::FunctionDeclaration(f.clone()))
-                }
-                ast::Description::PackageItem(ast::decl::PackageItem::Task(t)) => {
-                    Some(ast::decl::ModuleItem::TaskDeclaration(t.clone()))
-                }
-                _ => None,
-            })
-            .collect();
-        elaborate::lower_verilog_2005_initializers(Some(&path), &mut result.source.descriptions);
+        // §3.12.1: a library file has its own compilation unit. Put its
+        // types and constants in a private scope, then import it into the
+        // definitions from that file so ANSI ports and bodies see the same
+        // declarations. Only adoption publishes the scope.
         let file_index = lib_sources.files.len() as u32;
+        let has_unit_types = result.source.descriptions.iter().any(|desc| {
+            matches!(desc,
+                ast::Description::TypedefDecl(_)
+                    | ast::Description::PackageItem(
+                        ast::decl::PackageItem::Typedef(_) | ast::decl::PackageItem::Parameter(_)
+                    ))
+        });
+        let unit_subroutines = || -> Vec<ast::decl::ModuleItem> {
+            result
+                .source
+                .descriptions
+                .iter()
+                .filter_map(|desc| match desc {
+                    ast::Description::PackageItem(ast::decl::PackageItem::Function(f)) => {
+                        Some(ast::decl::ModuleItem::FunctionDeclaration(f.clone()))
+                    }
+                    ast::Description::PackageItem(ast::decl::PackageItem::Task(t)) => {
+                        Some(ast::decl::ModuleItem::TaskDeclaration(t.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut unit_package = None;
+        let unit_items = if has_unit_types {
+            use ast::decl::{ImportDeclaration, ImportItem, ModuleItem, PackageItem};
+            let span = ast::Span::dummy();
+            let name = ast::Identifier {
+                name: library_unit_name(file_index),
+                span,
+            };
+            let items = result
+                .source
+                .descriptions
+                .iter()
+                .filter_map(|desc| match desc {
+                    ast::Description::TypedefDecl(td) => {
+                        Some(PackageItem::Typedef(Box::new(td.clone())))
+                    }
+                    ast::Description::ImportDecl(import) => Some(PackageItem::Import(import.clone())),
+                    ast::Description::PackageItem(
+                        item @ (PackageItem::Typedef(_)
+                        | PackageItem::Parameter(_)
+                        | PackageItem::Function(_)
+                        | PackageItem::Task(_)
+                        | PackageItem::Import(_)),
+                    ) => Some(item.clone()),
+                    _ => None,
+                })
+                .collect();
+            unit_package = Some(ast::module::PackageDeclaration {
+                attrs: vec![],
+                lifetime: None,
+                name: name.clone(),
+                items,
+                endlabel: None,
+                span,
+            });
+            vec![ModuleItem::ImportDeclaration(ImportDeclaration {
+                items: vec![ImportItem {
+                    package: name,
+                    item: None,
+                    span,
+                }],
+                span,
+            })]
+        } else {
+            unit_subroutines()
+        };
+        elaborate::lower_verilog_2005_initializers(Some(&path), &mut result.source.descriptions);
         let mut defined: Vec<String> = Vec::new();
         for desc in result.source.descriptions {
             match desc {
                 ast::Description::Module(mut m) => {
                     let name = m.name.name.clone();
                     if !lib.contains_key(&name) {
-                        for sub in unit_subs.iter().rev() {
-                            m.items.insert(0, sub.clone());
-                        }
+                        m.items.splice(..0, unit_items.iter().cloned());
                         lib.insert(name.clone(), SourceDefinition::Module(Rc::new(m)));
                         defined.push(name.clone());
                         lib_origins.insert(name, (path.clone(), explicit_v, "module"));
                     }
                 }
-                ast::Description::Interface(i) => {
+                ast::Description::Interface(mut i) => {
                     let name = i.name.name.clone();
                     if !lib.contains_key(&name) {
+                        if has_unit_types {
+                            i.items.splice(..0, unit_items.iter().cloned());
+                        }
                         lib.insert(name.clone(), SourceDefinition::Interface(Rc::new(i)));
                         defined.push(name.clone());
                         lib_origins.insert(name, (path.clone(), explicit_v, "interface"));
                     }
                 }
-                ast::Description::Program(p) => {
+                ast::Description::Program(mut p) => {
                     let name = p.name.name.clone();
                     if !lib.contains_key(&name) {
+                        if has_unit_types {
+                            p.items.splice(..0, unit_items.iter().cloned());
+                        }
                         lib.insert(name.clone(), SourceDefinition::Program(Rc::new(p)));
                         defined.push(name.clone());
                         lib_origins.insert(name, (path.clone(), explicit_v, "program"));
@@ -5232,7 +5579,15 @@ fn resolve_library_modules(
             }
         }
         if !defined.is_empty() {
+            if let Some(package) = unit_package {
+                let name = package.name.name.clone();
+                lib.insert(name.clone(), SourceDefinition::Package(Rc::new(package)));
+                defined.push(name);
+            }
             for name in defined {
+                if let Some(&(u, p)) = pp.module_timescales.get(&name) {
+                    timescales.insert(name.clone(), (elaborate::secs_to_exp(u), elaborate::secs_to_exp(p)));
+                }
                 lib_sources.def_file.insert(name, file_index);
             }
             lib_sources
@@ -5256,6 +5611,7 @@ fn resolve_library_modules(
             &mut lib_origins,
             &mut lib_sources,
             &mut indexed,
+            &mut timescales,
         );
     }
 
@@ -5273,30 +5629,48 @@ fn resolve_library_modules(
     // Adopt only library modules that satisfy an unresolved instantiation
     // reachable from the explicitly-compiled design, transitively (a pulled-in
     // library module may itself instantiate further library modules).
+    let mut known = std::collections::HashSet::new();
+    let mut forward_types = std::collections::HashSet::new();
+    let mut referrers = std::collections::HashMap::<String, std::collections::BTreeSet<String>>::new();
     let mut seed = std::collections::HashSet::new();
-    seed.extend(
-        unit_binds
-            .iter()
-            .map(|b| b.instantiation.module_name.name.clone()),
-    );
-    // Instantiated-name -> referring definition names. This is what turns an
-    // opaque "module 'X' not found" into an actionable note: it names WHICH
-    // module's body references X, so a user can check whether that reference
-    // even elaborates (a reference inside a dead `generate`/parameter branch
-    // is collected by this TEXTUAL scan but never needed at runtime — a
-    // commercial elaborator would report nothing for it).
-    let mut referrers: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
-        std::collections::HashMap::new();
-    for (def_name, def) in definitions.iter() {
-        let mut names = std::collections::HashSet::new();
-        instantiations(def, &mut names);
-        for n in &names {
-            referrers
-                .entry(n.clone())
-                .or_default()
-                .insert(def_name.clone());
+    for desc in primary {
+        let (name, items) = match desc {
+            ast::Description::Module(m) => (&m.name.name, m.items.as_slice()),
+            ast::Description::Interface(i) => (&i.name.name, i.items.as_slice()),
+            ast::Description::Program(p) => (&p.name.name, p.items.as_slice()),
+            ast::Description::Package(p) => (&p.name.name, &[][..]),
+            ast::Description::Class(c) => (&c.name.name, &[][..]),
+            ast::Description::Udp(u) => (&u.name.name, &[][..]),
+            ast::Description::TypedefDecl(t) => {
+                if t.forward {
+                    forward_types.insert(t.name.name.clone());
+                } else {
+                    forward_types.remove(&t.name.name);
+                }
+                (&t.name.name, &[][..])
+            }
+            ast::Description::Bind(b) => {
+                seed.insert(b.instantiation.module_name.name.clone());
+                continue;
+            }
+            _ => continue,
+        };
+        known.insert(name.clone());
+        let mut nested = vec![(name.as_str(), items)];
+        while let Some((scope, items)) = nested.pop() {
+            let mut refs = std::collections::HashSet::new();
+            collect_instantiated_modules(items, &mut refs);
+            for n in &refs {
+                referrers.entry(n.clone()).or_default().insert(scope.to_owned());
+            }
+            seed.extend(refs);
+            for item in items {
+                if let ast::decl::ModuleItem::NestedModule(m) = item {
+                    known.insert(m.name.name.clone());
+                    nested.push((&m.name.name, &m.items));
+                }
+            }
         }
-        seed.extend(names);
     }
     // Resolved in a fixed order: library files are read, and under
     // `--carry-lib-macros` their macros defined (§22.5.1), in the order
@@ -5308,7 +5682,7 @@ fn resolve_library_modules(
     let mut adopted: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut full_scan_done = false;
     while let Some(name) = work.pop() {
-        if definitions.contains_key(&name) {
+        if known.contains(&name) || definitions.contains_key(&name) {
             continue;
         }
         // Lazy `-y` resolution: try `<dir>/<name>.<ext>` first — the one
@@ -5339,6 +5713,7 @@ fn resolve_library_modules(
                     &mut lib_origins,
                     &mut lib_sources,
                     &mut indexed,
+                    &mut timescales,
                 );
             }
             if !lib.contains_key(&name) && !full_scan_done {
@@ -5357,6 +5732,7 @@ fn resolve_library_modules(
                         &mut lib_origins,
                         &mut lib_sources,
                         &mut indexed,
+                        &mut timescales,
                     );
                 }
             }
@@ -5383,13 +5759,23 @@ fn resolve_library_modules(
             instantiations(def, &mut more);
             let mut more: Vec<String> = more.into_iter().collect();
             more.sort_unstable_by(|a, b| b.cmp(a));
+            if let Some(&file) = lib_sources.def_file.get(&name) {
+                let unit = library_unit_name(file);
+                if let Some(decl @ SourceDefinition::Package(_)) = lib.get(&unit)
+                    && adopted.insert(unit.clone())
+                {
+                    let mut decl = decl.clone();
+                    scope_tree::adopt(&mut decl);
+                    definitions.insert(unit, decl);
+                }
+            }
             let mut def = def.clone();
             scope_tree::adopt(&mut def);
             definitions.insert(name.clone(), def);
             adopted.insert(name.clone());
             for n in more {
                 referrers.entry(n.clone()).or_default().insert(name.clone());
-                if !definitions.contains_key(&n) {
+                if !known.contains(&n) && !definitions.contains_key(&n) {
                     work.push(n);
                 }
             }
@@ -5490,11 +5876,7 @@ fn resolve_library_modules(
     // unresolved module ever pulled in. If any remain unfilled and unscanned
     // candidates exist, do the full scan now — old behavior, but only paid
     // when this actually matters.
-    if !pending.is_empty()
-        && definitions
-            .values()
-            .any(|d| matches!(d, SourceDefinition::Typedef(e) if e.forward))
-    {
+    if !pending.is_empty() && !forward_types.is_empty() {
         for path in std::mem::take(&mut pending) {
             index_library_file(
                 path,
@@ -5509,6 +5891,7 @@ fn resolve_library_modules(
                 &mut lib_origins,
                 &mut lib_sources,
                 &mut indexed,
+                &mut timescales,
             );
         }
     }
@@ -5574,7 +5957,8 @@ fn resolve_library_modules(
         g.extend(adopted_texts.into_iter().map(|(p, (_, t))| (p, t)));
     }
     elaborate::set_elab_library_sources(lib_sources);
-    Ok(())
+    timescales.retain(|name, _| adopted.contains(name));
+    Ok((definitions, timescales))
 }
 
 /// Set the log file for simulation output. Placeholder.

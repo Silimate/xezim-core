@@ -49,6 +49,8 @@ pub(super) struct ClassConstDecl {
     header_order: Vec<String>,
     /// Every value constant with its default initializer.
     values: Vec<(String, Option<Expression>)>,
+    /// §6.12: the constants declared with a real type, and which one.
+    real_kinds: HashMap<String, RealType>,
     /// The base class (§8.13): its constants are visible through this
     /// class's scope too.
     extends: Option<String>,
@@ -61,12 +63,19 @@ pub(super) struct ClassConstDecl {
 fn class_const_decl(c: &ClassDeclaration) -> ClassConstDecl {
     let mut header_order = Vec::new();
     let mut values = Vec::new();
+    let mut real_kinds = HashMap::default();
     for p in &c.params {
         match &p.kind {
-            ParameterKind::Data { assignments, .. } => {
+            ParameterKind::Data {
+                data_type,
+                assignments,
+            } => {
                 for a in assignments {
                     header_order.push(a.name.name.clone());
                     values.push((a.name.name.clone(), a.init.clone()));
+                    if let Some(kind) = class_const_real_kind(data_type, &a.dimensions) {
+                        real_kinds.insert(a.name.name.clone(), kind);
+                    }
                 }
             }
             ParameterKind::Type { assignments } => {
@@ -76,18 +85,24 @@ fn class_const_decl(c: &ClassDeclaration) -> ClassConstDecl {
     }
     for item in &c.items {
         if let ClassItem::Parameter(pd) = item {
-            if let ParameterKind::Data { assignments, .. } = &pd.kind {
-                values.extend(
-                    assignments
-                        .iter()
-                        .map(|a| (a.name.name.clone(), a.init.clone())),
-                );
+            if let ParameterKind::Data {
+                data_type,
+                assignments,
+            } = &pd.kind
+            {
+                for a in assignments {
+                    values.push((a.name.name.clone(), a.init.clone()));
+                    if let Some(kind) = class_const_real_kind(data_type, &a.dimensions) {
+                        real_kinds.insert(a.name.name.clone(), kind);
+                    }
+                }
             }
         }
     }
     ClassConstDecl {
         header_order,
         values,
+        real_kinds,
         extends: c.extends.as_ref().map(|e| e.name.name.clone()),
         extends_args: c
             .extends
@@ -102,6 +117,17 @@ fn class_const_decl(c: &ClassDeclaration) -> ClassConstDecl {
                     .collect()
             })
             .unwrap_or_default(),
+    }
+}
+
+/// §6.12, §6.20.2: the real type a scalar class constant is declared with.
+/// Only a type spelled without a typedef counts: a class constant is
+/// evaluated wherever it is referenced, so a typedef name would resolve in
+/// that scope rather than the class's.
+fn class_const_real_kind(dt: &DataType, dims: &[UnpackedDimension]) -> Option<RealType> {
+    match dt {
+        DataType::Real { kind, .. } if dims.is_empty() => Some(*kind),
+        _ => None,
     }
 }
 
@@ -344,12 +370,17 @@ pub(super) fn class_spec_consts(
         .iter()
         .take_while(|(n, _)| decl.header_order.contains(n))
         .count();
+    let conform = |n: &str, v: Value| match decl.real_kinds.get(n) {
+        Some(&kind) => conform_to_real_kind(&v, kind),
+        None => v,
+    };
     for (n, init) in &decl.values[..header_count] {
         let v = match (overrides.remove(n), init) {
             (Some(v), _) => v,
             (None, Some(init)) => eval_const_expr_val(init, &env),
             (None, None) => continue,
         };
+        let v = conform(n, v);
         env.insert(n.clone(), v.clone());
         own.push((n.clone(), v));
     }
@@ -368,6 +399,7 @@ pub(super) fn class_spec_consts(
             (None, Some(init)) => eval_const_expr_val(init, &env),
             (None, None) => continue,
         };
+        let v = conform(n, v);
         env.insert(n.clone(), v.clone());
         own.push((n.clone(), v));
     }
@@ -764,19 +796,31 @@ pub(super) fn class_const_scope(
             params.insert(n, v);
         }
     }
-    let mut bind = |name: &str, init: Option<&crate::ast::expr::Expression>| {
-        // A parameter with no default (`#(parameter int W)`) contributes
-        // nothing — leave it unbound so the dimension stays unresolved
-        // rather than silently binding zero.
-        if let Some(init) = init {
-            let v = eval_const_expr_val(init, &params);
-            params.insert(name.to_string(), v);
-        }
-    };
+    let mut bind =
+        |name: &str, init: Option<&crate::ast::expr::Expression>, real: Option<RealType>| {
+            // A parameter with no default (`#(parameter int W)`) contributes
+            // nothing — leave it unbound so the dimension stays unresolved
+            // rather than silently binding zero.
+            if let Some(init) = init {
+                let mut v = eval_const_expr_val(init, &params);
+                if let Some(kind) = real {
+                    v = conform_to_real_kind(&v, kind);
+                }
+                params.insert(name.to_string(), v);
+            }
+        };
     for p in &c.params {
-        if let crate::ast::decl::ParameterKind::Data { assignments, .. } = &p.kind {
+        if let crate::ast::decl::ParameterKind::Data {
+            data_type,
+            assignments,
+        } = &p.kind
+        {
             for a in assignments {
-                bind(&a.name.name, a.init.as_ref());
+                bind(
+                    &a.name.name,
+                    a.init.as_ref(),
+                    class_const_real_kind(data_type, &a.dimensions),
+                );
             }
         }
     }
@@ -784,9 +828,17 @@ pub(super) fn class_const_scope(
     // property declared after them.
     for item in &c.items {
         if let ClassItem::Parameter(pd) = item {
-            if let crate::ast::decl::ParameterKind::Data { assignments, .. } = &pd.kind {
+            if let crate::ast::decl::ParameterKind::Data {
+                data_type,
+                assignments,
+            } = &pd.kind
+            {
                 for a in assignments {
-                    bind(&a.name.name, a.init.as_ref());
+                    bind(
+                        &a.name.name,
+                        a.init.as_ref(),
+                        class_const_real_kind(data_type, &a.dimensions),
+                    );
                 }
             }
         }
@@ -1021,6 +1073,7 @@ fn elaborate_class_in_scope(
     let mut assoc_key_decl_types: HashMap<String, DataType> = HashMap::default();
     let mut queue_properties: HashMap<String, (u32, Option<u32>)> = HashMap::default();
     let mut queue_property_names = HashSet::default();
+    let mut queue_property_bounds = HashMap::default();
     let mut array_properties: HashMap<String, (i64, i64, u32)> = HashMap::default();
     let mut param_sized_props: HashMap<String, Vec<UnpackedDimension>> = HashMap::default();
     let mut array_nd_properties: HashMap<String, (Vec<(i64, i64)>, u32)> = HashMap::default();
@@ -1034,6 +1087,10 @@ fn elaborate_class_in_scope(
     let mut static_collections: Vec<(String, bool, u32)> = Vec::new();
     let mut static_assoc_key_types: HashMap<String, String> = HashMap::default();
     let mut static_assoc_index_props: HashMap<String, (u32, bool)> = HashMap::default();
+    let mut wildcard_assoc_props: HashSet<String> = HashSet::default();
+    let mut static_wildcard_assoc_props: HashSet<String> = HashSet::default();
+    let mut assoc_key_struct_props: HashMap<String, DataType> = HashMap::default();
+    let mut static_assoc_key_struct_props: HashMap<String, DataType> = HashMap::default();
     let mut static_fixed_arrays: Vec<(String, i64, i64, u32)> = Vec::new();
     let mut property_inits: HashMap<String, crate::ast::expr::Expression> = HashMap::default();
     let mut constraints = HashMap::default();
@@ -1045,8 +1102,10 @@ fn elaborate_class_in_scope(
     let mut local_typedef_dims: HashMap<String, Vec<UnpackedDimension>> = HashMap::default();
     for item in &c.items {
         if let ClassItem::Typedef(td) = item {
-            if !td.dimensions.is_empty() {
-                local_typedef_dims.insert(td.name.name.clone(), td.dimensions.clone());
+            let mut dims = td.dimensions.clone();
+            dims.extend(typedef_row_dims(&td.data_type, &local_typedef_dims));
+            if !dims.is_empty() {
+                local_typedef_dims.insert(td.name.name.clone(), dims);
             }
         }
     }
@@ -1134,6 +1193,18 @@ fn elaborate_class_in_scope(
                     ) {
                         queue_property_names.insert(decl.name.name.clone());
                     }
+                    if let Some(UnpackedDimension::Queue { max_size: Some(bound), .. }) =
+                        effective_dims.first()
+                    {
+                        let bound = if range_refs_class_header_param(c, bound, bound) {
+                            (**bound).clone()
+                        } else {
+                            const_eval_i64_with_params(bound, Some(const_scope))
+                                .map(|value| make_i64_literal(value, bound.span))
+                                .unwrap_or_else(|| (**bound).clone())
+                        };
+                        queue_property_bounds.insert(decl.name.name.clone(), bound);
+                    }
                     // `mem[N]` parses as an ASSOCIATIVE dimension keyed by
                     // "type N" (a bare identifier before `]` reads as a type).
                     // When `N` is a known constant and NOT a typedef, rewrite
@@ -1203,6 +1274,22 @@ fn elaborate_class_in_scope(
                     // Static member collections share one global store; route
                     // them out of the per-instance maps.
                     if is_static {
+                        // §8.25: a fixed static array is registered at the
+                        // default shape, then its declaring specialization
+                        // evaluates the original bounds for its own store.
+                        let spec_fixed = binds_values
+                            && match effective_dims.as_slice() {
+                            [UnpackedDimension::Expression { expr, .. }] => {
+                                const_eval_i64_with_params(expr, None).is_none()
+                            }
+                            [UnpackedDimension::Range { left, right, .. }] => {
+                                const_eval_i64_with_params(left, None).is_none()
+                                    || const_eval_i64_with_params(right, None).is_none()
+                            }
+                            _ => false,
+                        };
+                        let fixed_params = if spec_fixed { class_params } else { unpacked_params };
+                        let count_before = static_fixed_arrays.len();
                         // Second field is `is_associative` (NOT key-is-string).
                         match effective_dims.first() {
                             Some(UnpackedDimension::Associative {
@@ -1245,20 +1332,30 @@ fn elaborate_class_in_scope(
                                             ..
                                         }
                                     ) {
-                                        // A typedef'd key (`k12_t`) resolves through the
-                                        // installed typedef table; without it the
-                                        // index width fell back to 32 bits.
                                         let kt = class_local_typedef_target(c, kdt, u8::MAX);
-                                        let kw = typedefs_snapshot(|td| {
-                                            resolve_type_width(kt, class_params, td)
+                                        let struct_kt = TYPEDEF_SHAPES_TLS.with(|td| {
+                                            resolve_unpacked_struct_key_type(
+                                                Some(kt),
+                                                &td.borrow().0,
+                                            )
                                         });
-                                        if kw > 0 {
-                                            static_assoc_index_props.insert(
-                                                decl.name.name.clone(),
-                                                (kw, is_type_signed(kdt)),
-                                            );
+                                        if let Some(st) = struct_kt {
+                                            static_assoc_key_struct_props
+                                                .insert(decl.name.name.clone(), st);
+                                        } else {
+                                            let kw = typedefs_snapshot(|td| {
+                                                resolve_type_width(kt, class_params, td)
+                                            });
+                                            if kw > 0 {
+                                                static_assoc_index_props.insert(
+                                                    decl.name.name.clone(),
+                                                    (kw, is_type_signed(kt)),
+                                                );
+                                            }
                                         }
                                     }
+                                } else {
+                                    static_wildcard_assoc_props.insert(decl.name.name.clone());
                                 }
                             }
                             Some(UnpackedDimension::Queue { .. })
@@ -1284,7 +1381,7 @@ fn elaborate_class_in_scope(
                             // shared global store, the same way the
                             // queue/assoc statics above get one.
                             Some(UnpackedDimension::Expression { expr, .. }) => {
-                                if let Some(n) = const_eval_i64_with_params(expr, unpacked_params) {
+                                if let Some(n) = const_eval_i64_with_params(expr, fixed_params) {
                                     if n > 0 {
                                         static_fixed_arrays.push((
                                             decl.name.name.clone(),
@@ -1297,8 +1394,8 @@ fn elaborate_class_in_scope(
                             }
                             Some(UnpackedDimension::Range { left, right, .. }) => {
                                 if let (Some(l), Some(r)) = (
-                                    const_eval_i64_with_params(left, unpacked_params),
-                                    const_eval_i64_with_params(right, unpacked_params),
+                                    const_eval_i64_with_params(left, fixed_params),
+                                    const_eval_i64_with_params(right, fixed_params),
                                 ) {
                                     static_fixed_arrays.push((
                                         decl.name.name.clone(),
@@ -1313,6 +1410,10 @@ fn elaborate_class_in_scope(
                                 }
                             }
                             _ => {}
+                        }
+                        if spec_fixed && static_fixed_arrays.len() != count_before {
+                            param_sized_props
+                                .insert(decl.name.name.clone(), effective_dims.clone());
                         }
                     }
                     // A typedef'd key (`k12_t`) resolves through the class's
@@ -1405,18 +1506,24 @@ fn elaborate_class_in_scope(
                             // so the runtime narrows a wider index expression.
                             if !is_string_key {
                                 if let Some(kdt) = key_dt.as_ref() {
-                                    // A typedef'd key (`k12_t`) resolves through the
-                                    // installed typedef table; without it the
-                                    // index width fell back to 32 bits.
                                     let kt = class_local_typedef_target(c, kdt, u8::MAX);
-                                    let kw = typedefs_snapshot(|td| {
-                                        resolve_type_width(kt, class_params, td)
+                                    let struct_kt = TYPEDEF_SHAPES_TLS.with(|td| {
+                                        resolve_unpacked_struct_key_type(Some(kt), &td.borrow().0)
                                     });
-                                    if kw > 0 {
-                                        assoc_index_props.insert(
-                                            decl.name.name.clone(),
-                                            (kw, is_type_signed(kdt)),
-                                        );
+                                    if let Some(st) = struct_kt {
+                                        assoc_key_struct_props
+                                            .insert(decl.name.name.clone(), st);
+                                    } else {
+                                        let kw = typedefs_snapshot(|td| {
+                                            resolve_type_width(kt, class_params, td)
+                                        });
+                                        if kw > 0 {
+                                            let signed = TYPEDEF_SHAPES_TLS.with(|td| {
+                                                is_type_signed_resolved(kt, &td.borrow().0)
+                                            });
+                                            assoc_index_props
+                                                .insert(decl.name.name.clone(), (kw, signed));
+                                        }
                                     }
                                     if let DataType::IntegerVector { dimensions, .. }
                                     | DataType::Implicit { dimensions, .. } = kt
@@ -1428,6 +1535,8 @@ fn elaborate_class_in_scope(
                                         assoc_key_decl_types
                                             .insert(decl.name.name.clone(), kt.clone());
                                     }
+                                } else {
+                                    wildcard_assoc_props.insert(decl.name.name.clone());
                                 }
                             }
                         }
@@ -1738,7 +1847,7 @@ fn elaborate_class_in_scope(
                             is_signed,
                             is_real,
                             direction: None,
-                            value: v,
+                            value: v.into(),
                             type_name: get_type_name(&p.data_type).map(SharedName::from),
                         },
                     );
@@ -1773,7 +1882,7 @@ fn elaborate_class_in_scope(
                     property_types.insert(
                         cg_name.clone(),
                         DataType::TypeReference {
-                            name: TypeName {
+                            name: Box::new(TypeName {
                                 scopes: Vec::new(),
                                 name: Identifier {
                                     name: cg_name.clone(),
@@ -1781,7 +1890,7 @@ fn elaborate_class_in_scope(
                                 },
                                 span: cg.name.span,
                                 bound: Default::default(),
-                            },
+                            }),
                             dimensions: Vec::new(),
                             type_args: Vec::new(),
                             span: cg.name.span,
@@ -1796,7 +1905,7 @@ fn elaborate_class_in_scope(
                             is_signed: false,
                             is_real: false,
                             direction: None,
-                            value: Value::new(32),
+                            value: Value::new(32).into(),
                             type_name: Some(cg_name.as_str().into()),
                         },
                     );
@@ -1821,7 +1930,7 @@ fn elaborate_class_in_scope(
                 if m.qualifiers.contains(&ClassQualifier::Static) {
                     static_methods.insert(name.clone());
                 }
-                methods.insert(name, m.clone());
+                methods.insert(name, m.as_ref().clone());
             }
             ClassItem::Constraint(con) => {
                 constraints.insert(con.name.name.clone(), con.clone());
@@ -1939,7 +2048,7 @@ fn elaborate_class_in_scope(
                                     is_signed: is_type_signed(data_type),
                                     is_real: false,
                                     direction: None,
-                                    value: Value::zero(ew),
+                                    value: Value::zero(ew).into(),
                                     type_name: get_type_name(data_type).map(SharedName::from),
                                 },
                             );
@@ -2000,7 +2109,7 @@ fn elaborate_class_in_scope(
                             is_signed: implicit_no_dims || is_type_signed(data_type),
                             is_real: false,
                             direction: None,
-                            value: v,
+                            value: v.into(),
                             type_name: get_type_name(data_type).map(SharedName::from),
                         },
                     );
@@ -2086,7 +2195,9 @@ fn elaborate_class_in_scope(
             .items
             .iter()
             .filter_map(|it| match it {
-                ClassItem::Typedef(td) => Some(td.name.name.clone()),
+                ClassItem::Typedef(td) if !forward_nested_class_typedef(c, td) => {
+                    Some(td.name.name.clone())
+                }
                 _ => None,
             })
             .collect(),
@@ -2095,7 +2206,7 @@ fn elaborate_class_in_scope(
             .iter()
             .filter_map(|it| match it {
                 // §8.23: a struct member sized by a constant (`m[Q]`).
-                ClassItem::Typedef(td) => {
+                ClassItem::Typedef(td) if !forward_nested_class_typedef(c, td) => {
                     let dt = size_struct_member_dims(
                         &td.data_type,
                         const_scope,
@@ -2132,10 +2243,15 @@ fn elaborate_class_in_scope(
         assoc_key_decl_types,
         queue_properties,
         queue_property_names,
+        queue_property_bounds,
         property_inits,
         static_collections,
         static_assoc_key_types,
         static_assoc_index_props,
+        wildcard_assoc_props,
+        static_wildcard_assoc_props,
+        assoc_key_struct_props,
+        static_assoc_key_struct_props,
         static_fixed_arrays,
         array_properties,
         param_sized_props,

@@ -94,6 +94,7 @@ mod packed_widths;
 mod param_values;
 mod patterns;
 mod port_elision;
+mod port_unconnected;
 mod port_widths;
 mod prepare;
 mod resolver_state;
@@ -155,6 +156,7 @@ pub use packed_widths::*;
 pub(crate) use param_values::*;
 pub use patterns::*;
 pub use port_elision::*;
+use port_unconnected::*;
 use port_widths::*;
 pub use prepare::*;
 pub use semantic_checks::*;
@@ -310,20 +312,23 @@ pub(crate) fn param_trace(site: &str, key: &str, detail: &str) {
 /// Register each member of a packed-struct parameter under its dotted name
 /// (`Cfg.VLEN`), sliced out of the struct's packed value. Nested members
 /// come flattened (`A.B`), so the key is simply `<param>.<member path>`.
+/// §7.2.1: a member keeps its own declared signedness (`signs`, from
+/// `struct_member_signs`); the slice alone read `Cfg.M < 0` of a signed
+/// member as false.
 fn register_struct_param_members(
     mut insert: impl FnMut(String, Value),
     key: &str,
     val: &Value,
     fields: &[(String, u32, u32)],
+    signs: &[bool],
 ) {
-    for (member, off, w) in fields {
+    for (i, (member, off, w)) in fields.iter().enumerate() {
         if *w == 0 || off + w > val.width {
             continue;
         }
-        insert(
-            format!("{}.{}", key, member),
-            val.range_select((off + w - 1) as usize, *off as usize),
-        );
+        let mut v = val.range_select((off + w - 1) as usize, *off as usize);
+        v.is_signed = signs.get(i).copied().unwrap_or(false);
+        insert(format!("{}.{}", key, member), v);
     }
 }
 
@@ -592,6 +597,360 @@ fn type_trace_tls_refresh(at: &str, map: &HashMap<String, u32>) {
     }
 }
 
+/// Compact initial value for a [`Signal`] (aionhw/xezim#721).
+///
+/// Uniform integral values (all-`0`, all-`1`, all-`X`, or all-`Z`, of any
+/// width up to `u32::MAX`) pack into a single 8-byte tagged pointer on 64-bit
+/// targets with zero heap allocation — eliminating both the 32-byte inline
+/// `Value` overhead on every signal and `WidePlanes` heap buffers on >64-bit
+/// default-initialized buses. Non-uniform, real, fill, and zero-width values
+/// box a `Value` on the heap.
+#[cfg(target_pointer_width = "64")]
+pub struct SignalValue(*mut Value);
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::align_of::<Value>() >= 2 && std::mem::size_of::<SignalValue>() == 8);
+
+#[cfg(target_pointer_width = "64")]
+unsafe impl Send for SignalValue {}
+#[cfg(target_pointer_width = "64")]
+unsafe impl Sync for SignalValue {}
+
+#[cfg(not(target_pointer_width = "64"))]
+pub enum SignalValue {
+    Uniform {
+        bit: crate::value::LogicBit,
+        is_signed: bool,
+        width: u32,
+    },
+    Boxed(Box<Value>),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum SignalValueWire {
+    Uniform {
+        bit: crate::value::LogicBit,
+        is_signed: bool,
+        width: u32,
+    },
+    Custom(Value),
+}
+
+impl SignalValue {
+    #[cfg(target_pointer_width = "64")]
+    #[inline]
+    fn encode_inline(bit: crate::value::LogicBit, width: u32, is_signed: bool) -> *mut Value {
+        let bits: usize = 1
+            | ((bit.to_code() as usize) << 1)
+            | ((is_signed as usize) << 3)
+            | ((width as usize) << 4);
+        std::ptr::without_provenance_mut(bits)
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[inline]
+    fn decode_inline(&self) -> Option<(crate::value::LogicBit, u32, bool)> {
+        let addr = self.0.addr();
+        if addr & 1 != 0 {
+            let bit = crate::value::LogicBit::from_code(((addr >> 1) & 0b11) as u8);
+            let is_signed = ((addr >> 3) & 1) != 0;
+            let width = (addr >> 4) as u32;
+            Some((bit, width, is_signed))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[inline]
+    fn boxed_ref(&self) -> Option<&Value> {
+        if self.0.addr() & 1 == 0 {
+            // SAFETY: Non-tagged pointer was allocated via `Box::into_raw` and
+            // remains valid until `Drop`.
+            Some(unsafe { &*self.0 })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn uniform(bit: crate::value::LogicBit, width: u32, is_signed: bool) -> Self {
+        #[cfg(target_pointer_width = "64")]
+        {
+            Self(Self::encode_inline(bit, width, is_signed))
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            Self::Uniform {
+                bit,
+                is_signed,
+                width,
+            }
+        }
+    }
+
+    pub fn from_value(v: Value) -> Self {
+        if let Some(bit) = v.uniform_bit() {
+            return Self::uniform(bit, v.width, v.is_signed);
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            Self(Box::into_raw(Box::new(v)))
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            Self::Boxed(Box::new(v))
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        #[cfg(target_pointer_width = "64")]
+        {
+            if let Some((bit, width, is_signed)) = self.decode_inline() {
+                let mut v = match bit {
+                    crate::value::LogicBit::Zero => Value::zero(width),
+                    crate::value::LogicBit::One => Value::all_ones(width),
+                    crate::value::LogicBit::X => Value::all_x(width),
+                    crate::value::LogicBit::Z => Value::all_z(width),
+                };
+                v.is_signed = is_signed;
+                v
+            } else {
+                self.boxed_ref().expect("boxed SignalValue").clone()
+            }
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            match self {
+                Self::Uniform {
+                    bit,
+                    is_signed,
+                    width,
+                } => {
+                    let mut v = match bit {
+                        crate::value::LogicBit::Zero => Value::zero(*width),
+                        crate::value::LogicBit::One => Value::all_ones(*width),
+                        crate::value::LogicBit::X => Value::all_x(*width),
+                        crate::value::LogicBit::Z => Value::all_z(*width),
+                    };
+                    v.is_signed = *is_signed;
+                    v
+                }
+                Self::Boxed(v) => (**v).clone(),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn width(&self) -> u32 {
+        #[cfg(target_pointer_width = "64")]
+        {
+            match self.decode_inline() {
+                Some((_, width, _)) => width,
+                None => self.boxed_ref().expect("boxed SignalValue").width,
+            }
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            match self {
+                Self::Uniform { width, .. } => *width,
+                Self::Boxed(v) => v.width,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_signed(&self) -> bool {
+        #[cfg(target_pointer_width = "64")]
+        {
+            match self.decode_inline() {
+                Some((_, _, is_signed)) => is_signed,
+                None => self.boxed_ref().expect("boxed SignalValue").is_signed,
+            }
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            match self {
+                Self::Uniform { is_signed, .. } => *is_signed,
+                Self::Boxed(v) => v.is_signed,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_real(&self) -> bool {
+        #[cfg(target_pointer_width = "64")]
+        {
+            self.boxed_ref().is_some_and(|v| v.is_real)
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            matches!(self, Self::Boxed(v) if v.is_real)
+        }
+    }
+
+    #[inline]
+    pub fn has_xz(&self) -> bool {
+        #[cfg(target_pointer_width = "64")]
+        {
+            match self.decode_inline() {
+                Some((bit, _, _)) => {
+                    matches!(bit, crate::value::LogicBit::X | crate::value::LogicBit::Z)
+                }
+                None => self.boxed_ref().expect("boxed SignalValue").has_xz(),
+            }
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            match self {
+                Self::Uniform { bit, .. } => {
+                    matches!(bit, crate::value::LogicBit::X | crate::value::LogicBit::Z)
+                }
+                Self::Boxed(v) => v.has_xz(),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_signed(&mut self, signed: bool) {
+        #[cfg(target_pointer_width = "64")]
+        {
+            if let Some((bit, width, _)) = self.decode_inline() {
+                self.0 = Self::encode_inline(bit, width, signed);
+            } else {
+                // SAFETY: Non-tagged pointer is uniquely owned by `&mut self`.
+                unsafe { (*self.0).is_signed = signed };
+            }
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            match self {
+                Self::Uniform { is_signed, .. } => *is_signed = signed,
+                Self::Boxed(v) => v.is_signed = signed,
+            }
+        }
+    }
+
+    pub fn to_u64(&self) -> Option<u64> {
+        self.to_value().to_u64()
+    }
+
+    pub fn to_f64(&self) -> f64 {
+        self.to_value().to_f64()
+    }
+
+    pub fn to_bin_string(&self) -> String {
+        self.to_value().to_bin_string()
+    }
+
+    pub fn resize(&self, width: u32) -> Value {
+        self.to_value().resize(width)
+    }
+}
+
+impl From<Value> for SignalValue {
+    #[inline]
+    fn from(v: Value) -> Self {
+        Self::from_value(v)
+    }
+}
+
+impl Clone for SignalValue {
+    fn clone(&self) -> Self {
+        #[cfg(target_pointer_width = "64")]
+        {
+            if self.0.addr() & 1 != 0 {
+                Self(self.0)
+            } else {
+                Self(Box::into_raw(Box::new(
+                    self.boxed_ref().expect("boxed SignalValue").clone(),
+                )))
+            }
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            match self {
+                Self::Uniform {
+                    bit,
+                    is_signed,
+                    width,
+                } => Self::Uniform {
+                    bit: *bit,
+                    is_signed: *is_signed,
+                    width: *width,
+                },
+                Self::Boxed(v) => Self::Boxed(v.clone()),
+            }
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+impl Drop for SignalValue {
+    fn drop(&mut self) {
+        if self.0.addr() & 1 == 0 {
+            // SAFETY: Non-tagged pointer was allocated via `Box::into_raw` and
+            // is owned exclusively here.
+            unsafe { drop(Box::from_raw(self.0)) };
+        }
+    }
+}
+
+impl std::fmt::Debug for SignalValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.to_value().fmt(f)
+    }
+}
+
+impl PartialEq for SignalValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_value() == other.to_value()
+    }
+}
+
+impl Eq for SignalValue {}
+
+impl serde::Serialize for SignalValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[cfg(target_pointer_width = "64")]
+        let wire = match self.decode_inline() {
+            Some((bit, width, is_signed)) => SignalValueWire::Uniform {
+                bit,
+                is_signed,
+                width,
+            },
+            None => SignalValueWire::Custom(self.boxed_ref().expect("boxed SignalValue").clone()),
+        };
+        #[cfg(not(target_pointer_width = "64"))]
+        let wire = match self {
+            Self::Uniform {
+                bit,
+                is_signed,
+                width,
+            } => SignalValueWire::Uniform {
+                bit: *bit,
+                is_signed: *is_signed,
+                width: *width,
+            },
+            Self::Boxed(v) => SignalValueWire::Custom((**v).clone()),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SignalValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match SignalValueWire::deserialize(deserializer)? {
+            SignalValueWire::Uniform {
+                bit,
+                is_signed,
+                width,
+            } => Ok(Self::uniform(bit, width, is_signed)),
+            SignalValueWire::Custom(v) => Ok(Self::from_value(v)),
+        }
+    }
+}
+
 /// A resolved signal in the simulation model.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Signal {
@@ -601,7 +960,7 @@ pub struct Signal {
     pub is_real: bool,
     pub is_const: bool,
     pub direction: Option<PortDirection>,
-    pub value: Value,
+    pub value: SignalValue,
     /// Name of the data type (e.g. class name).
     pub type_name: Option<SharedName>,
 }
@@ -682,9 +1041,10 @@ impl ContinuousAssignExtras {
     }
 }
 
-/// A continuous assignment: assign lhs = rhs.
+/// Full continuous assignment payload for assignments with complex expressions,
+/// delays, drive strengths, or source-origin metadata.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ContinuousAssignment {
+pub struct FullContinuousAssignment {
     pub lhs: Expression,
     pub rhs: Expression,
     /// Delay in ticks (rise delay of the `#(rise, fall[, turnoff])` form).
@@ -700,25 +1060,231 @@ pub struct ContinuousAssignment {
     pub extras: Option<Box<ContinuousAssignExtras>>,
 }
 
-impl ContinuousAssignment {
-    pub fn plain(lhs: Expression, rhs: Expression) -> Self {
-        Self {
-            lhs,
-            rhs,
-            delay: 0,
-            rhs_parent_scoped: false,
-            extras: None,
+impl FullContinuousAssignment {
+    fn delays(&self) -> Option<&ContinuousAssignDelays> {
+        self.extras.as_deref().and_then(|e| e.delays.as_deref())
+    }
+
+    fn delays_mut(&mut self) -> &mut ContinuousAssignDelays {
+        self.extras
+            .get_or_insert_with(|| Box::new(ContinuousAssignExtras::default()))
+            .delays
+            .get_or_insert_with(|| Box::new(ContinuousAssignDelays::default()))
+    }
+
+    fn prune_extras(&mut self) {
+        if let Some(extras) = self.extras.as_deref_mut() {
+            if extras
+                .delays
+                .as_deref()
+                .is_some_and(ContinuousAssignDelays::is_empty)
+            {
+                extras.delays = None;
+            }
+            if extras.is_empty() {
+                self.extras = None;
+            }
         }
     }
 
+    pub fn delay_fall(&self) -> Option<u64> {
+        self.delays().and_then(|d| d.delay_fall)
+    }
+
+    pub fn delay_off(&self) -> Option<u64> {
+        self.delays().and_then(|d| d.delay_off)
+    }
+
+    pub fn gate_delay_fall(&self) -> Option<u64> {
+        self.delays().and_then(|d| d.gate_delay_fall)
+    }
+
+    pub fn delay_exprs(&self) -> Option<&DelayExpressions> {
+        self.delays().and_then(|d| d.delay_exprs.as_ref())
+    }
+
+    pub fn delay_select(&self) -> Option<(u32, u32, bool)> {
+        self.delays().and_then(|d| d.delay_select)
+    }
+
+    pub fn origin(&self) -> Option<&(crate::ast::Span, std::sync::Arc<str>)> {
+        self.extras.as_deref().and_then(|e| e.origin.as_ref())
+    }
+
+    pub fn take_origin(&mut self) -> Option<(crate::ast::Span, std::sync::Arc<str>)> {
+        let taken = self.extras.as_deref_mut().and_then(|e| e.origin.take());
+        if taken.is_some() {
+            self.prune_extras();
+        }
+        taken
+    }
+
+    pub fn take_delay_exprs(&mut self) -> Option<DelayExpressions> {
+        let taken = self
+            .extras
+            .as_deref_mut()
+            .and_then(|e| e.delays.as_deref_mut())
+            .and_then(|d| d.delay_exprs.take());
+        if taken.is_some() {
+            self.prune_extras();
+        }
+        taken
+    }
+
+    pub fn set_delay_fall(&mut self, value: Option<u64>) {
+        if value.is_some() {
+            self.delays_mut().delay_fall = value;
+        } else if let Some(d) = self
+            .extras
+            .as_deref_mut()
+            .and_then(|e| e.delays.as_deref_mut())
+        {
+            d.delay_fall = None;
+            self.prune_extras();
+        }
+    }
+
+    pub fn set_delay_off(&mut self, value: Option<u64>) {
+        if value.is_some() {
+            self.delays_mut().delay_off = value;
+        } else if let Some(d) = self
+            .extras
+            .as_deref_mut()
+            .and_then(|e| e.delays.as_deref_mut())
+        {
+            d.delay_off = None;
+            self.prune_extras();
+        }
+    }
+
+    pub fn set_delay_exprs(&mut self, value: Option<DelayExpressions>) {
+        if value.is_some() {
+            self.delays_mut().delay_exprs = value;
+        } else if let Some(d) = self
+            .extras
+            .as_deref_mut()
+            .and_then(|e| e.delays.as_deref_mut())
+        {
+            d.delay_exprs = None;
+            self.prune_extras();
+        }
+    }
+
+    pub fn set_origin(&mut self, value: Option<(crate::ast::Span, std::sync::Arc<str>)>) {
+        if value.is_some() {
+            self.extras
+                .get_or_insert_with(|| Box::new(ContinuousAssignExtras::default()))
+                .origin = value;
+        } else if let Some(extras) = self.extras.as_deref_mut() {
+            extras.origin = None;
+            self.prune_extras();
+        }
+    }
+
+    pub fn inherit_driver_metadata(&mut self, driver: &Self) {
+        self.set_delay_fall(driver.delay_fall());
+        self.set_delay_off(driver.delay_off());
+        self.set_delay_exprs(driver.delay_exprs().cloned());
+        self.set_origin(driver.origin().cloned());
+        self.rhs_parent_scoped = driver.rhs_parent_scoped;
+    }
+}
+
+/// A continuous assignment: `assign lhs = rhs`.
+///
+/// Plain zero-delay whole-signal copies with no origin or delay extras (most
+/// synthesized directional port connections) store two interned `SharedName`s
+/// in 24 bytes with zero `Expression` heap allocations; everything else boxes
+/// a [`FullContinuousAssignment`] (aionhw/xezim#721).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum ContinuousAssignment {
+    PlainLink {
+        lhs: SharedName,
+        rhs: SharedName,
+        rhs_parent_scoped: bool,
+    },
+    Full(Box<FullContinuousAssignment>),
+}
+
+impl ContinuousAssignment {
+    #[inline]
+    pub fn plain_ident_name(expr: &Expression) -> Option<&str> {
+        match &expr.kind {
+            ExprKind::Ident(h)
+                if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
+            {
+                Some(h.path[0].name.name.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn plain_link(
+        lhs: impl Into<SharedName>,
+        rhs: impl Into<SharedName>,
+        rhs_parent_scoped: bool,
+    ) -> Self {
+        Self::PlainLink {
+            lhs: lhs.into(),
+            rhs: rhs.into(),
+            rhs_parent_scoped,
+        }
+    }
+
+    pub fn plain(lhs: Expression, rhs: Expression) -> Self {
+        Self::plain_scoped(lhs, rhs, false)
+    }
+
+    pub fn with_same_metadata(lhs: Expression, rhs: Expression, template: &Self) -> Self {
+        match template {
+            Self::PlainLink {
+                rhs_parent_scoped, ..
+            } => Self::plain_scoped(lhs, rhs, *rhs_parent_scoped),
+            Self::Full(f) => {
+                if f.delay == 0 && f.extras.is_none() {
+                    Self::plain_scoped(lhs, rhs, f.rhs_parent_scoped)
+                } else {
+                    Self::Full(Box::new(FullContinuousAssignment {
+                        lhs,
+                        rhs,
+                        delay: f.delay,
+                        rhs_parent_scoped: f.rhs_parent_scoped,
+                        extras: f.extras.clone(),
+                    }))
+                }
+            }
+        }
+    }
+
+    pub fn plain_scoped(lhs: Expression, rhs: Expression, rhs_parent_scoped: bool) -> Self {
+        if let (Some(l), Some(r)) = (Self::plain_ident_name(&lhs), Self::plain_ident_name(&rhs)) {
+            return Self::PlainLink {
+                lhs: l.into(),
+                rhs: r.into(),
+                rhs_parent_scoped,
+            };
+        }
+        Self::Full(Box::new(FullContinuousAssignment {
+            lhs,
+            rhs,
+            delay: 0,
+            rhs_parent_scoped,
+            extras: None,
+        }))
+    }
+
     pub fn with_delay(lhs: Expression, rhs: Expression, delay: u64) -> Self {
-        Self {
+        if delay == 0 {
+            return Self::plain(lhs, rhs);
+        }
+        Self::Full(Box::new(FullContinuousAssignment {
             lhs,
             rhs,
             delay,
             rhs_parent_scoped: false,
             extras: None,
-        }
+        }))
     }
 
     pub fn with_extras(
@@ -754,35 +1320,154 @@ impl ContinuousAssignment {
         } else {
             None
         };
-        Self {
+        if delay == 0 && extras.is_none() {
+            return Self::plain_scoped(lhs, rhs, rhs_parent_scoped);
+        }
+        Self::Full(Box::new(FullContinuousAssignment {
             lhs,
             rhs,
             delay,
             rhs_parent_scoped,
             extras,
+        }))
+    }
+
+    #[inline]
+    pub fn as_plain_link(&self) -> Option<(&SharedName, &SharedName, bool)> {
+        match self {
+            Self::PlainLink {
+                lhs,
+                rhs,
+                rhs_parent_scoped,
+            } => Some((lhs, rhs, *rhs_parent_scoped)),
+            Self::Full(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_full(&self) -> Option<&FullContinuousAssignment> {
+        match self {
+            Self::Full(f) => Some(f),
+            Self::PlainLink { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_plain_link(&self) -> bool {
+        matches!(self, Self::PlainLink { .. })
+    }
+
+    #[inline]
+    pub fn delay(&self) -> u64 {
+        match self {
+            Self::PlainLink { .. } => 0,
+            Self::Full(f) => f.delay,
+        }
+    }
+
+    #[inline]
+    pub fn rhs_parent_scoped(&self) -> bool {
+        match self {
+            Self::PlainLink {
+                rhs_parent_scoped, ..
+            } => *rhs_parent_scoped,
+            Self::Full(f) => f.rhs_parent_scoped,
+        }
+    }
+
+    #[inline]
+    pub fn extras(&self) -> Option<&ContinuousAssignExtras> {
+        match self {
+            Self::PlainLink { .. } => None,
+            Self::Full(f) => f.extras.as_deref(),
+        }
+    }
+
+    pub fn lhs_ident_name(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Self::PlainLink { lhs, .. } => Some(std::borrow::Cow::Borrowed(lhs.as_str())),
+            Self::Full(f) => ident_flat_name(&f.lhs).map(std::borrow::Cow::Owned),
+        }
+    }
+
+    pub fn rhs_ident_name(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Self::PlainLink { rhs, .. } => Some(std::borrow::Cow::Borrowed(rhs.as_str())),
+            Self::Full(f) => ident_flat_name(&f.rhs).map(std::borrow::Cow::Owned),
+        }
+    }
+
+    pub fn lhs_expr(&self) -> std::borrow::Cow<'_, Expression> {
+        match self {
+            Self::PlainLink { lhs, .. } => std::borrow::Cow::Owned(make_ident_expr(lhs.as_str())),
+            Self::Full(f) => std::borrow::Cow::Borrowed(&f.lhs),
+        }
+    }
+
+    pub fn rhs_expr(&self) -> std::borrow::Cow<'_, Expression> {
+        match self {
+            Self::PlainLink { rhs, .. } => std::borrow::Cow::Owned(make_ident_expr(rhs.as_str())),
+            Self::Full(f) => std::borrow::Cow::Borrowed(&f.rhs),
+        }
+    }
+
+    pub fn make_full_mut(&mut self) -> &mut FullContinuousAssignment {
+        if let Self::PlainLink {
+            lhs,
+            rhs,
+            rhs_parent_scoped,
+        } = self
+        {
+            let full = Box::new(FullContinuousAssignment {
+                lhs: make_ident_expr(lhs.as_str()),
+                rhs: make_ident_expr(rhs.as_str()),
+                delay: 0,
+                rhs_parent_scoped: *rhs_parent_scoped,
+                extras: None,
+            });
+            *self = Self::Full(full);
+        }
+        match self {
+            Self::Full(f) => f,
+            Self::PlainLink { .. } => unreachable!(),
+        }
+    }
+
+    pub fn into_full(self) -> FullContinuousAssignment {
+        match self {
+            Self::Full(f) => *f,
+            Self::PlainLink {
+                lhs,
+                rhs,
+                rhs_parent_scoped,
+            } => FullContinuousAssignment {
+                lhs: make_ident_expr(lhs.as_str()),
+                rhs: make_ident_expr(rhs.as_str()),
+                delay: 0,
+                rhs_parent_scoped,
+                extras: None,
+            },
+        }
+    }
+
+    pub fn set_delay(&mut self, value: u64) {
+        if value == 0 && self.is_plain_link() {
+            return;
+        }
+        self.make_full_mut().delay = value;
+    }
+
+    pub fn set_rhs_parent_scoped(&mut self, value: bool) {
+        match self {
+            Self::PlainLink {
+                rhs_parent_scoped, ..
+            } => *rhs_parent_scoped = value,
+            Self::Full(f) => f.rhs_parent_scoped = value,
         }
     }
 
     fn delays(&self) -> Option<&ContinuousAssignDelays> {
-        self.extras.as_deref().and_then(|e| e.delays.as_deref())
-    }
-
-    fn delays_mut(&mut self) -> &mut ContinuousAssignDelays {
-        self.extras
-            .get_or_insert_with(|| Box::new(ContinuousAssignExtras::default()))
-            .delays
-            .get_or_insert_with(|| Box::new(ContinuousAssignDelays::default()))
-    }
-
-    fn prune_extras(&mut self) {
-        if let Some(extras) = self.extras.as_deref_mut() {
-            if extras.delays.as_deref().is_some_and(ContinuousAssignDelays::is_empty) {
-                extras.delays = None;
-            }
-            if extras.is_empty() {
-                self.extras = None;
-            }
-        }
+        self.extras().and_then(|e| e.delays.as_deref())
     }
 
     pub fn delay_fall(&self) -> Option<u64> {
@@ -806,94 +1491,91 @@ impl ContinuousAssignment {
     }
 
     pub fn origin(&self) -> Option<&(crate::ast::Span, std::sync::Arc<str>)> {
-        self.extras.as_deref().and_then(|e| e.origin.as_ref())
+        self.extras().and_then(|e| e.origin.as_ref())
     }
 
     pub fn set_delay_fall(&mut self, value: Option<u64>) {
-        if value.is_some() {
-            self.delays_mut().delay_fall = value;
-        } else if let Some(d) = self.extras.as_deref_mut().and_then(|e| e.delays.as_deref_mut()) {
-            d.delay_fall = None;
-            self.prune_extras();
+        if value.is_none() && self.is_plain_link() {
+            return;
         }
+        self.make_full_mut().set_delay_fall(value);
     }
 
     pub fn set_delay_off(&mut self, value: Option<u64>) {
-        if value.is_some() {
-            self.delays_mut().delay_off = value;
-        } else if let Some(d) = self.extras.as_deref_mut().and_then(|e| e.delays.as_deref_mut()) {
-            d.delay_off = None;
-            self.prune_extras();
+        if value.is_none() && self.is_plain_link() {
+            return;
         }
+        self.make_full_mut().set_delay_off(value);
     }
 
     pub fn set_gate_delay_fall(&mut self, value: Option<u64>) {
         if value.is_some() {
-            self.delays_mut().gate_delay_fall = value;
-        } else if let Some(d) = self.extras.as_deref_mut().and_then(|e| e.delays.as_deref_mut()) {
+            self.make_full_mut().delays_mut().gate_delay_fall = value;
+        } else if let Self::Full(f) = self
+            && let Some(d) = f.extras.as_deref_mut().and_then(|e| e.delays.as_deref_mut())
+        {
             d.gate_delay_fall = None;
-            self.prune_extras();
+            f.prune_extras();
         }
     }
 
     pub fn set_delay_exprs(&mut self, value: Option<DelayExpressions>) {
-        if value.is_some() {
-            self.delays_mut().delay_exprs = value;
-        } else if let Some(d) = self.extras.as_deref_mut().and_then(|e| e.delays.as_deref_mut()) {
-            d.delay_exprs = None;
-            self.prune_extras();
+        if value.is_none() && self.is_plain_link() {
+            return;
         }
+        self.make_full_mut().set_delay_exprs(value);
     }
 
     pub fn take_delay_exprs(&mut self) -> Option<DelayExpressions> {
-        let taken = self
-            .extras
-            .as_deref_mut()
-            .and_then(|e| e.delays.as_deref_mut())
-            .and_then(|d| d.delay_exprs.take());
-        if taken.is_some() {
-            self.prune_extras();
+        match self {
+            Self::PlainLink { .. } => None,
+            Self::Full(f) => f.take_delay_exprs(),
         }
-        taken
     }
 
     pub fn set_delay_select(&mut self, value: Option<(u32, u32, bool)>) {
         if value.is_some() {
-            self.delays_mut().delay_select = value;
-        } else if let Some(d) = self.extras.as_deref_mut().and_then(|e| e.delays.as_deref_mut()) {
+            self.make_full_mut().delays_mut().delay_select = value;
+        } else if let Self::Full(f) = self
+            && let Some(d) = f.extras.as_deref_mut().and_then(|e| e.delays.as_deref_mut())
+        {
             d.delay_select = None;
-            self.prune_extras();
+            f.prune_extras();
         }
     }
 
     pub fn set_origin(&mut self, value: Option<(crate::ast::Span, std::sync::Arc<str>)>) {
-        if value.is_some() {
-            self.extras
-                .get_or_insert_with(|| Box::new(ContinuousAssignExtras::default()))
-                .origin = value;
-        } else if let Some(extras) = self.extras.as_deref_mut() {
-            extras.origin = None;
-            self.prune_extras();
+        if value.is_none() && self.is_plain_link() {
+            return;
         }
+        self.make_full_mut().set_origin(value);
     }
 
     pub fn take_origin(&mut self) -> Option<(crate::ast::Span, std::sync::Arc<str>)> {
-        let taken = self.extras.as_deref_mut().and_then(|e| e.origin.take());
-        if taken.is_some() {
-            self.prune_extras();
+        match self {
+            Self::PlainLink { .. } => None,
+            Self::Full(f) => f.take_origin(),
         }
-        taken
     }
 }
 
 impl ContinuousAssignment {
     /// Keep the original driver context on each unpacked array element.
     pub fn inherit_driver_metadata(&mut self, driver: &Self) {
-        self.set_delay_fall(driver.delay_fall());
-        self.set_delay_off(driver.delay_off());
-        self.set_delay_exprs(driver.delay_exprs().cloned());
-        self.set_origin(driver.origin().cloned());
-        self.rhs_parent_scoped = driver.rhs_parent_scoped;
+        match driver {
+            Self::PlainLink {
+                rhs_parent_scoped, ..
+            } => {
+                self.set_rhs_parent_scoped(*rhs_parent_scoped);
+            }
+            Self::Full(d) => {
+                self.set_delay_fall(d.delay_fall());
+                self.set_delay_off(d.delay_off());
+                self.set_delay_exprs(d.delay_exprs().cloned());
+                self.set_origin(d.origin().cloned());
+                self.set_rhs_parent_scoped(d.rhs_parent_scoped);
+            }
+        }
     }
 }
 
@@ -912,6 +1594,8 @@ fn top_origin_scope() -> std::sync::Arc<str> {
 /// continuous-assign LHS/RHS.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UdpInstance {
+    /// §29: explicit strength of this output driver.
+    pub strength: Option<crate::ast::decl::PrimitiveStrength>,
     /// Primitive (UDP) name, for diagnostics.
     pub udp_name: String,
     /// Full instance path (e.g. `top.u_dff`), for diagnostics.
@@ -968,6 +1652,9 @@ pub struct ModulePath {
     pub srcs: Vec<String>,
     /// §30.4.4 condition in the flat namespace; `None` = always enabled.
     pub cond: Option<Expression>,
+    /// Unqualified condition and input edge for SDF path matching.
+    pub cond_text: Option<String>,
+    pub edge: Option<String>,
     /// §30.4.4.3 `ifnone`: enabled only while no conditional path from the
     /// same input is.
     pub ifnone: bool,
@@ -1051,7 +1738,7 @@ impl InitialBlock {
 /// serialized form is the `(formal, actual, two_state)` tuple either way.
 #[derive(Debug, Clone)]
 pub struct InputPortActual {
-    formal: String,
+    formal: SharedName,
     actual: InputActualExpr,
     two_state: bool,
 }
@@ -1062,15 +1749,15 @@ enum InputActualExpr {
     /// The entry of `ports` for the port name `formal[name_start..]`.
     Shared {
         ports: Rc<HashMap<String, Expression>>,
-        name_start: usize,
+        name_start: u32,
     },
 }
 
 impl InputPortActual {
     /// An actual that belongs to this record alone.
-    pub fn owned(formal: String, actual: Expression, two_state: bool) -> Self {
+    pub fn owned(formal: impl Into<SharedName>, actual: Expression, two_state: bool) -> Self {
         InputPortActual {
-            formal,
+            formal: formal.into(),
             actual: InputActualExpr::Owned(Box::new(actual)),
             two_state,
         }
@@ -1079,29 +1766,35 @@ impl InputPortActual {
     /// The actual `ports` holds for the port name `formal[name_start..]`.
     /// The entry must exist.
     fn shared(
-        formal: String,
+        formal: impl Into<SharedName>,
         name_start: usize,
         ports: Rc<HashMap<String, Expression>>,
         two_state: bool,
     ) -> Self {
-        debug_assert!(ports.contains_key(&formal[name_start..]));
+        let formal = formal.into();
+        debug_assert!(ports.contains_key(&formal.as_str()[name_start..]));
         InputPortActual {
             formal,
-            actual: InputActualExpr::Shared { ports, name_start },
+            actual: InputActualExpr::Shared {
+                ports,
+                name_start: u32::try_from(name_start).expect("port path exceeds u32"),
+            },
             two_state,
         }
     }
 
     /// The port's hierarchical name (`u.v.port`).
     pub fn formal(&self) -> &str {
-        &self.formal
+        self.formal.as_str()
     }
 
     /// The connected expression, in the parent's scope.
     pub fn actual(&self) -> &Expression {
         match &self.actual {
             InputActualExpr::Owned(actual) => actual,
-            InputActualExpr::Shared { ports, name_start } => &ports[&self.formal[*name_start..]],
+            InputActualExpr::Shared { ports, name_start } => {
+                &ports[&self.formal.as_str()[*name_start as usize..]]
+            }
         }
     }
 
@@ -1318,9 +2011,9 @@ fn callable_body_names_scopes(items: &[Statement]) -> bool {
             K::WaitOrder { pass, fail, .. } => {
                 [pass, fail].into_iter().flatten().any(|st| nested(st))
             }
+            K::ForeachTail(ft) => nested(&ft.body),
             K::For { body, .. }
             | K::Foreach { body, .. }
-            | K::ForeachTail { body, .. }
             | K::Forever { body }
             | K::ForeverTail { body }
             | K::RsAction { body }
@@ -1372,6 +2065,23 @@ pub struct PendingInitial {
     pub gen_scope: String,
 }
 
+/// Rare drive-strength and delay expressions for a [`PendingContAssign`],
+/// boxed so plain undelayed deferred assignments pay only an 8-byte `None`
+/// pointer (aionhw/xezim#721).
+#[derive(Debug, Clone)]
+pub struct PendingContAssignExtras {
+    /// §10.3.1 / §21.2.1.5 drive strength (`(weak0, weak1)`, …) of the
+    /// source `assign`; wrapped into the `$__weak`/`$__pull`/… marker at
+    /// materialize time.
+    pub strength: Option<String>,
+    /// `assign #N ...` delay expression, unevaluated so parameters resolve
+    /// per-instance at materialize time.
+    pub delay_source: Option<std::rc::Rc<Expression>>,
+    /// §10.3.3 fall / turn-off delays of the `#(rise, fall[, turnoff])` form.
+    pub delay_fall_source: Option<std::rc::Rc<Expression>>,
+    pub delay_off_source: Option<std::rc::Rc<Expression>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingContAssign {
     pub lhs_source: std::rc::Rc<Expression>,
@@ -1379,24 +2089,71 @@ pub struct PendingContAssign {
     pub lhs_is_net_initializer: bool,
     pub rhs_source: std::rc::Rc<Expression>,
     pub ctx: std::rc::Rc<RewriteCtx>,
-    /// §10.3.1 / §21.2.1.5 drive strength (`(weak0, weak1)`, …) of the
-    /// source `assign`; wrapped into the `$__weak`/`$__pull`/… marker at
-    /// materialize time, exactly as the top-module path does. Dropping it
-    /// left an inlined sub-module driver with no strength marker, so it was
-    /// folded as STRONG against the net's other drivers (#1063).
-    pub strength: Option<String>,
-    /// `assign #N ...` delay expression, unevaluated: parameters it names
-    /// resolve per-instance, so it is rewritten with `ctx` and evaluated at
-    /// materialize time against the flattened parameter table. Dropping it
-    /// (the old behavior) silently ran every inlined delayed assign with
-    /// zero delay — a `#3` clock echo inside a DUT tracked undelayed.
-    pub delay_source: Option<std::rc::Rc<Expression>>,
-    /// §10.3.3 fall / turn-off delays of the `#(rise, fall[, turnoff])` form.
-    pub delay_fall_source: Option<std::rc::Rc<Expression>>,
-    pub delay_off_source: Option<std::rc::Rc<Expression>>,
+    /// Optional strength and delay source expressions.
+    pub extras: Option<Box<PendingContAssignExtras>>,
     /// Span of the source statement for an `assign` or a net declaration
     /// assignment; see `ContinuousAssignment::origin`.
     pub origin_span: Option<crate::ast::Span>,
+}
+
+impl PendingContAssign {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        lhs_source: std::rc::Rc<Expression>,
+        lhs_is_net_initializer: bool,
+        rhs_source: std::rc::Rc<Expression>,
+        ctx: std::rc::Rc<RewriteCtx>,
+        strength: Option<String>,
+        delay_source: Option<std::rc::Rc<Expression>>,
+        delay_fall_source: Option<std::rc::Rc<Expression>>,
+        delay_off_source: Option<std::rc::Rc<Expression>>,
+        origin_span: Option<crate::ast::Span>,
+    ) -> Self {
+        let extras = if strength.is_some()
+            || delay_source.is_some()
+            || delay_fall_source.is_some()
+            || delay_off_source.is_some()
+        {
+            Some(Box::new(PendingContAssignExtras {
+                strength,
+                delay_source,
+                delay_fall_source,
+                delay_off_source,
+            }))
+        } else {
+            None
+        };
+        Self {
+            lhs_source,
+            lhs_is_net_initializer,
+            rhs_source,
+            ctx,
+            extras,
+            origin_span,
+        }
+    }
+
+    pub fn strength(&self) -> Option<&str> {
+        self.extras.as_deref().and_then(|e| e.strength.as_deref())
+    }
+
+    pub fn delay_source(&self) -> Option<&Expression> {
+        self.extras
+            .as_deref()
+            .and_then(|e| e.delay_source.as_deref())
+    }
+
+    pub fn delay_fall_source(&self) -> Option<&Expression> {
+        self.extras
+            .as_deref()
+            .and_then(|e| e.delay_fall_source.as_deref())
+    }
+
+    pub fn delay_off_source(&self) -> Option<&Expression> {
+        self.extras
+            .as_deref()
+            .and_then(|e| e.delay_off_source.as_deref())
+    }
 }
 
 impl PendingAlways {
@@ -1559,7 +2316,7 @@ impl PendingContAssign {
         // marker and `resolve_multi_driver_nets` folded it as STRONG, so a
         // `(weak0, weak1)` pull lost to—and fought—the net's real driver
         // (#1063).
-        let mut rhs = match self.strength.as_deref().and_then(strength_marker) {
+        let mut rhs = match self.strength().and_then(strength_marker) {
             Some((marker, code)) => make_syscall(
                 marker,
                 vec![rhs.clone(), strength_code_literal(code, rhs.span)],
@@ -1574,12 +2331,12 @@ impl PendingContAssign {
             self.ctx.upward.borrow().packages.contains(n)
         });
         let operands = [
-            &self.delay_source,
-            &self.delay_fall_source,
-            &self.delay_off_source,
+            self.delay_source(),
+            self.delay_fall_source(),
+            self.delay_off_source(),
         ]
         .map(|src| {
-            src.as_deref().map(|d| {
+            src.map(|d| {
                 rewrite_expr(
                     d,
                     &self.ctx.prefix,
@@ -1798,6 +2555,10 @@ pub struct ElaboratedClass {
     pub queue_properties: HashMap<String, (u32, Option<u32>)>,
     /// §7.10: queue declarations among queue/dynamic-array properties.
     pub queue_property_names: HashSet<String>,
+    /// §7.10 and §8.25: the declared upper index of each bounded queue,
+    /// evaluated in the declaring class with its actual value parameters.
+    #[serde(default)]
+    pub queue_property_bounds: HashMap<String, Expression>,
     /// Initializer expressions for scalar properties (`int x = EXPR;`). Held so
     /// they can be re-evaluated at instantiation against the live parameter
     /// table — `elaborate_class` runs before package params are bound, so a
@@ -1826,8 +2587,19 @@ pub struct ElaboratedClass {
     /// `handle#member` dispatch), so statics keep their own map. Consulted by
     /// `assoc_index_width_for` for a per-spec `Class#spec::member` key so
     /// `foreach` binds a SIGNED index with its true width.
+    /// static members (`static_assoc_key_types`), kept out of per-instance maps.
     #[serde(default)]
     pub static_assoc_index_props: HashMap<String, (u32, bool)>,
+    /// Wildcard `[*]` associative properties (`m[*]`), per-instance and static.
+    #[serde(default)]
+    pub wildcard_assoc_props: HashSet<String>,
+    #[serde(default)]
+    pub static_wildcard_assoc_props: HashSet<String>,
+    /// Unpacked-struct key types for associative properties (§7.8.5).
+    #[serde(default)]
+    pub assoc_key_struct_props: HashMap<String, DataType>,
+    #[serde(default)]
+    pub static_assoc_key_struct_props: HashMap<String, DataType>,
     /// §8.25: the KEY type of an instance assoc member whose packed range
     /// depends on a class parameter (`logic [7:0] m[a_t]` with
     /// `typedef logic [AW-1:0] a_t;`). `assoc_index_props` holds the width at
@@ -2005,6 +2777,10 @@ pub struct ElabInstance {
 #[derive(Debug, serde::Deserialize)]
 pub struct ElaboratedModule {
     pub name: String,
+    /// The default net type of the top definition (§22.8).
+    pub default_net_type: Option<NetType>,
+    /// Non-wire kinds and `none` for instantiated definitions (§37.3).
+    pub default_net_types: HashMap<String, Option<NetType>>,
     /// Global simulation tick in seconds — the finest `timescale` precision
     /// across the design (default 1e-9 = 1 ns when none is finer). Delays are
     /// pre-scaled to this unit at elaboration; the simulator counts ticks of it.
@@ -2049,6 +2825,8 @@ pub struct ElaboratedModule {
     /// resolution against each terminal's own drivers.
     #[serde(default)]
     pub tran_switches: Vec<TranSwitch>,
+    #[serde(skip)]
+    pending_switch_implicit_nets: Vec<(String, Option<NetType>)>,
     /// §29 User-Defined Primitive instances (flattened).
     #[serde(default)]
     pub udp_instances: Vec<UdpInstance>,
@@ -2115,6 +2893,12 @@ pub struct ElaboratedModule {
     /// arrays are excluded (handled by the `bool` flag above).
     #[serde(default)]
     pub assoc_index_widths: HashMap<String, (u32, bool)>,
+    /// Wildcard `[*]` associative arrays (§7.8.1).
+    #[serde(default)]
+    pub wildcard_assoc_arrays: HashSet<String>,
+    /// Unpacked-struct key types for associative arrays (§7.8.5).
+    #[serde(default)]
+    pub assoc_key_struct_types: HashMap<String, DataType>,
     /// Class definitions: name -> elaborated class.
     pub classes: HashMap<String, std::sync::Arc<ElaboratedClass>>,
     /// Covergroup definitions: name -> AST declaration.
@@ -2480,8 +3264,15 @@ pub struct ElaboratedModule {
     /// ("parameter", "enum member of state_e", "imported from pkg p") because
     /// the surprise in these errors is usually not WHERE the first declaration
     /// is but WHAT it is.
-    #[serde(default)]
-    pub decl_sites: HashMap<String, (Span, String, bool)>,
+    /// Transient elaboration bookkeeping (cleared at the end of elaboration
+    /// and omitted from compiled artifacts, aionhw/xezim#721).
+    #[serde(skip)]
+    pub decl_sites: SharedNameMap<(Span, std::borrow::Cow<'static, str>, bool)>,
+    /// Duplicate instance-name guard during hierarchy expansion. Uses
+    /// `SharedName` so each entry shares its allocation with `ElabInstance.path`
+    /// instead of allocating per-instance strings in `decl_sites` (#721).
+    #[serde(skip)]
+    pub(crate) seen_instance_paths: HashSet<SharedName>,
     /// §26.3: names declared in packages this module does NOT import (see
     /// `compute_foreign_package_names`). A local declaration of one of these
     /// is legal and must win — they are only visible at all because package
@@ -2672,6 +3463,13 @@ pub struct ElaboratedModule {
     /// `source_texts`.
     #[serde(skip)]
     pub source_line_maps: Vec<Option<sv_parser::source_map::LineMap>>,
+    /// The `-v`/`-y` library files elaboration adopted definitions from, in
+    /// adoption order (`crate::adopted_lib_files`), with the text each was
+    /// preprocessed to. Serialized so that a run that loads the design
+    /// instead of elaborating it (a design-cache hit) can restore that
+    /// record with `crate::restore_adopted_libs` and see the same library
+    /// definitions as the run that elaborated it (aionhw/xezim#1723).
+    pub adopted_libs: Vec<crate::AdoptedLib>,
 }
 
 /// A `tran` / `tranif0` / `tranif1` primitive: two terminals and an optional
@@ -2722,8 +3520,10 @@ impl ElaboratedModule {
             // with. This one supersedes it, so overwrite rather than remove:
             // callers record their site at inconsistent points relative to
             // this check, and some never do.
-            self.decl_sites
-                .insert(name.to_string(), (span, kind.to_string(), true));
+            self.decl_sites.insert(
+                name.to_string(),
+                (span, std::borrow::Cow::Owned(kind.to_string()), true),
+            );
         }
         claimed
     }
@@ -2738,8 +3538,15 @@ impl ElaboratedModule {
     /// "prefer this module's file" hint: for a declaration that came from
     /// somewhere else (a package's enum member, an imported parameter) the
     /// hint would confidently name the wrong file.
-    pub fn note_decl_site(&mut self, name: &str, span: Span, kind: &str, own_scope: bool) {
-        if own_scope && kind == "parameter/localparam" {
+    pub fn note_decl_site(
+        &mut self,
+        name: &str,
+        span: Span,
+        kind: impl Into<std::borrow::Cow<'static, str>>,
+        own_scope: bool,
+    ) {
+        let kind: std::borrow::Cow<'static, str> = kind.into();
+        if own_scope && kind.as_ref() == "parameter/localparam" {
             self.declared_parameters.insert(name.to_string());
         }
         if span.start == 0 && span.end == 0 {
@@ -2747,7 +3554,7 @@ impl ElaboratedModule {
         }
         self.decl_sites
             .entry(name.to_string())
-            .or_insert_with(|| (span, kind.to_string(), own_scope));
+            .or_insert_with(|| (span, kind, own_scope));
     }
 
     /// §23.2.2.1: a non-ANSI port declared without a net or variable type may
@@ -2836,6 +3643,8 @@ impl ElaboratedModule {
     pub fn new(name: String) -> Self {
         Self {
             name,
+            default_net_type: Some(NetType::Wire),
+            default_net_types: HashMap::default(),
             tick_s: default_tick_s(),
             signals: SharedNameMap::default(),
             typed_decls: HashMap::default(),
@@ -2845,6 +3654,7 @@ impl ElaboratedModule {
             port_order: Vec::new(),
             continuous_assigns: Vec::new(),
             tran_switches: Vec::new(),
+            pending_switch_implicit_nets: Vec::new(),
             udp_instances: Vec::new(),
             always_blocks: Vec::new(),
             initial_blocks: Vec::new(),
@@ -2861,6 +3671,8 @@ impl ElaboratedModule {
             associative_arrays: HashMap::default(),
             assoc_elem_widths: HashMap::default(),
             assoc_index_widths: HashMap::default(),
+            wildcard_assoc_arrays: HashSet::default(),
+            assoc_key_struct_types: HashMap::default(),
             classes: HashMap::default(),
             covergroups: HashMap::default(),
             functions: FuncTable::default(),
@@ -2941,7 +3753,8 @@ impl ElaboratedModule {
             modules_without_timescale: Vec::new(),
             enum_members: HashMap::default(),
             package_enum_members: HashMap::default(),
-            decl_sites: HashMap::default(),
+            decl_sites: SharedNameMap::default(),
+            seen_instance_paths: HashSet::default(),
             foreign_package_names: HashSet::default(),
             foreign_displaced: HashSet::default(),
             unit_member_slots: Vec::new(),
@@ -2973,6 +3786,7 @@ impl ElaboratedModule {
             src_file_of_module: HashMap::default(),
             source_orig_lines: Vec::new(),
             source_line_maps: Vec::new(),
+            adopted_libs: Vec::new(),
         }
     }
 
@@ -3156,15 +3970,22 @@ impl ElaboratedModule {
         let pending = std::mem::take(&mut self.pending_cont_assign);
         for p in pending {
             let ca = p.materialize(&self.parameters);
+            if self.is_bulk_array_copy_candidate(&ca) {
+                f(ca);
+                continue;
+            }
             // Same unpacked-array expansion the eager drain does; this is the
             // path the bytecode compiler takes, and a sub-module's
             // `assign dst = src;` between arrays reaches only one of the two.
-            match self.whole_array_driver_parts(&ca.lhs, &ca.rhs, ca.delay, &self.unpacked_decl_dims)
+            let lhs = ca.lhs_expr();
+            let rhs = ca.rhs_expr();
+            let delay = ca.delay();
+            match self.whole_array_driver_parts(&lhs, &rhs, delay, &self.unpacked_decl_dims)
             .or_else(|| {
                 slice_array_assign_parts(
-                    &ca.lhs,
-                    &ca.rhs,
-                    ca.delay,
+                    &lhs,
+                    &rhs,
+                    delay,
                     &self.arrays,
                     Some(&self.descending_arrays),
                     Some(&self.unpacked_decl_dims),
@@ -3173,7 +3994,7 @@ impl ElaboratedModule {
             })
             .or_else(|| {
                 self.with_unpacked_array_tables(|t| {
-                    concat_array_assign_parts(&ca.lhs, &ca.rhs, ca.delay, t)
+                    concat_array_assign_parts(&lhs, &rhs, delay, t)
                 })
             }) {
                 Some(parts) => {
@@ -3203,6 +4024,15 @@ pub enum Definition<'a> {
 }
 
 impl<'a> Definition<'a> {
+    pub fn default_net_type(self) -> Option<NetType> {
+        match self {
+            Self::Module(m) => m.default_net_type,
+            Self::Interface(i) => i.default_net_type,
+            Self::Program(p) => p.default_net_type,
+            _ => Some(NetType::Wire),
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Definition::Module(m) => &m.name.name,
@@ -3351,10 +4181,10 @@ fn is_clock_passthrough_cell(def: &Definition) -> bool {
                 }
             }
             ModuleItem::NetDeclaration(nd) => {
-                let shaped = nd.delay.is_some()
-                    || nd.delay_fall.is_some()
-                    || nd.delay_off.is_some()
-                    || nd.strength.is_some()
+                let shaped = nd.delay().is_some()
+                    || nd.delay_fall().is_some()
+                    || nd.delay_off().is_some()
+                    || nd.strength().is_some()
                     || !plain_net(Some(&nd.net_type));
                 if nd.declarators.iter().any(|d| {
                     clock_port(&d.name.name)
@@ -3690,7 +4520,7 @@ mod logged_map_tests {
         fn alias(name: &str) -> DataType {
             let span = Span::new(0, 0);
             DataType::TypeReference {
-                name: crate::ast::types::TypeName {
+                name: Box::new(crate::ast::types::TypeName {
                     scopes: Vec::new(),
                     name: Identifier {
                         name: name.into(),
@@ -3698,7 +4528,7 @@ mod logged_map_tests {
                     },
                     span,
                     bound: Default::default(),
-                },
+                }),
                 dimensions: Vec::new(),
                 type_args: Vec::new(),
                 span,

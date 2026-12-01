@@ -183,8 +183,10 @@ fn inline_instantiations_inner(
                     if let crate::ast::decl::PackageItem::Function(fd) = item
                         && fd.name.scopes.is_empty()
                     {
-                        elab.functions
-                            .insert_if_absent_with(fd.name.name.name.clone(), || fd.clone());
+                        elab.functions.insert_if_absent_with(
+                            fd.name.name.name.clone(),
+                            || fd.as_ref().clone(),
+                        );
                     }
                 }
                 set_funcs_tls(&elab.functions);
@@ -575,7 +577,7 @@ fn inline_instantiations_inner(
                                             is_signed,
                                             is_real: false,
                                             direction: None,
-                                            value: Value::zero(width),
+                                            value: Value::zero(width).into(),
                                             type_name: get_type_name(&dd.data_type).map(SharedName::from),
                                         },
                                     );
@@ -642,26 +644,32 @@ fn inline_instantiations_inner(
                                     }
                                 }
                                 if is_assoc {
-                                    // The key type was hardcoded non-string here,
-                                    // unlike the module-scope path — a package-level
-                                    // `[string]` map indexed by a string key then
-                                    // hashed through the integer path.
-                                    let is_string_key = matches!(
-                                        first_dim,
-                                        Some(UnpackedDimension::Associative { data_type: Some(kdt), .. })
-                                            if matches!(
-                                                kdt.as_ref(),
-                                                DataType::Simple { kind: SimpleType::String, .. }
-                                            )
+                                    let key_dt = match first_dim {
+                                        Some(UnpackedDimension::Associative { data_type, .. }) => {
+                                            data_type.as_deref()
+                                        }
+                                        _ => None,
+                                    };
+                                    let is_string_key = key_dt.is_some_and(|kdt| {
+                                        matches!(
+                                            resolve_typedef_chain(kdt, &elab.typedef_types),
+                                            DataType::Simple { kind: SimpleType::String, .. }
+                                        )
+                                    });
+                                    let key_info = assoc_key_type_info(
+                                        key_dt,
+                                        &elab.parameters,
+                                        &elab.typedefs,
+                                        &elab.typedef_types,
                                     );
-                                    elab.associative_arrays
-                                        .insert(decl.name.name.clone(), is_string_key);
-                                    // Record the element DataType keyed by the
-                                    // base name so an inline `arr[k] = new` can
-                                    // resolve the element CLASS from its declared
-                                    // type (package-scoped `uvm_seed_map m[string]`
-                                    // then `m[k] = new()` stored an opaque handle
-                                    // that deref'd null in uvm_create_random_seed).
+                                    register_assoc_element_key_type(
+                                        elab,
+                                        decl.name.name.clone(),
+                                        key_dt,
+                                        is_string_key,
+                                        width,
+                                        &key_info,
+                                    );
                                     elab.var_decl_types
                                         .insert(decl.name.name.clone(), dd.data_type.clone());
                                     // §6.8/§7.9.11: `int aa[string] = '{"x": 11}` —
@@ -990,7 +998,7 @@ fn inline_instantiations_inner(
                                             is_signed,
                                             is_real,
                                             direction: None,
-                                            value: v.clone(),
+                                            value: v.clone().into(),
                                             type_name: tn.clone(),
                                         },
                                     );
@@ -1003,7 +1011,7 @@ fn inline_instantiations_inner(
                                             is_signed,
                                             is_real,
                                             direction: None,
-                                            value: v,
+                                            value: v.into(),
                                             type_name: tn,
                                         });
                                     continue;
@@ -1083,7 +1091,7 @@ fn inline_instantiations_inner(
                                                 is_signed: false,
                                                 is_real: false,
                                                 direction: None,
-                                                value: Value::from_u64(init_items.len() as u64, 32),
+                                                value: Value::from_u64(init_items.len() as u64, 32).into(),
                                                 type_name: None,
                                             },
                                         );
@@ -1152,17 +1160,41 @@ fn inline_instantiations_inner(
     let bind_driver = if let Some(binds) = bind_driver.as_ref().and_then(|(unit_binds, _)| {
         super::bind_inline::unit_module_binds(unit_binds, definitions, &elab.checker_decls)
     }) {
+        crate::oom_trace::checkpoint(
+            "bind.single_pass",
+            &[("targets", binds.len())],
+        );
         cache.unit_module_binds = binds;
         None
     } else {
+        if crate::oom_trace::enabled()
+            && let Some((unit_binds, _)) = bind_driver.as_ref()
+            && !unit_binds.is_empty()
+        {
+            crate::oom_trace::checkpoint(
+                "bind.discovery_pass",
+                &super::bind_inline::single_pass_blockers(
+                    unit_binds,
+                    definitions,
+                    &elab.checker_decls,
+                ),
+            );
+        }
         bind_driver
     };
     let mut root_defparams = absolute_defparams(&module_name, definitions, &top_params);
     root_defparams.extend(upward_defparams(&module_name, definitions));
     // §23.10/§26.3: the snapshot is held once; each scope takes from it only
-    // the entries its definition can name (#740).
+    // the entries its definition can name (#740). Include single-pass
+    // `unit_module_binds` so parameterized bound instantiations see all
+    // parameters they reference.
+    let scope_binds = if !cache.unit_module_binds.is_empty() {
+        &cache.unit_module_binds
+    } else {
+        &elab.resolved_binds
+    };
     let param_scope =
-        param_scope::ParamScope::new(&top_params, definitions, &elab.resolved_binds, &elab.lets);
+        param_scope::ParamScope::new(&top_params, definitions, scope_binds, &elab.lets);
     let mut top_scope = param_scope.top_scope(top_def, definitions);
     let mut bind_state = bind_driver.as_ref().and_then(|(unit_binds, _)| {
         BindTargetFilter::collect(
@@ -1245,6 +1277,7 @@ fn inline_instantiations_inner(
             Ok(false)
         })?;
         if discovered {
+            crate::oom_trace::checkpoint("bind.rebuild", &[("target_needs_rebuild", 1)]);
             return Ok(true);
         }
         // §23.11: a bound instance is inlined as if written at the end of its
@@ -1255,15 +1288,28 @@ fn inline_instantiations_inner(
         // all of them, which yields the same design as a fixed point that
         // rebuilds the root on every pass.
         if !elab.resolved_binds.is_empty() || bs.kept_bound_ports {
+            crate::oom_trace::checkpoint(
+                "bind.rebuild",
+                &[
+                    ("resolved_bind_targets", elab.resolved_binds.len()),
+                    ("kept_bound_ports", usize::from(bs.kept_bound_ports)),
+                ],
+            );
             return Ok(true);
         }
         drop(bs);
     }
     crate::oom_trace::model("inline.top.ready", elab, Some(cache.prepared.len()));
     // Release prepared module bodies (including top-level expanded generate
-    // loops) before post-inline passes allocate local name sets or validate
-    // bodies (aionhw/xezim#721).
+    // loops), duplicate-instance tracking, and cached declaration shapes before
+    // post-inline passes allocate local name sets or validate bodies
+    // (aionhw/xezim#721).
     drop(cache);
+    elab.seen_instance_paths = HashSet::default();
+    clear_decl_shapes_cache();
+    if elab.signals.len() >= 16384 {
+        crate::release_free_memory();
+    }
     if elab_trace_enabled() {
         eprintln!("[xezim][elab] finished inline top={}", module_name);
     }
@@ -1279,7 +1325,19 @@ fn inline_instantiations_inner(
     // signal_id, so create_en stayed X and the wid-tracking FIFO froze
     // → c910 memcpy hang. Scan pending_cont_assign now and create
     // implicit 1-bit wires for any prefixed names that don't yet exist.
-    create_implicit_nets_for_pending(elab);
+    create_implicit_nets_for_pending(elab, definitions)?;
+    for (name, kind) in std::mem::take(&mut elab.pending_switch_implicit_nets) {
+        if !elab.signals.contains_key(&name)
+            && !elab.nets.contains(&name)
+            && !elab.parameters.contains_key(&name)
+            && !elab.var_decl_types.contains_key(&name)
+            && !elab.interfaces.contains(&name)
+            && !elab.arrays.contains_key(&name)
+        {
+            let kind = require_implicit_net_kind(&name, kind)?;
+            store_implicit_net(elab, name, kind);
+        }
+    }
 
     // Identify interface instances at top level (declared or bound directly to top)
     let mut top_interface_names = HashSet::default();
@@ -1371,27 +1429,39 @@ fn inline_instantiations_inner(
         block.stmt = rewrite_root(&block.stmt);
     }
     for assign in &mut elab.continuous_assigns {
-        if !(root_identity
-            && identity_rewrite::can_preserve_root_cont_assign_expr(&assign.lhs, signals))
-        {
-            assign.lhs = rewrite_expr(
-                &assign.lhs,
-                prefix,
-                &port_map,
-                get_local_names(),
-                &interface_map,
-            );
-        }
-        if !(root_identity
-            && identity_rewrite::can_preserve_root_cont_assign_expr(&assign.rhs, signals))
-        {
-            assign.rhs = rewrite_expr(
-                &assign.rhs,
-                prefix,
-                &port_map,
-                get_local_names(),
-                &interface_map,
-            );
+        match assign {
+            ContinuousAssignment::PlainLink { lhs, rhs, .. }
+                if prefix.is_empty()
+                    && port_map.is_empty()
+                    && signals.contains_key(lhs.as_str())
+                    && signals.contains_key(rhs.as_str())
+                    && !interface_map.contains_key(lhs.as_str())
+                    && !interface_map.contains_key(rhs.as_str()) => {}
+            _ => {
+                let f = assign.make_full_mut();
+                if !(root_identity
+                    && identity_rewrite::can_preserve_root_cont_assign_expr(&f.lhs, signals))
+                {
+                    f.lhs = rewrite_expr(
+                        &f.lhs,
+                        prefix,
+                        &port_map,
+                        get_local_names(),
+                        &interface_map,
+                    );
+                }
+                if !(root_identity
+                    && identity_rewrite::can_preserve_root_cont_assign_expr(&f.rhs, signals))
+                {
+                    f.rhs = rewrite_expr(
+                        &f.rhs,
+                        prefix,
+                        &port_map,
+                        get_local_names(),
+                        &interface_map,
+                    );
+                }
+            }
         }
     }
     drop(local_names_cell);

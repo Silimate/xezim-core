@@ -140,10 +140,93 @@ pub(super) fn bind_inlined_import_params(
     Ok(())
 }
 
-/// Acyclic, portless module-type binds in compilation-unit scope are known
-/// before the first hierarchy walk (§23.11). Attach those while visiting
-/// their targets. The regular resolver is still needed when instance names
-/// can take precedence, or a bound connection can affect its host.
+/// For the memory diagnostics: what kept `unit_module_binds` from attaching
+/// the compilation-unit binds in the first hierarchy walk, as counts. When
+/// every count but `unit_binds` is zero, the cause is a bind cycle or a bind
+/// whose own instance name equals a target's.
+pub(super) fn single_pass_blockers(
+    unit_binds: &[BindDirective],
+    definitions: &HashMap<String, Definition>,
+    checker_decls: &HashMap<String, crate::ast::decl::CheckerDeclaration>,
+) -> [(&'static str, usize); 8] {
+    let is_design_unit = |name: &str| {
+        matches!(
+            definitions.get(name),
+            Some(Definition::Module(_) | Definition::Interface(_) | Definition::Program(_))
+        )
+    };
+    let mut instance_path = 0;
+    let mut generate_scope = 0;
+    let mut other_kind = 0;
+    let mut targets: HashSet<&str> = HashSet::default();
+    for bind in unit_binds {
+        if !bind.target_path.is_empty() || !bind.extra_paths.is_empty() {
+            instance_path += 1;
+        }
+        if !bind.gen_scope.is_empty() {
+            generate_scope += 1;
+        }
+        let bound = &bind.instantiation.module_name.name;
+        if !is_design_unit(&bind.target_module.name)
+            || !is_design_unit(bound)
+            || checker_decls.contains_key(bound)
+        {
+            other_kind += 1;
+        }
+        targets.insert(bind.target_module.name.as_str());
+    }
+    // [local binds, defparams, nested modules, instances named as a target]
+    fn walk(items: &[ModuleItem], targets: &HashSet<&str>, found: &mut [usize; 4]) {
+        for item in items {
+            match item {
+                ModuleItem::Bind(_) => found[0] += 1,
+                ModuleItem::Defparam(_) => found[1] += 1,
+                ModuleItem::NestedModule(_) => found[2] += 1,
+                ModuleItem::ModuleInstantiation(inst) => {
+                    found[3] += inst
+                        .instances
+                        .iter()
+                        .filter(|i| targets.contains(i.name.name.as_str()))
+                        .count();
+                }
+                ModuleItem::GenerateRegion(region) => walk(&region.items, targets, found),
+                ModuleItem::GenerateFor(loop_) => walk(&loop_.items, targets, found),
+                ModuleItem::GenerateIf(cond) => {
+                    for (_, branch) in &cond.branches {
+                        walk(branch, targets, found);
+                    }
+                }
+                ModuleItem::GenerateCase(case) => {
+                    for arm in &case.arms {
+                        walk(&arm.items, targets, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut found = [0; 4];
+    for def in definitions.values() {
+        walk(def.items(), &targets, &mut found);
+    }
+    [
+        ("unit_binds", unit_binds.len()),
+        ("binds_to_instance_path", instance_path),
+        ("binds_in_generate_scope", generate_scope),
+        ("binds_of_other_kind", other_kind),
+        ("module_scope_binds", found[0]),
+        ("defparams", found[1]),
+        ("nested_modules", found[2]),
+        ("instances_named_as_target", found[3]),
+    ]
+}
+
+/// Acyclic module-type binds in compilation-unit scope are known before the
+/// first hierarchy walk (§23.11). Attach those while visiting their targets so
+/// designs with standard compilation-unit binds do not trigger a full second
+/// elaboration pass (#721). The regular resolver is still used when instance
+/// names can take precedence, local binds or defparams exist, or a cycle must
+/// be diagnosed.
 pub(super) fn unit_module_binds(
     unit_binds: &[BindDirective],
     definitions: &HashMap<String, Definition>,
@@ -157,32 +240,18 @@ pub(super) fn unit_module_binds(
         let target = &bind.target_module.name;
         let inst = &bind.instantiation;
         let bound = &inst.module_name.name;
-        let Some(Definition::Module(module)) = definitions.get(bound) else {
-            return None;
-        };
         if !bind.target_path.is_empty()
             || !bind.extra_paths.is_empty()
             || !bind.gen_scope.is_empty()
-            || !matches!(definitions.get(target), Some(Definition::Module(_)))
+            || !matches!(
+                definitions.get(target),
+                Some(Definition::Module(_) | Definition::Interface(_) | Definition::Program(_))
+            )
+            || !matches!(
+                definitions.get(bound),
+                Some(Definition::Module(_) | Definition::Interface(_) | Definition::Program(_))
+            )
             || checker_decls.contains_key(bound)
-            || inst.params.is_some()
-            || !module.params.is_empty()
-            || module.ports.get(0).is_some()
-            || inst
-                .instances
-                .iter()
-                .any(|i| !i.dimensions.is_empty() || !i.connections.is_empty())
-            || module.items.iter().any(|item| {
-                matches!(
-                    item,
-                    ModuleItem::ModuleInstantiation(_)
-                        | ModuleItem::GenerateRegion(_)
-                        | ModuleItem::GenerateFor(_)
-                        | ModuleItem::GenerateIf(_)
-                        | ModuleItem::GenerateCase(_)
-                        | ModuleItem::NestedModule(_)
-                )
-            })
         {
             return None;
         }
@@ -229,6 +298,34 @@ pub(super) fn unit_module_binds(
     {
         return None;
     }
+    // Verify the combined instantiation + bind dependency graph over bound
+    // modules is acyclic so cyclic binds stay on the fixed-point diagnostic path.
+    fn reaches_pending<'a>(
+        def_name: &'a str,
+        definitions: &'a HashMap<String, Definition<'a>>,
+        pending: &HashSet<&str>,
+        visited: &mut HashSet<&'a str>,
+    ) -> bool {
+        if pending.contains(def_name) {
+            return true;
+        }
+        if !visited.insert(def_name) {
+            return false;
+        }
+        let Some(def) = definitions.get(def_name) else {
+            return false;
+        };
+        let mut children = std::collections::HashSet::new();
+        crate::collect_instantiated_modules(def.items(), &mut children);
+        for child in children {
+            if let Some((key, _)) = definitions.get_key_value(&child)
+                && reaches_pending(key.as_str(), definitions, pending, visited)
+            {
+                return true;
+            }
+        }
+        false
+    }
     // Eliminate leaves of the binding graph. Cycles stay on the existing
     // fixed-point path with its nonconvergence diagnostic.
     let mut pending: HashSet<&str> = binds.keys().map(String::as_str).collect();
@@ -240,9 +337,15 @@ pub(super) fn unit_module_binds(
             .iter()
             .copied()
             .filter(|target| {
-                binds[*target]
-                    .iter()
-                    .all(|b| !pending.contains(b.instantiation.module_name.name.as_str()))
+                binds[*target].iter().all(|b| {
+                    let mut visited = HashSet::default();
+                    !reaches_pending(
+                        b.instantiation.module_name.name.as_str(),
+                        definitions,
+                        &pending,
+                        &mut visited,
+                    )
+                })
             })
             .collect();
         if leaves.is_empty() {
@@ -500,9 +603,9 @@ pub(super) fn create_target_implicit_nets(
     target_def: Definition,
     inst_prefix: &str,
     mut cands: Vec<String>,
-) {
+) -> Result<(), String> {
     if cands.is_empty() {
-        return;
+        return Ok(());
     }
     let __ta = iprof_now();
     let target_port_names: std::collections::HashSet<String> = match target_def.ports() {
@@ -586,6 +689,7 @@ pub(super) fn create_target_implicit_nets(
         if target_declares.contains(&name) {
             continue;
         }
+        let kind = require_implicit_net_kind(&scoped, target_def.default_net_type())?;
         if crate::implicit_net_warn() {
             crate::elab_diag(format!(
                 "[xezim][warning] implicit 1-bit net created for undeclared identifier '{}' \
@@ -593,25 +697,95 @@ pub(super) fn create_target_implicit_nets(
                 scoped
             ));
         }
-        signals_insert_traced(
-            &mut elab.signals,
-            line!(),
-            scoped.clone(),
-            Signal {
-                is_const: false,
-                name: scoped.clone().into(),
-                width: 1,
-                is_signed: false,
-                direction: None,
-                value: Value::new(1),
-                is_real: false,
-                type_name: None,
-            },
-        );
-        elab.implicit_nets.insert(scoped.clone());
-        elab.nets.insert(scoped);
+        store_implicit_net(elab, scoped, kind);
     }
     iprof_since("implicit_net_scan", __ta);
+    Ok(())
+}
+
+/// §23.11: register the instances a `bind` creates as child names of its
+/// target's scope.
+///
+/// `prepare_module_items` makes every child instance name a LOCAL name of the
+/// module that declares it (§23.6), and the inlining rewrite prefixes a local
+/// head with the instance path (`expr_rewrite`'s `local_names` arm). A bind
+/// adds its instances after the target's body was prepared, so their names were
+/// missing from that set: a bound port actual naming a SIBLING bound instance —
+/// `bind tb.dut mon u_mon(); bind tb.dut leaf u(.v(u_mon.arr[0]));` — was left
+/// unprefixed, and once the actual was rooted it named a phantom top-level
+/// `u_mon` instead of `dut.u_mon`. The connection then drove the formal from a
+/// signal nothing writes, and the port kept its x. A whole-net actual hid this
+/// (`port_aliases` folds the leftover name away), which is why only the
+/// select / array-element form showed.
+///
+/// Mirrors the child-instance arm of `prepare_module_items`, including the
+/// instance-array base name (`m[0]` is referenced as `m[0]`, whose head segment
+/// is the array name `m`).
+fn register_bound_instance_names<S: std::hash::BuildHasher>(
+    bound: &[ModuleItem],
+    local_names: &mut std::collections::HashSet<String, S>,
+) {
+    for item in bound {
+        let ModuleItem::ModuleInstantiation(mi) = item else {
+            continue;
+        };
+        for hi in &mi.instances {
+            if local_names.contains(&hi.name.name) {
+                continue;
+            }
+            local_names.insert(hi.name.name.clone());
+            if let Some((base, _)) = hi.name.name.split_once('[') {
+                local_names.insert(base.to_string());
+            }
+        }
+    }
+}
+
+/// The same, over the `Rc` the target scope keeps: the shared set is copied only
+/// when a name is actually missing, so a design whose binds add nothing new pays
+/// nothing.
+fn add_bound_instance_names<S: std::hash::BuildHasher + Clone>(
+    bound: &[ModuleItem],
+    local_names: &mut Rc<std::collections::HashSet<String, S>>,
+) {
+    let novel = bound.iter().any(|item| match item {
+        ModuleItem::ModuleInstantiation(mi) => mi
+            .instances
+            .iter()
+            .any(|hi| !local_names.contains(&hi.name.name)),
+        _ => false,
+    });
+    if !novel {
+        return;
+    }
+    register_bound_instance_names(bound, Rc::make_mut(local_names));
+}
+
+/// §23.11 / §23.8: record the bound instances as children of the target scope
+/// BEFORE any of them is inlined.
+///
+/// A bound connection that names a sibling bound instance (`u_mon.arr[0]`) is
+/// resolved by the upward scope search (`upward_scope_rewrite`), which walks the
+/// ancestor scopes of the instance being inlined looking for a child of that
+/// name. Children are recorded by `add_instance` as they are inlined, and the
+/// bound ones are appended after the written items, so a bound instance inlined
+/// before its sibling never finds it: the name is left for the runtime, which
+/// roots it at `$root` and reads `x`. Registering the whole set up front makes
+/// the bound instances visible to each other exactly as written instances are.
+fn register_bound_instance_scopes(elab: &mut ElaboratedModule, prefix: &str, items: &[ModuleItem]) {
+    let parent = prefix.trim_end_matches('.');
+    for item in items {
+        if let ModuleItem::ModuleInstantiation(mi) = item {
+            for hi in &mi.instances {
+                let path = format!("{prefix}{}", hi.name.name);
+                let mut scopes = elab.upward_scopes.borrow_mut();
+                if scopes.child_named(parent, &hi.name.name).is_some() {
+                    continue; // already recorded, by `add_parent` or by us
+                }
+                scopes.add_instance(parent, &path, &mi.module_name.name);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -794,8 +968,18 @@ pub(super) fn inline_bound_items(
         if cands.iter().any(|n| !local_names.contains(n)) {
             Rc::make_mut(local_names).extend(cands.iter().cloned());
         }
-        create_target_implicit_nets(elab, source_def, &prefix, cands);
+        create_target_implicit_nets(elab, source_def, &prefix, cands)?;
     }
+    // §23.11: the bound instances are children of THIS scope, so their names must
+    // be local names of it before any of them is inlined — a bound connection
+    // that names a sibling bound instance is rewritten through this set.
+    add_bound_instance_names(
+        &bound,
+        scope
+            .local_names
+            .get_or_insert_with(|| Rc::new(std::collections::HashSet::default())),
+    );
+    register_bound_instance_scopes(elab, &prefix, &bound);
 
     register_modport_expressions(&bound, &prefix, definitions);
     let mut sibling_inst_names: std::collections::HashSet<String> = {
@@ -1000,22 +1184,50 @@ pub(super) fn inline_module_items(
     // queries in its own constant expressions (generate conditions, widths,
     // the parameter overrides it passes to its children).
     let _decl_shapes = install_decl_shapes(source_def);
-    cache.prepared.enter_instance(prefix);
-    let mut prepared_source = prepare_module_items(
-        source_def,
-        definitions,
-        local_params,
-        &elab.typedefs,
-        cache,
-        param_scope,
-    );
-    for (name, bounds) in &prepared_source.interface_array_bounds {
-        elab.unpacked_decl_dims.insert(cat2(prefix, name), vec![*bounds]);
+    let has_binds = elab
+        .resolved_binds
+        .get(prefix.trim_end_matches('.'))
+        .is_some_and(|binds| !binds.is_empty());
+    let mut root_prepared: Option<RootPreparedItems<'_>> = None;
+    let mut cached_prepared: Option<Rc<PreparedModuleItems>> = None;
+    if prefix.is_empty() {
+        let root = prepare_root_module_items(
+            source_def,
+            definitions,
+            local_params,
+            &elab.typedefs,
+            has_binds,
+        );
+        for (name, bounds) in &root.interface_array_bounds {
+            elab.unpacked_decl_dims
+                .insert(cat2(prefix, name), vec![*bounds]);
+        }
+        root_prepared = Some(root);
+    } else {
+        cache.prepared.enter_instance(prefix);
+        let prepared_source = prepare_module_items(
+            source_def,
+            definitions,
+            local_params,
+            &elab.typedefs,
+            cache,
+            param_scope,
+        );
+        for (name, bounds) in &prepared_source.interface_array_bounds {
+            elab.unpacked_decl_dims
+                .insert(cat2(prefix, name), vec![*bounds]);
+        }
+        cached_prepared = Some(prepared_source);
     }
+    let effective_items_slice: &[ModuleItem] = match (&root_prepared, &cached_prepared) {
+        (Some(root), _) => root.effective_items.as_ref(),
+        (_, Some(prep)) => prep.effective_items.as_slice(),
+        _ => unreachable!(),
+    };
     // Keep declaration ownership after flattening (§26.3, §21.7.2.3).
     // Imported lookup aliases never enter this set.
     for pd in source_def.params().iter().chain(
-        prepared_source.effective_items.iter().filter_map(|item| match item {
+        effective_items_slice.iter().filter_map(|item| match item {
             ModuleItem::ParameterDeclaration(pd) | ModuleItem::LocalparamDeclaration(pd) => Some(pd),
             _ => None,
         }),
@@ -1027,13 +1239,13 @@ pub(super) fn inline_module_items(
         }
     }
     // §23.11/§27: only active generate branches contribute declarations.
-    for item in &prepared_source.effective_items {
+    for item in effective_items_slice {
         if let ModuleItem::Bind(b) = item {
             elab.bind_sites.push((
                 format!("{}{}", prefix, b.gen_scope)
                     .trim_end_matches('.')
                     .to_string(),
-                b.clone(),
+                b.as_ref().clone(),
             ));
         }
     }
@@ -1047,22 +1259,22 @@ pub(super) fn inline_module_items(
                 )?;
             }
         }
-        let prepared = Rc::make_mut(&mut prepared_source);
         let mut bound: Vec<ModuleItem> = binds
             .iter()
             .rev()
             .map(|b| ModuleItem::ModuleInstantiation(b.instantiation.clone()))
             .collect();
+        let (eff_vec, local_names_rc) = if let Some(root) = root_prepared.as_mut() {
+            (root.effective_items.to_mut(), &mut root.local_names)
+        } else {
+            let prepared = Rc::make_mut(cached_prepared.as_mut().unwrap());
+            (&mut prepared.effective_items, &mut prepared.local_names)
+        };
         // §23.11, §23.3.2: a bound array of instances is expanded like one
         // written here; the body's items were expanded before the binds were
         // known, so the array's elements were never built.
         if has_instance_arrays(&bound) {
-            let shapes = ai_scope_shapes(
-                &prepared.effective_items,
-                source_def,
-                local_params,
-                &elab.typedefs,
-            );
+            let shapes = ai_scope_shapes(eff_vec, source_def, local_params, &elab.typedefs);
             ai_expand_instance_arrays(
                 &mut bound,
                 &shapes,
@@ -1077,10 +1289,33 @@ pub(super) fn inline_module_items(
         let mut cands = Vec::new();
         collect_port_connection_net_candidates(&bound, &mut cands);
         if !cands.is_empty() {
-            Rc::make_mut(&mut prepared.local_names).extend(cands);
+            Rc::make_mut(local_names_rc).extend(cands);
         }
-        prepared.effective_items.extend(bound);
+        // §23.11: the bound instances are children of this scope, so their names
+        // must be local names of it before any of them is inlined — a bound
+        // connection that names a sibling bound instance is rewritten through
+        // this set (see `register_bound_instance_names`).
+        add_bound_instance_names(&bound, local_names_rc);
+        register_bound_instance_scopes(elab, prefix, &bound);
+        eff_vec.extend(bound);
     }
+    let (effective_items_slice, local_names_rc, local_typedefs_ref): (
+        &[ModuleItem],
+        &Rc<std::collections::HashSet<String>>,
+        &std::collections::HashSet<String>,
+    ) = match (&root_prepared, &cached_prepared) {
+        (Some(root), _) => (
+            root.effective_items.as_ref(),
+            &root.local_names,
+            &root.local_typedefs,
+        ),
+        (_, Some(prep)) => (
+            prep.effective_items.as_slice(),
+            &prep.local_names,
+            &prep.local_typedefs,
+        ),
+        _ => unreachable!(),
+    };
     // §23.10: names of THIS module's own sub-instances. A port connection
     // naming a SIBLING instance (`h_leaf lf(li.mp);` where `li` is the same
     // module's interface instance) is not in `local_names`, so the inlining
@@ -1088,8 +1323,7 @@ pub(super) fn inline_module_items(
     // phantom top-level name and, e.g., a whole-struct write through it
     // silently vanished for every NON-top instantiation of the module.
     register_modport_expressions(source_def.items(), prefix, definitions);
-    let sibling_inst_names: std::collections::HashSet<String> = prepared_source
-        .effective_items
+    let sibling_inst_names: std::collections::HashSet<String> = effective_items_slice
         .iter()
         .filter_map(|it| match it {
             ModuleItem::ModuleInstantiation(mi) => Some(mi),
@@ -1100,7 +1334,7 @@ pub(super) fn inline_module_items(
     // Collect defparams: those propagated in from a parent scope, plus this
     // module's own `defparam` items (RHS evaluated in THIS scope, §23.10.1).
     let mut defparams: Vec<PendingDefparam> = pending_defparams.to_vec();
-    for it in &prepared_source.effective_items {
+    for it in effective_items_slice {
         if let ModuleItem::Defparam(assigns) = it {
             for (lhs, rhs) in assigns {
                 if let Some(path) = defparam_path_segments(lhs) {
@@ -1128,11 +1362,11 @@ pub(super) fn inline_module_items(
         parent_port_map,
         &defparams,
         param_scope,
-        &prepared_source.local_names,
-        &prepared_source.local_typedefs,
+        local_names_rc,
+        local_typedefs_ref,
         &sibling_inst_names,
         &mut items_end,
-        &prepared_source.effective_items,
+        effective_items_slice,
         bind_state.as_deref_mut(),
     )?;
     if bind_state
@@ -1142,9 +1376,9 @@ pub(super) fn inline_module_items(
         Ok(ModuleInlineMeta {
             items_end,
             was_flat_leaf: false,
-            local_names: Some(Rc::clone(&prepared_source.local_names)),
-            local_typedefs: (!prepared_source.local_typedefs.is_empty())
-                .then(|| Box::new(prepared_source.local_typedefs.clone())),
+            local_names: Some(Rc::clone(local_names_rc)),
+            local_typedefs: (!local_typedefs_ref.is_empty())
+                .then(|| Box::new(local_typedefs_ref.clone())),
             defparams,
         })
     } else {

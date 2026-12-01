@@ -227,10 +227,11 @@ fn elements_with_outer(
             // §6.20.2: the whole-array transport stores real elements as
             // IEEE 754 bits. Restore their type after slicing, without a
             // numeric integer-to-real conversion.
-            if is_type_real_resolved(data_type, &elab.typedef_types) {
-                Value::from_f64(f64::from_bits(v.raw_bits().0))
-            } else {
-                v
+            match real_kind_resolved(data_type, &elab.typedef_types) {
+                Some(kind) => {
+                    conform_to_real_kind(&Value::from_f64(f64::from_bits(v.raw_bits().0)), kind)
+                }
+                None => v,
             }
         } else {
             let item = item?;
@@ -286,7 +287,11 @@ fn elements_with_outer(
             .map(|v| v.resize(elem_w))
             .unwrap_or_else(|| eval_init_for_width(item, init_params, elem_w))
         };
-        if !value.is_real {
+        // §6.12, §6.20.2: an element of a real array is the element type's
+        // value, so a `shortreal` element holds the binary32 rounding.
+        if let Some(r) = conform_to_real_type(data_type, &elab.typedef_types, &value) {
+            value = r;
+        } else if !value.is_real {
             value.is_signed = is_type_signed_resolved(data_type, &elab.typedef_types);
             if is_type_two_state_resolved(data_type, &elab.typedef_types) {
                 value = value.to_two_state();
@@ -657,7 +662,7 @@ impl RegisteredArray {
                     is_signed: value.is_signed,
                     is_real: value.is_real,
                     direction: None,
-                    value,
+                    value: value.into(),
                     type_name: None,
                 },
             );
@@ -716,11 +721,6 @@ fn register_shape(elab: &mut ElaboratedModule, name: &str, shape: &[(i64, i64)],
         _ => {
             elab.arrays_nd
                 .insert(name.to_string(), (shape.to_vec(), width));
-        }
-    }
-    if shape.len() > 1 {
-        for index in left.min(right)..=left.max(right) {
-            register_shape(elab, &format!("{name}[{index}]"), &shape[1..], width);
         }
     }
 }

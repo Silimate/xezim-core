@@ -68,37 +68,37 @@ pub enum ModuleItem {
     DataDeclaration(DataDeclaration),
     ParameterDeclaration(ParameterDeclaration),
     LocalparamDeclaration(ParameterDeclaration),
-    TypedefDeclaration(TypedefDeclaration),
-    AlwaysConstruct(AlwaysConstruct),
-    InitialConstruct(InitialConstruct),
-    FinalConstruct(FinalConstruct),
+    TypedefDeclaration(Box<TypedefDeclaration>),
+    AlwaysConstruct(Box<AlwaysConstruct>),
+    InitialConstruct(Box<InitialConstruct>),
+    FinalConstruct(Box<FinalConstruct>),
     ContinuousAssign(ContinuousAssign),
     ModuleInstantiation(ModuleInstantiation),
     GateInstantiation(GateInstantiation),
     GenerateRegion(GenerateRegion),
     /// Generate-if: condition + then-items, and a chain of (condition, items) for else-if/else
-    GenerateIf(GenerateIf),
+    GenerateIf(Box<GenerateIf>),
     GenerateFor(Box<GenerateFor>),
     /// Generate-case: case (constant_expr) values: items ... endcase
     /// Each arm matches one or more case values; an arm with empty `values`
     /// is the `default` arm. Used to pick between alternative module
     /// instantiations based on a parameter / genvar.
-    GenerateCase(GenerateCase),
+    GenerateCase(Box<GenerateCase>),
     GenvarDeclaration(GenvarDeclaration),
-    FunctionDeclaration(FunctionDeclaration),
-    TaskDeclaration(TaskDeclaration),
+    FunctionDeclaration(Box<FunctionDeclaration>),
+    TaskDeclaration(Box<TaskDeclaration>),
     ImportDeclaration(ImportDeclaration),
     TimeunitsDecl(TimeunitsDeclaration),
-    ClassDeclaration(ClassDeclaration),
-    AssertionItem(super::stmt::AssertionStatement),
+    ClassDeclaration(Box<ClassDeclaration>),
+    AssertionItem(Box<super::stmt::AssertionStatement>),
     ModportDeclaration(ModportDeclaration),
-    PropertyDeclaration(PropertyDeclaration),
-    SequenceDeclaration(SequenceDeclaration),
-    CovergroupDeclaration(CovergroupDeclaration),
-    ClockingDeclaration(ClockingDeclaration),
-    CheckerDeclaration(CheckerDeclaration),
-    LetDeclaration(LetDeclaration),
-    NettypeDeclaration(NettypeDeclaration),
+    PropertyDeclaration(Box<PropertyDeclaration>),
+    SequenceDeclaration(Box<SequenceDeclaration>),
+    CovergroupDeclaration(Box<CovergroupDeclaration>),
+    ClockingDeclaration(Box<ClockingDeclaration>),
+    CheckerDeclaration(Box<CheckerDeclaration>),
+    LetDeclaration(Box<LetDeclaration>),
+    NettypeDeclaration(Box<NettypeDeclaration>),
     SpecifyBlock(SpecifyBlock),
     DPIImport(Box<DPIImport>),
     DPIExport(Box<DPIExport>),
@@ -117,7 +117,7 @@ pub enum ModuleItem {
     /// (rather than at compilation-unit scope). Treated by elaboration the
     /// same way as a top-level bind: the wrapped instantiation is appended
     /// to every instance of `target`.
-    Bind(BindDirective),
+    Bind(Box<BindDirective>),
     /// Deprecated hierarchical parameter override `defparam path.p = e, ...;`
     /// (LRM §23.10.1). Each entry is `(target_path, value)`; the target path's
     /// LAST segment is the parameter name and the leading segments are the
@@ -201,7 +201,7 @@ impl LetDeclaration {
                         !matches!(dt, DataType::Implicit { signing: None, dimensions, .. }
                             if dimensions.is_empty())
                     });
-                    (&p.name, ty, p.default.as_ref())
+                    (&p.name, ty, p.default.as_deref())
                 })
                 .collect(),
         }
@@ -526,6 +526,10 @@ pub struct SpecifyPath {
     pub dsts: Vec<Identifier>,
     /// §30.4.4 `if (cond)` of a state-dependent path.
     pub cond: Option<Expression>,
+    /// The condition's unqualified source text, for SDF path matching.
+    pub cond_text: Option<String>,
+    /// Edge of an edge-sensitive path, for SDF path matching.
+    pub edge: Option<String>,
     /// §30.4.4.3 `ifnone`.
     pub ifnone: bool,
     /// §30.5.1 delay list: 1, 2, 3, 6 or 12 values, each already the
@@ -983,26 +987,64 @@ pub struct ModportPort {
     pub expr: Option<super::expr::Expression>,
 }
 
+/// IEEE 1800 §28.12: output drive strengths for zero and one.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PrimitiveStrength(std::num::NonZeroU8);
+
+impl PrimitiveStrength {
+    pub(crate) fn from_text(spec: &str) -> Self {
+        let mut levels = [6, 6];
+        for token in spec.split(',') {
+            let Some((level, polarity)) = token.split_at_checked(token.len().saturating_sub(1))
+            else {
+                continue;
+            };
+            let polarity = match polarity {
+                "0" => 0,
+                "1" => 1,
+                _ => continue,
+            };
+            levels[polarity] = match level {
+                "highz" => 0,
+                "weak" => 3,
+                "pull" => 5,
+                "supply" => 7,
+                _ => 6,
+            };
+        }
+        Self(std::num::NonZeroU8::new(levels[0] * 8 + levels[1] + 1).expect("strength pair"))
+    }
+
+    /// One octal digit per polarity, zero first.
+    pub fn code(self) -> u8 {
+        self.0.get() - 1
+    }
+}
+
 /// Verilog gate-level primitive instantiation (IEEE 1800-2017 §28)
 /// e.g., `and and0 (out, in1, in2);`  `not not0 (out, in);`
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GateInstantiation {
     pub gate_type: GateType,
+    /// Explicit drive or pull strength, in source order.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub strength: Option<PrimitiveStrength>,
     /// `buf #(d) g(y, a);` — the gate's RISE delay (the first expression of
     /// the delay spec). Counts the enclosing module's timeunit until the
     /// elaborator pre-scales it to ticks.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub delay: Option<Expression>,
+    pub delay: Option<Box<Expression>>,
     /// §28.11 `#(rise, fall)` — the FALL delay (second expression), applied to
     /// 1→0 output transitions. `None` when the spec gave a single delay, in
     /// which case the rise value governs both edges. A third (turn-off) value
     /// is carried separately for primitives that allow delay3.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub delay_fall: Option<Expression>,
+    pub delay_fall: Option<Box<Expression>>,
     /// §28.11: optional turn-off delay of a delay3 primitive.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub delay_off: Option<Expression>,
+    pub delay_off: Option<Box<Expression>>,
     pub instances: Vec<GateInstance>,
     pub span: Span,
 }
@@ -1063,8 +1105,19 @@ pub struct PortDeclaration {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NetDeclaration {
     pub net_type: NetType,
-    pub strength: Option<String>,
     pub data_type: DataType,
+    /// Rare drive-strength and net-delay specs, boxed so plain `wire` items
+    /// pay 8 B instead of 48 B inline (#721).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub extras: Option<Box<NetDeclExtras>>,
+    pub declarators: Vec<NetDeclarator>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NetDeclExtras {
+    pub strength: Option<String>,
     /// §6.7.1 net delay: `#d` / first of `#(rise, fall[, turnoff])`.
     pub delay: Option<Box<Expression>>,
     /// Second delay of the pair/triple form: applied to a transition to 0.
@@ -1073,8 +1126,47 @@ pub struct NetDeclaration {
     /// Third delay: applied to a transition to z.
     #[cfg_attr(feature = "serde", serde(default))]
     pub delay_off: Option<Box<Expression>>,
-    pub declarators: Vec<NetDeclarator>,
-    pub span: Span,
+}
+
+impl NetDeclaration {
+    pub fn strength(&self) -> Option<&str> {
+        self.extras.as_deref().and_then(|e| e.strength.as_deref())
+    }
+    pub fn delay(&self) -> Option<&Expression> {
+        self.extras.as_deref().and_then(|e| e.delay.as_deref())
+    }
+    pub fn delay_fall(&self) -> Option<&Expression> {
+        self.extras.as_deref().and_then(|e| e.delay_fall.as_deref())
+    }
+    pub fn delay_off(&self) -> Option<&Expression> {
+        self.extras.as_deref().and_then(|e| e.delay_off.as_deref())
+    }
+    pub fn delay_mut(&mut self) -> Option<&mut Expression> {
+        self.extras.as_deref_mut().and_then(|e| e.delay.as_deref_mut())
+    }
+    pub fn delay_fall_mut(&mut self) -> Option<&mut Expression> {
+        self.extras.as_deref_mut().and_then(|e| e.delay_fall.as_deref_mut())
+    }
+    pub fn delay_off_mut(&mut self) -> Option<&mut Expression> {
+        self.extras.as_deref_mut().and_then(|e| e.delay_off.as_deref_mut())
+    }
+    pub fn make_extras(
+        strength: Option<String>,
+        delay: Option<Box<Expression>>,
+        delay_fall: Option<Box<Expression>>,
+        delay_off: Option<Box<Expression>>,
+    ) -> Option<Box<NetDeclExtras>> {
+        if strength.is_none() && delay.is_none() && delay_fall.is_none() && delay_off.is_none() {
+            None
+        } else {
+            Some(Box::new(NetDeclExtras {
+                strength,
+                delay,
+                delay_fall,
+                delay_off,
+            }))
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1230,6 +1322,9 @@ pub struct ContinuousAssign {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ModuleInstantiation {
     pub module_name: Identifier,
+    /// Explicit output drive strength for UDP instantiations.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub strength: Option<PrimitiveStrength>,
     pub params: Option<Vec<ParamConnection>>,
     pub instances: Vec<HierarchicalInstance>,
     /// The scope of its definition's tree that holds it; `None` when not
@@ -1276,17 +1371,107 @@ pub struct HierarchicalInstance {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PortConnection {
-    Ordered(Option<Expression>),
+    Ordered(Option<Box<Expression>>),
     /// `.name(expr)`, `.name()` (explicitly unconnected) or `.name` (implicit
     /// connection to a same-named net). `implicit` is true only for the last,
     /// parenthesis-free form (§23.3.2.2), which requires a matching net; the
     /// `.name()` form is an explicit no-connect and imposes no such requirement.
     Named {
         name: Identifier,
-        expr: Option<Expression>,
+        expr: Option<Box<Expression>>,
         implicit: bool,
     },
+    /// Compact specialization of explicit `.name(ident)` where the actual is a
+    /// bare single-segment unindexed identifier with no scope root. Eliminates
+    /// both the boxed `Expression` and the `Vec<HierPathSegment>` heap
+    /// allocation on the overwhelming majority of netlist port connections.
+    NamedIdent {
+        name: Identifier,
+        actual: Identifier,
+        #[cfg_attr(feature = "serde", serde(skip))]
+        bound: super::binding::Bound,
+    },
     Wildcard,
+}
+
+impl PortConnection {
+    /// Construct a named port connection, automatically packing a bare
+    /// single-segment unindexed identifier actual into `NamedIdent`.
+    pub fn make_named(name: Identifier, expr: Option<Expression>, implicit: bool) -> Self {
+        if !implicit {
+            if let Some(expr) = expr {
+                let is_bare_ident = matches!(
+                    &expr.kind,
+                    super::expr::ExprKind::Ident(h)
+                        if h.root.is_none()
+                            && h.path.len() == 1
+                            && h.path[0].selects.is_empty()
+                );
+                if is_bare_ident {
+                    if let super::expr::ExprKind::Ident(mut h) = expr.kind {
+                        let actual = h.path.pop().unwrap().name;
+                        return Self::NamedIdent {
+                            name,
+                            actual,
+                            bound: h.bound,
+                        };
+                    }
+                }
+                return Self::Named {
+                    name,
+                    expr: Some(Box::new(expr)),
+                    implicit: false,
+                };
+            }
+        }
+        Self::Named {
+            name,
+            expr: expr.map(Box::new),
+            implicit,
+        }
+    }
+
+    /// Materialize a `NamedIdent`'s bare actual identifier as an `Expression`.
+    pub fn ident_expr(actual: &Identifier, bound: super::binding::Bound) -> Expression {
+        Expression::new(
+            super::expr::ExprKind::Ident(super::expr::HierarchicalIdentifier {
+                root: None,
+                path: vec![super::expr::HierPathSegment {
+                    name: actual.clone(),
+                    selects: Vec::new(),
+                }],
+                span: actual.span,
+                cached_signal_id: Default::default(),
+                cached_resolved_name: Default::default(),
+                bound,
+            }),
+            actual.span,
+        )
+    }
+
+    #[inline]
+    pub fn named_port(&self) -> Option<&Identifier> {
+        match self {
+            Self::Named { name, .. } | Self::NamedIdent { name, .. } => Some(name),
+            Self::Ordered(_) | Self::Wildcard => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_named(&self) -> bool {
+        matches!(self, Self::Named { .. } | Self::NamedIdent { .. })
+    }
+
+    /// Clone the actual expression if present (`NamedIdent` materializes an
+    /// `ExprKind::Ident`). Returns `None` for `.name`, `.name()`, empty
+    /// positional slots, and `.*`.
+    pub fn actual_expr_cloned(&self) -> Option<Expression> {
+        match self {
+            Self::Ordered(e) | Self::Named { expr: e, .. } => e.as_deref().cloned(),
+            Self::NamedIdent { actual, bound, .. } => Some(Self::ident_expr(actual, *bound)),
+            Self::Wildcard => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1457,7 +1642,7 @@ pub struct FunctionPort {
     pub data_type: DataType,
     pub name: Identifier,
     pub dimensions: Vec<UnpackedDimension>,
-    pub default: Option<Expression>,
+    pub default: Option<Box<Expression>>,
     pub span: Span,
 }
 
@@ -1533,19 +1718,19 @@ pub enum ClassItem {
     /// Property: class member variable
     Property(ClassProperty),
     /// Method: function or task
-    Method(ClassMethod),
+    Method(Box<ClassMethod>),
     /// Constraint declaration. Shared: a copy of the class (one per instance
     /// of the module declaring it, §8.3; one per specialization, §8.25)
     /// holds the same block until a rewriter takes it with `Arc::make_mut`.
     Constraint(std::sync::Arc<ClassConstraint>),
     /// Typedef inside class
-    Typedef(TypedefDeclaration),
+    Typedef(Box<TypedefDeclaration>),
     /// Parameter/localparam inside class
     Parameter(ParameterDeclaration),
     /// Class inside class (nested)
-    Class(ClassDeclaration),
+    Class(Box<ClassDeclaration>),
     /// Covergroup inside class
-    Covergroup(CovergroupDeclaration),
+    Covergroup(Box<CovergroupDeclaration>),
     /// Import statement
     Import(ImportDeclaration),
     /// Empty item (stray semicolons)
@@ -1719,22 +1904,22 @@ pub enum MethodSpecifier {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PackageItem {
     Parameter(ParameterDeclaration),
-    Typedef(TypedefDeclaration),
-    Function(FunctionDeclaration),
-    Task(TaskDeclaration),
+    Typedef(Box<TypedefDeclaration>),
+    Function(Box<FunctionDeclaration>),
+    Task(Box<TaskDeclaration>),
     Import(ImportDeclaration),
-    DPIImport(DPIImport),
-    DPIExport(DPIExport),
+    DPIImport(Box<DPIImport>),
+    DPIExport(Box<DPIExport>),
     Data(DataDeclaration),
-    Class(ClassDeclaration),
-    Checker(CheckerDeclaration),
-    Let(LetDeclaration),
-    Nettype(NettypeDeclaration),
+    Class(Box<ClassDeclaration>),
+    Checker(Box<CheckerDeclaration>),
+    Let(Box<LetDeclaration>),
+    Nettype(Box<NettypeDeclaration>),
     /// §26.2: package_item includes concurrent_assertion_item_declaration,
     /// so a package may declare named properties/sequences (hoisted into
     /// importing modules like package subroutines are).
-    Property(PropertyDeclaration),
-    Sequence(SequenceDeclaration),
+    Property(Box<PropertyDeclaration>),
+    Sequence(Box<SequenceDeclaration>),
     /// Placeholder for package items that the parser consumed but does not
     /// model (e.g. non-DPI `export pkg::*;` re-exports). Lets
     /// `parse_package_declaration`'s item loop consume them without falling
@@ -1753,7 +1938,7 @@ pub enum PackageItem {
     /// §19.3 a covergroup declared in a package, or at file scope (then
     /// carried as `Description::PackageItem`). Appended last for bincode
     /// index stability.
-    Covergroup(CovergroupDeclaration),
+    Covergroup(Box<CovergroupDeclaration>),
     /// IEEE 1800 §6.7: a net declaration at compilation-unit ($unit) / file
     /// scope, e.g. `wire x2[2];`. Distinct from `Data` (a variable): a net's
     /// name must enter the same hoisted symbol table so in-module references

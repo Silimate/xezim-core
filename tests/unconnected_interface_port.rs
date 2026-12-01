@@ -29,6 +29,18 @@ endmodule
         .map(|(_, m)| m)
 }
 
+// The #1541 cases, with a sink that names its interface port `bus`.
+fn elaborate_sink(body: &str) -> Result<(), String> {
+    let source = format!(
+        "interface bus_if; logic data; modport snk(input data); endinterface
+        module sink(input logic clk, bus_if.snk bus, output logic out);
+            assign out = bus.data;
+        endmodule
+        module top; logic clk, out; {body} endmodule"
+    );
+    xezim_core::parse_and_elaborate_multi(&[source], Some("top"), &[], &[], &[]).map(|_| ())
+}
+
 #[test]
 fn an_unconnected_interface_port_is_an_error_unless_relaxed() {
     xezim_core::sv_parser::RELAX_UNCONNECTED_INTERFACE_PORT.set(false);
@@ -106,6 +118,32 @@ fn an_unconnected_interface_port_is_an_error_unless_relaxed() {
     xezim_core::parse_and_elaborate_multi(&[src], Some("top"), &[], &["top.sv".into()], &[])
         .map(|_| ())
         .expect("an interface in the target's generate region fills a bound .* port");
+
+    for body in [
+        "sink dut(.clk(clk), .out(out));",
+        "sink dut(.clk(clk), .bus(), .out(out));",
+        "sink dut(clk, , out);",
+        "sink dut(clk);",
+        "sink dut(.*);",
+        "bus_if bus(); sink dut(.bus(), .*);",
+        "if (1) begin : g sink dut(.*); end",
+    ] {
+        let err = elaborate_sink(body).expect_err(body);
+        assert!(
+            err.contains("interface port 'bus'")
+                && err.contains("dut")
+                && err.contains("not connected"),
+            "{body}: {err}"
+        );
+    }
+    for body in [
+        "sink dut(.clk(clk), .bus(bus), .out(out)); bus_if bus();",
+        "bus_if bus(); sink dut(clk, bus.snk, out);",
+        "sink dut(.*); bus_if bus();",
+        "if (1) begin : g bus_if bus(); sink dut(.*); end",
+    ] {
+        elaborate_sink(body).unwrap_or_else(|err| panic!("{body}: {err}"));
+    }
 
     xezim_core::sv_parser::RELAX_UNCONNECTED_INTERFACE_PORT.set(true);
     elaborate("dut u (.clk(clk), .q(q));").expect("elaborated with the switch");

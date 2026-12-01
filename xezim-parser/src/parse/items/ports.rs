@@ -67,8 +67,26 @@ impl<'a> Parser<'a> {
                     && (!matches!(port.direction, Some(PortDirection::Output))
                         || matches!(&port.data_type, None | Some(DataType::Implicit { .. })))
                 {
-                    let n = self.default_net_pulls.partition_point(|(pos, _)| *pos <= port.span.start);
-                    port.net_type = n.checked_sub(1).and_then(|i| self.default_net_pulls[i].1);
+                    let kind = self.default_net_type_at(port.span.start);
+                    // Bare interface ports have no direction and may name a
+                    // type resolved later by elaboration. A first port with
+                    // only a built-in or implicit data type (`logic x`,
+                    // `[3:0] x`) is an inout net of the default net type.
+                    let maybe_interface = port.direction.is_none()
+                        && matches!(&port.data_type, None | Some(DataType::TypeReference { .. }));
+                    if kind.is_none() && !maybe_interface {
+                        self.diagnostics.push(crate::diagnostics::Diagnostic::warning(
+                            format!(
+                                "port '{}' omits an explicit net or variable kind under `default_nettype none; defaulting to wire (IEEE 1800-2023 §23.2.2.3)",
+                                port.name.name,
+                            ),
+                            port.span,
+                        ));
+                    }
+                    // Under `default_nettype none`, `kind` is `None`, leaving
+                    // `port.net_type` as `None` — identical to `default_nettype
+                    // wire`, which elaboration resolves to `wire`.
+                    port.net_type = kind.filter(|nt| *nt != NetType::Wire);
                 }
                 // §23.2.2.4: only an input port takes a default value; an
                 // inout is a net.
@@ -406,11 +424,8 @@ impl<'a> Parser<'a> {
                 } else {
                     ModuleItem::NetDeclaration(NetDeclaration {
                         net_type: net_type.unwrap_or(NetType::Wire),
-                        strength: None,
                         data_type,
-                        delay: None,
-                        delay_fall: None,
-                        delay_off: None,
+                        extras: None,
                         declarators: vec![NetDeclarator {
                             decl: crate::ast::binding::Bound::UNSET,
                             name: v.name,
@@ -512,8 +527,8 @@ impl<'a> Parser<'a> {
                 None
             };
             Some(DataType::Interface {
-                name: if_name,
-                modport,
+                name: Box::new(if_name),
+                modport: modport.map(Box::new),
                 type_args: Vec::new(),
                 span: self.span_from(start),
             })
@@ -527,11 +542,11 @@ impl<'a> Parser<'a> {
                 None
             };
             Some(DataType::Interface {
-                name: crate::ast::Identifier {
+                name: Box::new(crate::ast::Identifier {
                     name: "interface".to_string(),
                     span: self.span_from(start),
-                },
-                modport,
+                }),
+                modport: modport.map(Box::new),
                 type_args: Vec::new(),
                 span: self.span_from(start),
             })
@@ -549,8 +564,8 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::Dot);
             let mp_name = self.parse_identifier();
             Some(DataType::Interface {
-                name: if_name,
-                modport: Some(mp_name),
+                name: Box::new(if_name),
+                modport: Some(Box::new(mp_name)),
                 type_args: Vec::new(),
                 span: self.span_from(start),
             })
@@ -617,7 +632,7 @@ impl<'a> Parser<'a> {
         let name = self.parse_identifier();
         dimensions.extend(self.parse_unpacked_dimensions());
         let default = if self.eat(TokenKind::Assign).is_some() {
-            Some(self.parse_expression())
+            Some(Box::new(self.parse_expression()))
         } else {
             None
         };
