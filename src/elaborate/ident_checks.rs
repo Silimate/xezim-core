@@ -45,7 +45,7 @@ pub(super) fn register_generate_labels(items: &[ModuleItem], elab: &mut Elaborat
                     is_signed: false,
                     is_real: false,
                     direction: None,
-                    value: Value::new(1),
+                    value: Value::new(1).into(),
                     type_name: Some("$genblock".into()),
                 },
             );
@@ -273,11 +273,36 @@ pub(super) fn validate_stmt_idents(
         }
         StatementKind::Assertion(a) => {
             validate_expr_idents(&a.expr, elab, locals)?;
-            if let Some(s) = &a.action {
-                validate_stmt_idents(s, elab, locals)?;
-            }
-            if let Some(s) = &a.else_action {
-                validate_stmt_idents(s, elab, locals)?;
+            for action in [a.action.as_deref(), a.else_action.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if a.deferred.is_some() && sv_parser::strict_checks()
+                    && let StatementKind::Expr(expr) = &action.kind
+                {
+                    let mut expr = expr;
+                    while let ExprKind::Paren(inner) = &expr.kind {
+                        expr = inner.as_ref();
+                    }
+                    // The parser lowers a call without parentheses to a Call
+                    // too. Resolve the callee rather than the whole expression.
+                    let callee = match &expr.kind {
+                        ExprKind::Call { func, .. } => func.as_ref(),
+                        _ => expr,
+                    };
+                    if let Some(name) = simple_lhs_name(callee)
+                        && (locals.contains(&name)
+                            || elab.signals.contains_key(&name)
+                            || elab.parameters.contains_key(&name))
+                        && !elab.tasks.contains_key(&name)
+                        && !elab.functions.contains_key(&name)
+                    {
+                        return Err(format!(
+                            "'{name}' is not a subroutine in a deferred assertion action (IEEE 1800-2017 §16.4)"
+                        ));
+                    }
+                }
+                validate_stmt_idents(action, elab, locals)?;
             }
         }
         StatementKind::Return(Some(expr)) => {
@@ -308,7 +333,8 @@ pub(super) fn check_net_data_type(
     nd: &crate::ast::decl::NetDeclaration,
     elab: &ElaboratedModule,
 ) -> Result<(), String> {
-    let bad = match &nd.data_type {
+    let resolved = resolve_typedef_chain(&nd.data_type, &elab.typedef_types);
+    let bad = match resolved {
         DataType::TypeReference { name, .. }
             if elab.classes.contains_key(&name.name.name)
                 && elab
@@ -317,6 +343,11 @@ pub(super) fn check_net_data_type(
                     .is_none_or(|dt| matches!(dt, DataType::Void(_))) =>
         {
             Some(format!("class type '{}'", name.name.name))
+        }
+        DataType::Struct(su)
+            if matches!(su.kind, StructUnionKind::Union) && !su.packed && !su.soft =>
+        {
+            Some("unpacked union".to_string())
         }
         DataType::Simple { kind, .. } => Some(format!("{:?}", kind).to_lowercase()),
         _ => None,
@@ -329,6 +360,80 @@ pub(super) fn check_net_data_type(
         )),
         None => Ok(()),
     }
+}
+
+/// IEEE 1800-2023 §7.3.1: every member of a hard (non-`soft`, non-`tagged`)
+/// packed union shall be the same bit size.
+pub(super) fn check_hard_packed_union_widths(
+    dt: &DataType,
+    elab: &ElaboratedModule,
+    span: Span,
+) -> Result<(), String> {
+    check_hard_packed_union_widths_with_params(dt, &elab.parameters, elab, span)
+}
+
+pub(super) fn check_hard_packed_union_widths_with_params(
+    dt: &DataType,
+    params: &HashMap<String, Value>,
+    elab: &ElaboratedModule,
+    span: Span,
+) -> Result<(), String> {
+    fn check_inner(
+        dt: &DataType,
+        params: &HashMap<String, Value>,
+        elab: &ElaboratedModule,
+        span: Span,
+        depth: u32,
+    ) -> Result<(), String> {
+        if depth > 16 {
+            return Ok(());
+        }
+        let DataType::Struct(su) = resolve_typedef_chain(dt, &elab.typedef_types) else {
+            return Ok(());
+        };
+        if matches!(su.kind, StructUnionKind::Union) && su.packed && !su.soft && !su.tagged {
+            let mut expected: Option<u32> = None;
+            for m in &su.members {
+                // Skip width comparison if a member references an unresolved typedef or void.
+                if let DataType::TypeReference { name, .. } = &m.data_type
+                    && lookup_scoped_type(name, &elab.typedefs).is_none()
+                    && !elab.typedefs.contains_key(&name.name.name)
+                    && lookup_scoped_type(name, &elab.typedef_types).is_none()
+                    && !elab.typedef_types.contains_key(&name.name.name)
+                {
+                    continue;
+                }
+                let base_w = resolve_type_width(&m.data_type, Some(params), Some(&elab.typedefs));
+                if base_w == 0 {
+                    continue;
+                }
+                for d in &m.declarators {
+                    let mw = base_w
+                        .saturating_mul(unpacked_dims_elem_count(&d.dimensions, Some(params)));
+                    if let Some(prev) = expected {
+                        if prev != mw {
+                            return Err(span_error(
+                                elab,
+                                span,
+                                &format!(
+                                    "all members of a hard packed union must have the same bit width \
+                                     (found {prev} and {mw} bits on member '{}'; IEEE 1800-2023 §7.3.1)",
+                                    d.name.name
+                                ),
+                            ));
+                        }
+                    } else {
+                        expected = Some(mw);
+                    }
+                }
+            }
+        }
+        for m in &su.members {
+            check_inner(&m.data_type, params, elab, span, depth + 1)?;
+        }
+        Ok(())
+    }
+    check_inner(dt, params, elab, span, 0)
 }
 
 pub(super) fn validate_expr_idents(
@@ -535,44 +640,7 @@ fn validate_expr_idents_as(
         ExprKind::SystemCall { name, args } => {
             // Args can be scope/module/instance references (not value lookups)
             // for dump/coverage/scope-info system tasks.
-            let skip = matches!(
-                name.as_str(),
-                "$dumpvars" | "$dumpfile" | "$dumpports" | "$dumpportsoff"
-                    | "$dumpportson" | "$dumpportsflush" | "$dumpportsall"
-                    | "$dumpportslimit" | "$printtimescale" | "$timeformat"
-                    | "$coverage_control" | "$coverage_get" | "$coverage_get_max"
-                    | "$coverage_merge" | "$coverage_save" | "$get_coverage"
-                    | "$set_coverage_db_name" | "$load_coverage_db"
-                    // FSDB/VPD waveform tasks: scope args like $dumpvars.
-                    | "$fsdbDumpvars" | "$fsdbDumpfile" | "$vcdpluson" | "$vcdplusoff"
-                    // SHM + SST2 waveform tasks: the first
-                    // argument of $shm_probe/$recordvars/$probe is a SCOPE
-                    // (`$shm_probe(testbench, "AC")`), so validating it as a
-                    // value lookup failed whole-testbench elaboration with
-                    // "Undeclared identifier '<top>'".
-                    | "$shm_open" | "$shm_probe" | "$shm_close" | "$shm_save"
-                    | "$recordfile" | "$recordvars" | "$recordon" | "$recordoff"
-                    | "$recordsetup" | "$recordclose"
-                    | "$probe" | "$probe_close" | "$probe_off" | "$probe_on"
-                    // §20.16: second argument is an instance scope.
-                    | "$sdf_annotate"
-                    // §20.12 assertion controls: `$assertoff(0, testbench)`
-                    // during reset is a staple of vendor testbenches — the
-                    // trailing args are scopes/hierarchical refs, not values.
-                    | "$assertoff" | "$asserton" | "$assertkill" | "$assertcontrol"
-                    | "$assertpasson" | "$assertpassoff" | "$assertfailon"
-                    | "$assertfailoff" | "$assertnonvacuouson" | "$assertvacuousoff"
-                    // Legacy scope/listing tasks (§21 of 1364): scope args too.
-                    | "$scope" | "$list" | "$showvars" | "$showscopes"
-            )
-            // Vendor debug/waveform families take scope args throughout and
-            // are runtime-ignored anyway; match by PREFIX so each vendor's
-            // next task name ($xm* Verisium/vwdb dumping, $indago*, ...)
-            // doesn't re-break elaboration one name at a time. None collide
-            // with an LRM-defined task name.
-            || ["$shm", "$xm", "$fsdb", "$vcdplus", "$vwdb", "$indago", "$record", "$probe"]
-                .iter()
-                .any(|p| name.starts_with(p));
+            let skip = system_task_takes_scope_args(name);
             if !skip {
                 for a in args { validate_expr_idents(a, elab, locals)?; }
             }

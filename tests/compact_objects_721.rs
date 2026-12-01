@@ -5,14 +5,22 @@ use std::mem::size_of;
 use xezim_core::{
     ElaboratedModule,
     ast::{
-        Identifier, Span,
+        Description, Identifier, Span,
         cache::{LiteralCache, NameCache, SignalCache, WidthCache},
+        decl::{
+            ClassItem, GateInstantiation, ModuleItem, NetDeclaration, PackageItem, PortConnection,
+        },
         expr::{
             ExprKind, Expression, HierPathSegment, HierRoot, HierarchicalIdentifier, NumberLiteral,
         },
+        module::AnsiPort,
         stmt::Statement,
+        types::DataType,
     },
-    elaborate::{ContinuousAssignment, ElabInstance, Signal, set_vpi_net_drivers, vpi_net_drivers},
+    elaborate::{
+        ContinuousAssignment, ElabInstance, InputPortActual, PendingContAssign, Signal,
+        SignalValue, set_vpi_net_drivers, vpi_net_drivers,
+    },
 };
 
 fn elaborate(src: &str) -> ElaboratedModule {
@@ -45,12 +53,12 @@ fn core_ast_and_elaboration_object_sizes_stay_compact() {
         size_of::<SignalCache>()
     );
     assert!(
-        size_of::<NameCache>() <= 16,
+        size_of::<NameCache>() <= 8,
         "NameCache grew to {} B",
         size_of::<NameCache>()
     );
     assert!(
-        size_of::<LiteralCache>() <= 16,
+        size_of::<LiteralCache>() <= 8,
         "LiteralCache grew to {} B",
         size_of::<LiteralCache>()
     );
@@ -65,39 +73,99 @@ fn core_ast_and_elaboration_object_sizes_stay_compact() {
         size_of::<HierPathSegment>()
     );
     assert!(
-        size_of::<NumberLiteral>() <= 56,
+        size_of::<NumberLiteral>() <= 48,
         "NumberLiteral grew to {} B",
         size_of::<NumberLiteral>()
     );
     assert!(
-        size_of::<HierarchicalIdentifier>() <= 64,
+        size_of::<HierarchicalIdentifier>() <= 56,
         "HierarchicalIdentifier grew to {} B",
         size_of::<HierarchicalIdentifier>()
     );
     assert!(
-        size_of::<ExprKind>() <= 64,
+        size_of::<ExprKind>() <= 56,
         "ExprKind grew to {} B",
         size_of::<ExprKind>()
     );
     assert!(
-        size_of::<Expression>() <= 80,
+        size_of::<Expression>() <= 72,
         "Expression grew to {} B",
         size_of::<Expression>()
     );
     assert!(
-        size_of::<Statement>() <= 192,
+        size_of::<PortConnection>() <= 72,
+        "PortConnection grew to {} B",
+        size_of::<PortConnection>()
+    );
+    assert!(
+        size_of::<Statement>() <= 168,
         "Statement grew to {} B",
         size_of::<Statement>()
     );
     assert!(
-        size_of::<ContinuousAssignment>() <= 184,
+        size_of::<DataType>() <= 72,
+        "DataType grew to {} B",
+        size_of::<DataType>()
+    );
+    assert!(
+        size_of::<GateInstantiation>() <= 64,
+        "GateInstantiation grew to {} B",
+        size_of::<GateInstantiation>()
+    );
+    assert!(
+        size_of::<NetDeclaration>() <= 120,
+        "NetDeclaration grew to {} B",
+        size_of::<NetDeclaration>()
+    );
+    assert!(
+        size_of::<AnsiPort>() <= 176,
+        "AnsiPort grew to {} B",
+        size_of::<AnsiPort>()
+    );
+    assert!(
+        size_of::<ModuleItem>() <= 120,
+        "ModuleItem grew to {} B",
+        size_of::<ModuleItem>()
+    );
+    assert!(
+        size_of::<PackageItem>() <= 120,
+        "PackageItem grew to {} B",
+        size_of::<PackageItem>()
+    );
+    assert!(
+        size_of::<ClassItem>() <= 128,
+        "ClassItem grew to {} B",
+        size_of::<ClassItem>()
+    );
+    assert!(
+        size_of::<Description>() <= 288,
+        "Description grew to {} B",
+        size_of::<Description>()
+    );
+    assert!(
+        size_of::<ContinuousAssignment>() <= 24,
         "ContinuousAssignment grew to {} B",
         size_of::<ContinuousAssignment>()
     );
     assert!(
-        size_of::<Signal>() <= 56,
+        size_of::<PendingContAssign>() <= 48,
+        "PendingContAssign grew to {} B",
+        size_of::<PendingContAssign>()
+    );
+    assert!(
+        size_of::<SignalValue>() <= 8,
+        "SignalValue grew to {} B",
+        size_of::<SignalValue>()
+    );
+    assert!(
+        size_of::<Signal>() <= 32,
         "Signal grew to {} B",
         size_of::<Signal>()
+    );
+    assert!(
+        size_of::<InputPortActual>() <= 32,
+        "InputPortActual grew to {} B",
+        size_of::<InputPortActual>()
     );
     assert!(
         size_of::<ElabInstance>() <= 32,
@@ -111,6 +179,7 @@ fn instance_and_signal_metadata_share_allocations_across_instances() {
     let src = r#"
 typedef logic [7:0] byte_t;
 module leaf(input byte_t a, output byte_t y);
+  byte_t r;
   byte_t mem [0:3];
   assign y = a;
 endmodule
@@ -151,13 +220,36 @@ endmodule
     assert_eq!(d0.as_slice(), &[(0, 3)]);
     assert!(d0.ptr_eq(d1));
 
-    // Synthesized port-connection continuous assigns carry no boxed extras.
+    // Synthesized plain port-connection continuous assigns use compact PlainLink
+    // (no Full box, no Expression ASTs, no ContinuousAssignExtras).
     assert!(!m.continuous_assigns.is_empty());
     assert!(
         m.continuous_assigns
             .iter()
-            .all(|ca| ca.origin().is_none() && ca.extras.is_none()),
-        "synthesized port connections must not allocate ContinuousAssignExtras"
+            .all(|ca| ca.is_plain_link() && ca.origin().is_none() && ca.extras().is_none()),
+        "synthesized plain port connections must use ContinuousAssignment::PlainLink"
+    );
+    // Undelayed deferred continuous assigns carry no boxed extras.
+    assert!(!m.pending_cont_assign.is_empty());
+    assert!(
+        m.pending_cont_assign.iter().all(|p| p.extras.is_none()),
+        "plain deferred continuous assigns must not allocate PendingContAssignExtras"
+    );
+    // Elaboration-only decl_sites are released before returning.
+    assert!(
+        m.decl_sites.is_empty(),
+        "decl_sites must be cleared after elaboration"
+    );
+    // DeclTypeMap shares its SharedName keys with signals (no duplicate Strings).
+    let sig_key = m.signals.shared_key("u0.r").expect("u0.r signal key");
+    let dt_key = m
+        .var_decl_types
+        .as_map()
+        .shared_key("u0.r")
+        .expect("u0.r decl_type key");
+    assert!(
+        sig_key.ptr_eq(dt_key),
+        "var_decl_types should share SharedName keys with signals"
     );
 }
 
@@ -182,7 +274,7 @@ endmodule
 
     let delayed = decoded
         .iter()
-        .find(|ca| ca.delay == 2)
+        .find(|ca| ca.delay() == 2)
         .expect("delayed assign");
     assert_eq!(delayed.delay_fall(), Some(5));
     assert_eq!(delayed.delay_off(), Some(7));
@@ -190,12 +282,31 @@ endmodule
 
     let plain = decoded
         .iter()
-        .find(|ca| ca.delay == 0)
+        .find(|ca| ca.delay() == 0)
         .expect("undelayed source assign");
     assert!(plain.origin().is_some());
     assert!(
-        plain.extras.as_deref().is_some_and(|e| e.delays.is_none()),
+        plain.extras().is_some_and(|e| e.delays.is_none()),
         "undelayed source assign must not allocate ContinuousAssignDelays"
+    );
+
+    // Compact PlainLink also round-trips through bincode slice and streaming reader.
+    let link = ContinuousAssignment::plain_link("u0.a", "d0", true);
+    assert!(link.is_plain_link());
+    let link_bytes = bincode::serde::encode_to_vec(&link, cfg).expect("encode PlainLink");
+    let (link_back, _): (ContinuousAssignment, _) =
+        bincode::serde::decode_from_slice(&link_bytes, cfg).expect("decode PlainLink");
+    assert_eq!(
+        link_back.as_plain_link().map(|(l, r, s)| (l.as_str(), r.as_str(), s)),
+        Some(("u0.a", "d0", true))
+    );
+    let mut link_reader = std::io::Cursor::new(&link_bytes);
+    let link_streamed: ContinuousAssignment =
+        bincode::serde::decode_from_std_read(&mut link_reader, cfg)
+            .expect("decode PlainLink reader");
+    assert_eq!(
+        link_streamed.as_plain_link().map(|(l, r, s)| (l.as_str(), r.as_str(), s)),
+        Some(("u0.a", "d0", true))
     );
 
     for root in [HierRoot::Root, HierRoot::Unit, HierRoot::Local] {
@@ -319,4 +430,89 @@ endmodule
     assert_eq!(decoded.continuous_assigns.len(), m.continuous_assigns.len());
     assert_eq!(decoded.functions.len(), m.functions.len());
     assert_eq!(decoded.tasks.len(), m.tasks.len());
+}
+
+#[test]
+fn signal_value_round_trips_uniform_wide_and_custom_values() {
+    use xezim_core::value::Value;
+    let cfg = xezim_core::xez_bincode_config();
+    let mut wide_signed_x = Value::all_x(256);
+    wide_signed_x.is_signed = true;
+    let mut wide_ones = Value::all_ones(130);
+    wide_ones.is_signed = false;
+    let mut mixed_wide = Value::zero(130);
+    mixed_wide.set_bit(0, xezim_core::value::LogicBit::One);
+    mixed_wide.set_bit(129, xezim_core::value::LogicBit::X);
+    let cases = vec![
+        Value::zero(1),
+        Value::zero(32),
+        Value::zero(256),
+        Value::all_ones(1),
+        Value::all_ones(64),
+        wide_ones,
+        Value::all_x(1),
+        Value::all_x(64),
+        wide_signed_x,
+        Value::all_z(8),
+        Value::all_z(512),
+        Value::from_u64(0xdead_beef, 32),
+        Value::from_f64(3.25),
+        mixed_wide,
+    ];
+    for orig in cases {
+        let sv = SignalValue::from_value(orig.clone());
+        assert_eq!(sv.width(), orig.width);
+        assert_eq!(sv.is_signed(), orig.is_signed);
+        assert_eq!(sv.is_real(), orig.is_real);
+        assert_eq!(sv.has_xz(), orig.has_xz());
+        assert_eq!(sv.to_value(), orig);
+        let cloned = sv.clone();
+        assert_eq!(cloned.to_value(), orig);
+        let encoded = bincode::serde::encode_to_vec(&sv, cfg).expect("encode SignalValue");
+        let (decoded, _): (SignalValue, _) =
+            bincode::serde::decode_from_slice(&encoded, cfg).expect("decode SignalValue");
+        assert_eq!(decoded.to_value(), orig);
+    }
+}
+
+#[test]
+fn plain_links_stay_compact_with_top_interface_and_ported_unit_bind() {
+    let src = r#"
+interface bus_if;
+  logic [7:0] data;
+endinterface
+module leaf #(parameter int W = 8) (input logic [W-1:0] a, output logic [W-1:0] y);
+  assign y = a;
+endmodule
+module chk #(parameter int W = 8) (input logic [W-1:0] a, input logic [W-1:0] y);
+  wire [W-1:0] diff;
+  assign diff = a ^ y;
+endmodule
+bind leaf chk #(.W(W)) u_chk (.a(a), .y(y));
+module top;
+  bus_if bif();
+  logic [7:0] d0, q0, d1, q1;
+  leaf u0(.a(d0), .y(q0));
+  leaf u1(.a(d1), .y(q1));
+endmodule
+"#;
+    let m = elaborate(src);
+    assert!(
+        m.instances.iter().any(|i| i.path.as_str() == "u0.u_chk"),
+        "ported unit bind must attach u0.u_chk"
+    );
+    assert!(
+        m.instances.iter().any(|i| i.path.as_str() == "u1.u_chk"),
+        "ported unit bind must attach u1.u_chk"
+    );
+    let plain_count = m
+        .continuous_assigns
+        .iter()
+        .filter(|ca| ca.is_plain_link())
+        .count();
+    assert!(
+        plain_count >= 4,
+        "plain port links must stay compact even when top instantiates an interface (got {plain_count})"
+    );
+    assert!(m.decl_sites.is_empty());
 }

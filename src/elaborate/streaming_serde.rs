@@ -178,6 +178,8 @@ impl Serialize for ElaboratedModule {
         // `#[derive(Deserialize)]` field order.
         let ElaboratedModule {
             name,
+            default_net_type,
+            default_net_types,
             tick_s,
             signals,
             typed_decls: _,
@@ -189,6 +191,7 @@ impl Serialize for ElaboratedModule {
             port_order,
             continuous_assigns,
             tran_switches,
+            pending_switch_implicit_nets: _,
             udp_instances,
             always_blocks,
             initial_blocks,
@@ -206,6 +209,8 @@ impl Serialize for ElaboratedModule {
             associative_arrays,
             assoc_elem_widths,
             assoc_index_widths,
+            wildcard_assoc_arrays,
+            assoc_key_struct_types,
             classes,
             covergroups,
             functions,
@@ -284,7 +289,8 @@ impl Serialize for ElaboratedModule {
             modules_without_timescale,
             enum_members,
             package_enum_members,
-            decl_sites,
+            decl_sites: _,
+            seen_instance_paths: _,
             foreign_package_names,
             foreign_displaced,
             two_state_signals,
@@ -315,10 +321,13 @@ impl Serialize for ElaboratedModule {
             src_file_of_module,
             source_orig_lines,
             source_line_maps: _,
+            adopted_libs,
         } = self;
 
-        let mut st = serializer.serialize_struct("ElaboratedModule", 119)?;
+        let mut st = serializer.serialize_struct("ElaboratedModule", 122)?;
         st.serialize_field("name", name)?;
+        st.serialize_field("default_net_type", default_net_type)?;
+        st.serialize_field("default_net_types", default_net_types)?;
         st.serialize_field("tick_s", tick_s)?;
         st.serialize_field("signals", signals)?;
         st.serialize_field("wildcard_shadowed", wildcard_shadowed)?;
@@ -364,6 +373,8 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("associative_arrays", associative_arrays)?;
         st.serialize_field("assoc_elem_widths", assoc_elem_widths)?;
         st.serialize_field("assoc_index_widths", assoc_index_widths)?;
+        st.serialize_field("wildcard_assoc_arrays", wildcard_assoc_arrays)?;
+        st.serialize_field("assoc_key_struct_types", assoc_key_struct_types)?;
         st.serialize_field("classes", classes)?;
         st.serialize_field("covergroups", covergroups)?;
         if deferred_function_bodies.is_empty() {
@@ -459,7 +470,6 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("modules_without_timescale", modules_without_timescale)?;
         st.serialize_field("enum_members", enum_members)?;
         st.serialize_field("package_enum_members", package_enum_members)?;
-        st.serialize_field("decl_sites", decl_sites)?;
         st.serialize_field("foreign_package_names", foreign_package_names)?;
         st.serialize_field("foreign_displaced", foreign_displaced)?;
         st.serialize_field("two_state_signals", two_state_signals)?;
@@ -481,6 +491,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("source_files", source_files)?;
         st.serialize_field("src_file_of_module", src_file_of_module)?;
         st.serialize_field("source_orig_lines", source_orig_lines)?;
+        st.serialize_field("adopted_libs", adopted_libs)?;
         st.end()
     }
 }

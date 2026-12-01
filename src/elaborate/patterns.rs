@@ -207,9 +207,12 @@ pub(super) fn register_member_leaf(elab: &mut ElaboratedModule, name: &str, dt: 
                 is_signed: signed,
                 is_real: false,
                 direction: None,
-                value: Value::new(w),
+                value: default_value_for_type_resolved(dt, w, &elab.typedef_types).into(),
                 type_name: None,
             });
+            if is_type_two_state_resolved(dt, &elab.typedef_types) {
+                elab.two_state_signals.insert(name.to_string());
+            }
             if let Some(fields) =
                 flatten_struct_fields(dt, &elab.parameters, &elab.typedefs, &elab.typedef_types)
             {
@@ -228,6 +231,9 @@ pub(super) fn register_member_leaf(elab: &mut ElaboratedModule, name: &str, dt: 
             register_unpacked_aggregate(elab, name, dt);
         }
         _ => {
+            if !real && is_type_two_state_resolved(dt, &elab.typedef_types) {
+                elab.two_state_signals.insert(name.to_string());
+            }
             elab.signals.entry(name.to_string()).or_insert(Signal {
                 is_const: false,
                 name: name.to_string().into(),
@@ -235,11 +241,7 @@ pub(super) fn register_member_leaf(elab: &mut ElaboratedModule, name: &str, dt: 
                 is_signed: signed,
                 is_real: real,
                 direction: None,
-                value: if real {
-                    Value::from_f64(0.0)
-                } else {
-                    Value::new(w)
-                },
+                value: default_value_for_type_resolved(dt, w, &elab.typedef_types).into(),
                 type_name: if shortreal {
                     Some("shortreal".into())
                 } else {
@@ -530,13 +532,11 @@ pub(super) fn emit_struct_member_assigns(
 ) {
     // Bounded against a malformed self-referential typedef.
     if depth > 16 {
-        out.push(ContinuousAssignment {
-            lhs: lhs_base.clone(),
-            rhs: rhs.clone(),
-            delay: ca.delay,
-            rhs_parent_scoped: ca.rhs_parent_scoped,
-            extras: ca.extras.clone(),
-        });
+        out.push(ContinuousAssignment::with_same_metadata(
+            lhs_base.clone(),
+            rhs.clone(),
+            ca,
+        ));
         return;
     }
     // Flat (member, declared type, unpacked dims) list in declaration order —
@@ -653,13 +653,7 @@ pub(super) fn emit_member_elem_assigns(
                     depth + 1,
                 );
             }
-            _ => out.push(ContinuousAssignment {
-                lhs,
-                rhs,
-                delay: ca.delay,
-                rhs_parent_scoped: ca.rhs_parent_scoped,
-                extras: ca.extras.clone(),
-            }),
+            _ => out.push(ContinuousAssignment::with_same_metadata(lhs, rhs, ca)),
         }
     };
     let lists = if mdims.is_empty() {
@@ -781,7 +775,7 @@ fn scoped_type_key_of_expr(
                     return None;
                 }
                 return Some(DataType::TypeReference {
-                    name: TypeName {
+                    name: Box::new(TypeName {
                         scopes: Vec::new(),
                         name: Identifier {
                             name: key.to_string(),
@@ -789,7 +783,7 @@ fn scoped_type_key_of_expr(
                         },
                         span: expr.span,
                         bound: Default::default(),
-                    },
+                    }),
                     dimensions: Vec::new(),
                     type_args: Vec::new(),
                     span: expr.span,
@@ -817,7 +811,7 @@ fn scoped_type_key_of_expr(
         return None;
     }
     Some(DataType::TypeReference {
-        name: tn,
+        name: Box::new(tn),
         dimensions: Vec::new(),
         type_args: Vec::new(),
         span: expr.span,
@@ -889,12 +883,12 @@ pub(super) fn pattern_item_type_key<'a>(
             let span = k.span;
             Some((
                 DataType::TypeReference {
-                    name: TypeName {
+                    name: Box::new(TypeName {
                         scopes: Vec::new(),
                         name: Identifier { name: key, span },
                         span,
                         bound: Default::default(),
-                    },
+                    }),
                     dimensions: Vec::new(),
                     type_args: Vec::new(),
                     span,

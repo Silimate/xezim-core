@@ -512,7 +512,7 @@ fn arg_type(e: &Expression) -> Option<DataType> {
         ExprKind::Paren(x) => arg_type(x),
         _ => plain_ident(e).map(|n| {
             keyword_type(n, e.span).unwrap_or_else(|| DataType::TypeReference {
-                name: TypeName {
+                name: Box::new(TypeName {
                     scopes: Vec::new(),
                     name: crate::ast::Identifier {
                         name: n.to_string(),
@@ -520,7 +520,7 @@ fn arg_type(e: &Expression) -> Option<DataType> {
                     },
                     span: e.span,
                     bound: Default::default(),
-                },
+                }),
                 dimensions: Vec::new(),
                 type_args: Vec::new(),
                 span: e.span,
@@ -668,13 +668,12 @@ fn design_classes(descs: &[Description]) -> Vec<(ClassScope<'_>, &ClassDeclarati
             Description::Package(p) => {
                 for it in &p.items {
                     if let PackageItem::Class(c) = it {
-                        out.push((ClassScope::Package(p.name.name.as_str()), c));
+                        out.push((ClassScope::Package(p.name.name.as_str()), c.as_ref()));
                     }
                 }
             }
-            Description::Class(c) | Description::PackageItem(PackageItem::Class(c)) => {
-                out.push((ClassScope::Unit, c))
-            }
+            Description::Class(c) => out.push((ClassScope::Unit, c)),
+            Description::PackageItem(PackageItem::Class(c)) => out.push((ClassScope::Unit, c)),
             Description::Module(m) => module_classes(&m.items, &m.name.name, &mut out),
             Description::Interface(m) => module_classes(&m.items, &m.name.name, &mut out),
             Description::Program(m) => module_classes(&m.items, &m.name.name, &mut out),
@@ -990,11 +989,18 @@ fn collect(descs: &[Description], unit: &Frame) -> Option<Info> {
                     }
                 }
             }
-            Description::TypedefDecl(td) | Description::PackageItem(PackageItem::Typedef(td)) => {
+            Description::TypedefDecl(td) => {
                 other.insert(td.name.name.clone());
                 enum_members(&td.data_type, &mut other_members);
             }
-            Description::Class(c) | Description::PackageItem(PackageItem::Class(c)) => {
+            Description::PackageItem(PackageItem::Typedef(td)) => {
+                other.insert(td.name.name.clone());
+                enum_members(&td.data_type, &mut other_members);
+            }
+            Description::Class(c) => {
+                other.insert(c.name.name.clone());
+            }
+            Description::PackageItem(PackageItem::Class(c)) => {
                 other.insert(c.name.name.clone());
             }
             Description::PackageItem(PackageItem::Nettype(n)) => {
@@ -1370,11 +1376,18 @@ fn unit_frame(descs: &[Description]) -> Frame {
     let mut f = Frame::default();
     for d in descs {
         match d {
-            Description::TypedefDecl(td) | Description::PackageItem(PackageItem::Typedef(td)) => {
+            Description::TypedefDecl(td) => {
                 f.types.insert(td.name.name.clone());
                 enum_members(&td.data_type, &mut f.values);
             }
-            Description::Class(c) | Description::PackageItem(PackageItem::Class(c)) => {
+            Description::PackageItem(PackageItem::Typedef(td)) => {
+                f.types.insert(td.name.name.clone());
+                enum_members(&td.data_type, &mut f.values);
+            }
+            Description::Class(c) => {
+                f.types.insert(c.name.name.clone());
+            }
+            Description::PackageItem(PackageItem::Class(c)) => {
                 f.types.insert(c.name.name.clone());
             }
             Description::PackageItem(PackageItem::Nettype(n)) => {
@@ -1687,11 +1700,11 @@ impl Rw<'_> {
     /// `$unit`) declare it. All of them share one flat table keyed by the
     /// bare name, where the last package registered wins, so the reference
     /// is spelled `pkg::n`, the qualified lookup.
-    fn resolve_value(&self, n: &str) -> Option<String> {
+    fn resolve_value(&self, n: &str) -> Result<Option<String>, (Vec<String>, String)> {
         let member = self.info.colliding_members.contains(n);
         let colliding = member || self.info.colliding_values.contains(n);
         if !colliding && (self.in_const == 0 || !self.info.pkg_params.contains(n)) {
-            return None;
+            return Ok(None);
         }
         // §26.3: enum members and other values compete at the same lexical scope.
         let owner = |q: &str| {
@@ -1712,7 +1725,7 @@ impl Rw<'_> {
                         .get(p)
                         .is_some_and(|pi| pi.members.contains(n))
                 {
-                    return (self.in_const == 0).then(|| p.clone());
+                    return Ok((self.in_const == 0).then(|| p.clone()));
                 }
                 if self
                     .info
@@ -1724,8 +1737,10 @@ impl Rw<'_> {
                     // classes keep the package's value, which is bound by
                     // its bare name only while the package registers, and
                     // which a module may shadow in the flattened design.
-                    return (self.info.pkgs[p].params.contains(n) && (colliding || depth > 0))
-                        .then(|| p.clone());
+                    return Ok(
+                        (self.info.pkgs[p].params.contains(n) && (colliding || depth > 0))
+                            .then(|| p.clone()),
+                    );
                 }
             }
             let inherited = f.inherits
@@ -1737,21 +1752,21 @@ impl Rw<'_> {
                             .is_none_or(|ci| ci.values.contains(n))
                     }));
             if f.values.contains(n) || inherited {
-                return None;
+                return Ok(None);
             }
             if !colliding && (f.pkg.is_none() || depth == 0) {
                 continue;
             }
             if let Some(q) = f.explicit.get(n).or(f.bound.borrow().get(n)) {
-                return owner(q);
+                return Ok(owner(q));
             }
             match self.wild_candidate(f, n, true, owner) {
                 Wild::None => {}
-                Wild::One(o) => return Some(o),
-                Wild::Many(_) => return None,
+                Wild::One(o) => return Ok(Some(o)),
+                Wild::Many(c) => return Err((c, self.scope_label(f))),
             }
         }
-        None
+        Ok(None)
     }
 
     /// The renamed storage `pkg::n` of the package variable a bare `n`
@@ -1810,11 +1825,11 @@ impl Rw<'_> {
 
     /// `n` (a bare identifier) rewritten to `pkg::n` when it names a
     /// colliding package value (see `resolve_value`).
-    fn qualify_value(&self, e: &mut Expression) -> bool {
+    fn qualify_value(&mut self, e: &mut Expression) -> bool {
         let Some(n) = plain_ident(e) else {
             return false;
         };
-        let Some(p) = self.resolve_value(n) else {
+        let Some(p) = self.resolve_value_with_diagnostic(n) else {
             return false;
         };
         let span = e.span;
@@ -2039,9 +2054,19 @@ impl Rw<'_> {
         self.info.pkgs.contains_key(n) && !self.value_shadowed(n)
     }
 
-    fn ambiguous(&mut self, n: &str, pkgs: &[String], scope: &str) {
+    fn resolve_value_with_diagnostic(&mut self, n: &str) -> Option<String> {
+        match self.resolve_value(n) {
+            Ok(owner) => owner,
+            Err((packages, scope)) => {
+                self.ambiguous("name", n, &packages, &scope);
+                None
+            }
+        }
+    }
+
+    fn ambiguous(&mut self, kind: &str, n: &str, pkgs: &[String], scope: &str) {
         self.errors.push(format!(
-            "type '{n}' is declared by more than one wildcard-imported package ({}, all \
+            "{kind} '{n}' is declared by more than one wildcard-imported package ({}, all \
              imported into {scope}), so it is not visible here (IEEE 1800-2023 §26.3); import \
              it explicitly or qualify it (`{}::{n}`), or pass --relax-wildcard-import-conflict \
              to use the first import",
@@ -2057,7 +2082,7 @@ impl Rw<'_> {
             Res::To(m) => id.name = m,
             Res::Ambiguous(c, scope) => {
                 let n = id.name.clone();
-                self.ambiguous(&n, &c, &scope);
+                self.ambiguous("type", &n, &c, &scope);
             }
         }
     }
@@ -2281,7 +2306,7 @@ impl Rw<'_> {
         {
             return None;
         }
-        let pkg = self.resolve_value(n)?;
+        let pkg = self.resolve_value(n).ok().flatten()?;
         let member = crate::ast::Identifier {
             name: n.to_string(),
             span: name.name.span,
@@ -2421,7 +2446,7 @@ impl Rw<'_> {
                         if let Res::To(m) = self.resolve(n) {
                             h.path[0].name.name = m;
                         }
-                    } else if let Some(p) = self.resolve_value(n) {
+                    } else if let Some(p) = self.resolve_value_with_diagnostic(n) {
                         let span = e.span;
                         let member = h.path[0].name.clone();
                         *e = Expression::new(
@@ -2506,7 +2531,7 @@ impl Rw<'_> {
                     && let Res::Ambiguous(c, scope) = self.resolve(n)
                 {
                     let n = n.to_string();
-                    self.ambiguous(&n, &c, &scope);
+                    self.ambiguous("type", &n, &c, &scope);
                 }
                 args.iter_mut().for_each(|a| self.expr(a));
                 if name == "$__xz_named_cast"
@@ -2793,8 +2818,8 @@ impl Rw<'_> {
                 self.expr(count);
                 self.stmt(body);
             }
-            StatementKind::ForeachTail { body, .. }
-            | StatementKind::Forever { body }
+            StatementKind::ForeachTail(ft) => self.stmt(&mut ft.body),
+            StatementKind::Forever { body }
             | StatementKind::ForeverTail { body }
             | StatementKind::RsAction { body } => self.stmt(body),
             StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
@@ -3027,7 +3052,7 @@ impl Rw<'_> {
         for p in ports {
             self.dtype(&mut p.data_type);
             self.unpacked(&mut p.dimensions);
-            self.opt(&mut p.default);
+            self.opt_box(&mut p.default);
         }
     }
 
@@ -3283,11 +3308,80 @@ impl Rw<'_> {
             for c in &mut inst.connections {
                 match c {
                     PortConnection::Ordered(e) | PortConnection::Named { expr: e, .. } => {
-                        self.opt(e)
+                        self.opt_box(e)
                     }
+                    PortConnection::NamedIdent { .. } => self.named_ident_port(c),
                     PortConnection::Wildcard => {}
                 }
             }
+        }
+    }
+
+    fn named_ident_port(&mut self, c: &mut PortConnection) {
+        let PortConnection::NamedIdent { name, actual, .. } = c else {
+            return;
+        };
+        if !self.info.mangled_vars.is_empty() {
+            if let Some(m) = self.mangled_var(&actual.name) {
+                actual.name = m;
+            }
+        }
+        let n = actual.name.as_str();
+        if !self.value_shadowed(n) {
+            if let Some(rep) = self.inline_type(n) {
+                match &rep {
+                    DataType::TypeReference {
+                        name: tname,
+                        dimensions,
+                        type_args,
+                        ..
+                    } if tname.scopes.is_empty()
+                        && dimensions.is_empty()
+                        && type_args.is_empty() =>
+                    {
+                        actual.name = tname.name.name.clone();
+                    }
+                    _ => {
+                        let span = actual.span;
+                        let port_name = name.clone();
+                        let mut e = Expression::new(ExprKind::TypeLiteral(Box::new(rep)), span);
+                        self.inline_depth += 1;
+                        self.expr(&mut e);
+                        self.inline_depth -= 1;
+                        *c = PortConnection::Named {
+                            name: port_name,
+                            expr: Some(Box::new(e)),
+                            implicit: false,
+                        };
+                    }
+                }
+                return;
+            }
+        }
+        if (self.info.colliding.contains(n)
+            || self.info.class_colliding.contains(n)
+            || self.info.hiding.contains(n))
+            && !self.value_shadowed(n)
+        {
+            if let Res::To(m) = self.resolve(n) {
+                actual.name = m;
+            }
+        } else if let Some(p) = self.resolve_value_with_diagnostic(n) {
+            let span = actual.span;
+            let port_name = name.clone();
+            let member = actual.clone();
+            let e = Expression::new(
+                ExprKind::MemberAccess {
+                    expr: Box::new(ident_expr(p, span)),
+                    member,
+                },
+                span,
+            );
+            *c = PortConnection::Named {
+                name: port_name,
+                expr: Some(Box::new(e)),
+                implicit: false,
+            };
         }
     }
 
@@ -3338,7 +3432,7 @@ impl Rw<'_> {
                     self.dtype(t);
                 }
                 self.unpacked(&mut p.dimensions);
-                self.opt(&mut p.default);
+                self.opt_box(&mut p.default);
             }
         }
         if let Some(hdr) = self.frames.last_mut() {
@@ -3372,9 +3466,11 @@ impl Rw<'_> {
             }
             ModuleItem::NetDeclaration(n) => {
                 self.dtype(&mut n.data_type);
-                self.opt_box(&mut n.delay);
-                self.opt_box(&mut n.delay_fall);
-                self.opt_box(&mut n.delay_off);
+                if let Some(ex) = n.extras.as_deref_mut() {
+                    self.opt_box(&mut ex.delay);
+                    self.opt_box(&mut ex.delay_fall);
+                    self.opt_box(&mut ex.delay_off);
+                }
                 for d in &mut n.declarators {
                     self.unpacked(&mut d.dimensions);
                     self.opt_box(&mut d.init);
@@ -3411,9 +3507,9 @@ impl Rw<'_> {
             }
             ModuleItem::ModuleInstantiation(mi) => self.instantiation(mi),
             ModuleItem::GateInstantiation(g) => {
-                self.opt(&mut g.delay);
-                self.opt(&mut g.delay_fall);
-                self.opt(&mut g.delay_off);
+                self.opt_box(&mut g.delay);
+                self.opt_box(&mut g.delay_fall);
+                self.opt_box(&mut g.delay_off);
                 for i in &mut g.instances {
                     i.terminals.iter_mut().for_each(|t| self.expr(t));
                 }

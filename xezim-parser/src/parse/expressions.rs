@@ -173,11 +173,9 @@ impl<'a> Parser<'a> {
         use crate::ast::stmt::Pattern;
         if self.eat(TokenKind::KwTagged).is_some() {
             let tag = self.parse_identifier();
-            // Optional member sub-pattern.
-            let inner = if matches!(
-                self.current_kind(),
-                TokenKind::ApostropheLBrace | TokenKind::KwTagged | TokenKind::Dot
-            ) {
+            // Optional member sub-pattern (struct, nested tagged, binding, or
+            // constant expression like `tagged Num 42` / `tagged Val -5`).
+            let inner = if self.can_start_tagged_pattern() {
                 Some(Box::new(self.parse_pattern()))
             } else {
                 None
@@ -194,6 +192,13 @@ impl<'a> Parser<'a> {
                 self.pending_pattern_bindings.push(id.clone());
                 Pattern::Binding(id)
             }
+        } else if self.at(TokenKind::LParen) && self.lparen_starts_pattern() {
+            // §12.6: `( pattern )` — unwrap nested pattern parens when the
+            // parenthesized form is a pattern (`tagged ...`, `.x`, `.*`, `'{...}`).
+            self.bump();
+            let p = self.parse_pattern();
+            self.expect(TokenKind::RParen);
+            p
         } else if self.eat(TokenKind::ApostropheLBrace).is_some() {
             let mut members = Vec::new();
             loop {
@@ -453,6 +458,37 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
+            // A.2.10 `expression_or_dist ::= expression [dist { dist_list }]`
+            // as a sequence operand. §16.14.2: an assertion checks the
+            // operand as `inside` the listed values, so the weights are
+            // dropped. Like a repetition it takes the whole expression
+            // before it, and a repetition may follow it.
+            if self.in_sva_seq && self.at(TokenKind::KwDist) {
+                if REPETITION_BP < min_bp {
+                    break;
+                }
+                self.bump();
+                let (values, _weights) = self.parse_dist_body();
+                let ranges = values
+                    .into_iter()
+                    .map(|value| match value {
+                        crate::ast::decl::ConstraintRange::Value(e) => e,
+                        crate::ast::decl::ConstraintRange::Range { lo, hi } => {
+                            let span = lo.span;
+                            Expression::new(ExprKind::Range(Box::new(lo), Box::new(hi)), span)
+                        }
+                    })
+                    .collect();
+                lhs = Expression::new(
+                    ExprKind::Inside {
+                        expr: Box::new(lhs),
+                        ranges,
+                    },
+                    self.span_from(start),
+                );
+                continue;
+            }
+
             // Check for postfix: ++ --
             if self.at(TokenKind::Increment) || self.at(TokenKind::Decrement) {
                 let op = if self.at(TokenKind::Increment) {
@@ -610,7 +646,7 @@ impl<'a> Parser<'a> {
 
             // Ternary: ? :
             if self.at(TokenKind::Question) {
-                let (l_bp, _) = ternary_bp();
+                let (l_bp, _) = self.sva_expr_bp(ternary_bp());
                 if l_bp < min_bp {
                     break;
                 }
@@ -724,6 +760,7 @@ impl<'a> Parser<'a> {
                 // §8.8: `Class::new` typed-constructor reference.
                 let member = if self.at(TokenKind::KwNew) {
                     let tok = self.bump();
+                    self.diagnose_constructor_argument(self.token_span(tok));
                     crate::ast::Identifier {
                         name: "new".to_string(),
                         span: self.token_span(tok),
@@ -824,23 +861,36 @@ impl<'a> Parser<'a> {
 
             // Index/range select: [expr] or [expr:expr] or [expr+:expr] or new[size]
             if self.at(TokenKind::LBracket) {
-                self.bump();
-                // IEEE 1800-2017 §16.9 SVA sequence repetition immediately
-                // after a sequence operand: `[*n:m]` (consecutive), `[=n:m]`
-                // (non-consecutive), `[->n:m]` (goto). The leading `*`/`=`/`->`
-                // can't begin a normal index expression, so this is
-                // unambiguous. Kept as `$sva_rep_<kind>(operand, lo, hi)`;
-                // `[*]` is `[*0:$]`, `[+]` is `[*1:$]`, a lone `[*n]` is `n:n`.
-                if self.at(TokenKind::Star)
-                    || self.at(TokenKind::Assign)
-                    || self.at(TokenKind::Arrow)
-                {
-                    let kind = match self.current_kind() {
-                        TokenKind::Star => "$sva_rep_consec",
-                        TokenKind::Assign => "$sva_rep_noncon",
-                        _ => "$sva_rep_goto",
-                    };
-                    self.bump();
+                // §16.9.2 / A.2.10 sequence repetition after a sequence
+                // operand: `[*n:m]` (consecutive), `[=n:m]` (non-consecutive),
+                // `[->n:m]` (goto), `[*]` (`[*0:$]`) and `[+]` (`[*1:$]`). The
+                // leading `*`/`=`/`->` can't begin an index expression, and
+                // `+` can only when an operand follows it, so this is
+                // unambiguous. Kept as `$sva_rep_<kind>(operand, lo, hi)`; a
+                // lone `[*n]` is `n:n`.
+                let rep = match self.peek_kind() {
+                    TokenKind::Star => Some("$sva_rep_consec"),
+                    TokenKind::Assign => Some("$sva_rep_noncon"),
+                    TokenKind::Arrow => Some("$sva_rep_goto"),
+                    TokenKind::Plus if self.peek_kind_n(2) == TokenKind::RBracket => {
+                        Some("$sva_rep_consec")
+                    }
+                    _ => None,
+                };
+                if let Some(kind) = rep {
+                    // `sequence_expr ::= expression_or_dist [boolean_abbrev]`:
+                    // the suffix applies to the whole expression before it,
+                    // so `a == b [*2]` is `(a == b) [*2]`. It binds looser
+                    // than every expression operator (13 and above) and
+                    // tighter than `##` (right binding power 7), so
+                    // `p ##1 q [*2]` still repeats `q` alone.
+                    if REPETITION_BP < min_bp {
+                        break;
+                    }
+                    self.bump(); // [
+                    if !self.at(TokenKind::Plus) {
+                        self.bump(); // * = ->
+                    }
                     let mk_num = |this: &Self, v: &str| {
                         Expression::new(
                             ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
@@ -880,6 +930,7 @@ impl<'a> Parser<'a> {
                     lhs = Self::sva_marker(kind, vec![lhs, lo, hi], self.span_from(start));
                     continue;
                 }
+                self.bump(); // [
                 let idx = self.parse_expression();
 
                 // Special case: new[size] for dynamic arrays
@@ -1158,7 +1209,7 @@ impl<'a> Parser<'a> {
         links.reverse();
         let name = links.pop().expect("a scoped name has a leaf");
         let ty = DataType::TypeReference {
-            name: TypeName {
+            name: Box::new(TypeName {
                 scopes: links
                     .into_iter()
                     .map(|name| TypeScope {
@@ -1169,7 +1220,7 @@ impl<'a> Parser<'a> {
                 name,
                 span: ty_expr.span,
                 bound: Default::default(),
-            },
+            }),
             dimensions: Vec::new(),
             type_args: Vec::new(),
             span: ty_expr.span,
@@ -1495,38 +1546,54 @@ impl<'a> Parser<'a> {
                 Expression::new(ExprKind::Paren(Box::new(inner)), self.span_from(start))
             }
 
-            // IEEE 1800-2017 §6.23: the type operator `type(<type_or_expr>)` as
-            // an expression — used in type comparisons (`type(T) == type(U)`)
-            // and `case (type(T)) … type(logic[11:0]) : …`. Parse-accept: we
-            // consume `type` + the balanced parenthesised operand and yield a
-            // placeholder constant (type identity isn't modelled at runtime, so
-            // comparisons fold to a constant — enough to elaborate).
+            // IEEE 1800-2023 §6.23 / §20.7: the type operator
+            // `type(<type_or_expr>)`. Speculatively parse the operand so
+            // `$size(type(a05))` and `$left(type(logic [3:0]))` retain their
+            // type/expr argument inside `$__xz_type_op(...)`. Exotic forms that
+            // fail to close on `RParen` rewind and fall back to the balanced
+            // paren skip producing `1'b0`.
             TokenKind::KwType if self.peek_kind() == TokenKind::LParen => {
                 self.bump(); // type
                 self.expect(TokenKind::LParen);
-                let mut depth = 1i32;
-                while depth > 0 && !self.at(TokenKind::Eof) {
-                    match self.current_kind() {
-                        TokenKind::LParen => depth += 1,
-                        TokenKind::RParen => depth -= 1,
-                        _ => {}
-                    }
-                    if depth == 0 {
-                        break;
-                    }
+                let save_pos = self.pos;
+                let save_diags = self.diagnostics.len();
+                let inner = self.parse_expression();
+                if self.at(TokenKind::RParen) && self.diagnostics.len() == save_diags {
                     self.bump();
+                    Expression::new(
+                        ExprKind::SystemCall {
+                            name: "$__xz_type_op".to_string(),
+                            args: vec![inner],
+                        },
+                        self.span_from(start),
+                    )
+                } else {
+                    self.pos = save_pos;
+                    self.diagnostics.truncate(save_diags);
+                    let mut depth = 1i32;
+                    while depth > 0 && !self.at(TokenKind::Eof) {
+                        match self.current_kind() {
+                            TokenKind::LParen => depth += 1,
+                            TokenKind::RParen => depth -= 1,
+                            _ => {}
+                        }
+                        if depth == 0 {
+                            break;
+                        }
+                        self.bump();
+                    }
+                    self.expect(TokenKind::RParen);
+                    Expression::new(
+                        ExprKind::Number(NumberLiteral::Integer {
+                            size: Some(1),
+                            signed: false,
+                            base: NumberBase::Binary,
+                            value: "0".to_string(),
+                            cached_val: crate::ast::cache::LiteralCache::new(Some((0u64, 0u64, 1u32))),
+                        }),
+                        self.span_from(start),
+                    )
                 }
-                self.expect(TokenKind::RParen);
-                Expression::new(
-                    ExprKind::Number(NumberLiteral::Integer {
-                        size: Some(1),
-                        signed: false,
-                        base: NumberBase::Binary,
-                        value: "0".to_string(),
-                        cached_val: crate::ast::cache::LiteralCache::new(Some((0u64, 0u64, 1u32))),
-                    }),
-                    self.span_from(start),
-                )
             }
 
             // Concatenation / replication: { ... }
@@ -1559,6 +1626,11 @@ impl<'a> Parser<'a> {
                         ExprKind::AssignmentPattern(items),
                         self.span_from(start),
                     )))
+                } else if !tag.name.is_empty() && self.can_start_tagged_expr() {
+                    // Parse unparenthesized payload operand (§11.9 Syntax 11-1)
+                    // while stopping before comparison/logical/`matches`/ternary
+                    // and delimiters like `:`, `,`, `;`, `)`, `&&&`.
+                    Some(Box::new(self.parse_expr_bp(26)))
                 } else {
                     None
                 };
@@ -2021,6 +2093,7 @@ impl<'a> Parser<'a> {
             // new expression: new(args) or new[size] or just new
             TokenKind::KwNew => {
                 let tok = self.bump();
+                self.diagnose_constructor_argument(self.token_span(tok));
                 let name_id = Identifier {
                     name: self.token_text(tok).into_owned(),
                     span: self.token_span(tok),
@@ -2623,6 +2696,15 @@ impl<'a> Parser<'a> {
         )
     }
 
+    fn diagnose_constructor_argument(&mut self, span: Span) {
+        if self.in_call_argument && crate::strict_checks() {
+            self.diagnostics.push(Diagnostic::error(
+                "'new' is not permitted in a call argument (IEEE 1800 §8.7)",
+                span,
+            ));
+        }
+    }
+
     pub(super) fn parse_call_args(&mut self) -> Vec<Expression> {
         self.parse_call_args_inner(false)
     }
@@ -2634,6 +2716,7 @@ impl<'a> Parser<'a> {
             self.bump();
             return args;
         }
+        let previous = std::mem::replace(&mut self.in_call_argument, true);
         loop {
             if self.at(TokenKind::RParen) || self.at(TokenKind::Eof) {
                 break;
@@ -2717,6 +2800,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(TokenKind::RParen);
+        self.in_call_argument = previous;
         compact_syntax_list(args)
     }
 
@@ -2914,6 +2998,7 @@ impl<'a> Parser<'a> {
                 // keyword but names the constructor here.
                 let member = if self.at(TokenKind::KwNew) {
                     let tok = self.bump();
+                    self.diagnose_constructor_argument(self.token_span(tok));
                     crate::ast::Identifier {
                         name: "new".to_string(),
                         span: self.token_span(tok),
@@ -3475,6 +3560,91 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn can_start_tagged_expr(&self) -> bool {
+        match self.current_kind() {
+            TokenKind::IntegerLiteral
+            | TokenKind::RealLiteral
+            | TokenKind::TimeLiteral
+            | TokenKind::UnbasedUnsizedLiteral
+            | TokenKind::StringLiteral
+            | TokenKind::TripleStringLiteral
+            | TokenKind::Identifier
+            | TokenKind::EscapedIdentifier
+            | TokenKind::SystemIdentifier
+            | TokenKind::KwTagged
+            | TokenKind::LBrace
+            | TokenKind::LParen
+            | TokenKind::ApostropheLBrace
+            | TokenKind::Plus
+            | TokenKind::Minus
+            | TokenKind::LogNot
+            | TokenKind::BitNot
+            | TokenKind::BitAnd
+            | TokenKind::BitOr
+            | TokenKind::BitXor
+            | TokenKind::BitNand
+            | TokenKind::BitNor
+            | TokenKind::BitXnor
+            | TokenKind::Increment
+            | TokenKind::Decrement
+            | TokenKind::KwNull
+            | TokenKind::KwThis
+            | TokenKind::KwSuper
+            | TokenKind::Dollar
+            | TokenKind::KwInt
+            | TokenKind::KwInteger
+            | TokenKind::KwBit
+            | TokenKind::KwLogic
+            | TokenKind::KwReg
+            | TokenKind::KwByte
+            | TokenKind::KwShortint
+            | TokenKind::KwLongint
+            | TokenKind::KwTime
+            | TokenKind::KwReal
+            | TokenKind::KwShortreal
+            | TokenKind::KwRealtime
+            | TokenKind::KwString
+            | TokenKind::KwSigned
+            | TokenKind::KwUnsigned => true,
+            _ => false,
+        }
+    }
+
+    fn can_start_tagged_pattern(&self) -> bool {
+        matches!(
+            self.current_kind(),
+            TokenKind::ApostropheLBrace | TokenKind::KwTagged | TokenKind::Dot
+        ) || self.can_start_tagged_expr()
+    }
+
+    fn lparen_starts_pattern(&self) -> bool {
+        let mut off = 1usize;
+        while self.peek_kind_n(off) == TokenKind::LParen {
+            off += 1;
+        }
+        matches!(
+            self.peek_kind_n(off),
+            TokenKind::KwTagged | TokenKind::Dot | TokenKind::ApostropheLBrace
+        )
+    }
+
+    /// Binding powers of the conditional (`?:`), implication (`->`) and
+    /// equivalence (`<->`) operators. Outside an assertion they are the
+    /// loosest operators (1 and 2). In a sequence or property they are still
+    /// expression operators, and A.2.10 builds every sequence operator
+    /// (`##`, a repetition, `and`, `throughout`, ...) on whole
+    /// `expression_or_dist` operands, so they move above that band (`##` at
+    /// 6/7, a repetition at 8) and below `||` (13), keeping their order and
+    /// associativity: `a ##1 x ? b : c` is `a ##1 (x ? b : c)` and
+    /// `a -> b [*2]` is `(a -> b) [*2]`.
+    fn sva_expr_bp(&self, (l_bp, r_bp): (u8, u8)) -> (u8, u8) {
+        if self.in_sva_seq {
+            (l_bp + 8, r_bp + 8)
+        } else {
+            (l_bp, r_bp)
+        }
+    }
+
     fn infix_bp(&self, no_arrow: bool) -> Option<(BinaryOp, u8, u8)> {
         let kind = self.current_kind();
         match kind {
@@ -3508,8 +3678,14 @@ impl<'a> Parser<'a> {
             // Logical implication / equivalence (IEEE 1800-2017 Table
             // 11-2): lowest-precedence binary ops, below `||`, above the
             // ternary. `->` is right-associative.
-            TokenKind::Arrow if !no_arrow => Some((BinaryOp::LogImplies, 2, 1)),
-            TokenKind::LogEquiv => Some((BinaryOp::LogEquiv, 1, 2)),
+            TokenKind::Arrow if !no_arrow => {
+                let (l_bp, r_bp) = self.sva_expr_bp((2, 1));
+                Some((BinaryOp::LogImplies, l_bp, r_bp))
+            }
+            TokenKind::LogEquiv => {
+                let (l_bp, r_bp) = self.sva_expr_bp((1, 2));
+                Some((BinaryOp::LogEquiv, l_bp, r_bp))
+            }
             TokenKind::LogOr => Some((BinaryOp::LogOr, 13, 14)),
             TokenKind::LogAnd => Some((BinaryOp::LogAnd, 15, 16)),
             TokenKind::BitOr => Some((BinaryOp::BitOr, 17, 18)),
@@ -3571,6 +3747,11 @@ fn prefix_bp() -> u8 {
 fn postfix_bp() -> (u8, ()) {
     (37, ())
 }
+/// Left binding power of a sequence repetition suffix (`[*n]`, `[=n]`,
+/// `[->n]`, `[*]`, `[+]`) and of a sequence operand's `dist`; see the
+/// `LBracket` and `KwDist` arms of `parse_expr_bp_ctx`.
+const REPETITION_BP: u8 = 8;
+
 fn ternary_bp() -> (u8, u8) {
     (1, 1)
 }

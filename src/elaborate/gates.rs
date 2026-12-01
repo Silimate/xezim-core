@@ -58,8 +58,12 @@ pub(super) fn gate_inst_to_assign_pairs(gi: &GateInstantiation) -> Vec<(Expressi
                     // and only falls back to the pull where the net is otherwise
                     // z. A lone pull driver evaluates to its value ($__pull is
                     // identity in the simulator).
-                    let code = strength_code_literal(5 * 8 + 5, net.span);
-                    let weak = make_syscall("$__pull", vec![lit, code], net.span);
+                    let weak = if let Some(strength) = gi.strength {
+                        drive_with_strength(lit, strength)
+                    } else {
+                        let code = strength_code_literal(5 * 8 + 5, net.span);
+                        make_syscall("$__pull", vec![lit, code], net.span)
+                    };
                     pairs.push((net.clone(), weak));
                 }
                 continue;
@@ -287,6 +291,13 @@ pub(super) fn gate_inst_to_assign_pairs(gi: &GateInstantiation) -> Vec<(Expressi
             _ => {}
         }
     }
+    if let Some(strength) = gi.strength
+        && !matches!(gi.gate_type, GateType::Pullup | GateType::Pulldown)
+    {
+        for (_, rhs) in &mut pairs {
+            *rhs = drive_with_strength(rhs.clone(), strength);
+        }
+    }
     pairs
 }
 
@@ -413,6 +424,21 @@ fn strength_code(s: &str) -> u8 {
     s0 * 8 + s1
 }
 
+pub(super) fn drive_with_strength(
+    value: Expression,
+    strength: crate::ast::decl::PrimitiveStrength,
+) -> Expression {
+    let code = strength.code();
+    let marker = match (code / 8).max(code % 8) {
+        7 if code == 63 => "$__supply",
+        0..=3 => "$__weak",
+        4..=5 => "$__pull",
+        _ => "$__drive",
+    };
+    let span = value.span;
+    make_syscall(marker, vec![value, strength_code_literal(code, span)], span)
+}
+
 pub(super) fn strength_code_literal(code: u8, span: Span) -> Expression {
     const_value_literal(&Value::from_u64(u64::from(code), 8), span).expect("strength literal")
 }
@@ -442,7 +468,7 @@ pub(super) fn make_syscall(name: &str, args: Vec<Expression>, span: Span) -> Exp
 
 pub(super) fn gate_inst_to_assigns(gi: &GateInstantiation, elab: &mut ElaboratedModule) {
     // §28.8 bidirectional switches: record, don't lower to an assign.
-    if record_tran_switches(gi, elab, |e| e.clone()) {
+    if record_tran_switches(gi, elab, elab.default_net_type, |e| e.clone()) {
         return;
     }
     // Gate delay (`buf #(4)`) — pre-scaled to ticks by the module-delay
@@ -450,7 +476,13 @@ pub(super) fn gate_inst_to_assigns(gi: &GateInstantiation, elab: &mut Elaborated
     // path models the §28.9 single-delay INERTIAL behavior (a pulse
     // narrower than the delay is filtered).
     let (delay, fall, off, delay_exprs) = cont_assign_delays(
-        [gi.delay.as_ref(), gi.delay_fall.as_ref(), gi.delay_off.as_ref()], &elab.parameters);
+        [
+            gi.delay.as_deref(),
+            gi.delay_fall.as_deref(),
+            gi.delay_off.as_deref(),
+        ],
+        &elab.parameters,
+    );
     let pairs = gate_inst_to_assign_pairs(gi);
     for (lhs, rhs) in pairs {
         // Mark the driven net as gate-driven so the runtime keeps §28.4 truth-
@@ -490,7 +522,8 @@ pub(super) fn lower_udp_instances(
     prefix: &str,
     local_names: &std::collections::HashSet<String>,
     interface_map: &HashMap<String, String>,
-) {
+    default_net_type: Option<NetType>,
+) -> Result<(), String> {
     use crate::ast::decl::PortConnection;
     let n_ports = udp.ports.len();
     // Instance delay: `#(d)` or `#(rise, fall)` before the instance — scalar
@@ -583,7 +616,7 @@ pub(super) fn lower_udp_instances(
         // (e.g. a vendor cell's `udp_mux2 I1 (n1, ...)` feeding
         // `udp_dff I0 (n0, n1, ...)`) — without this, both instances were
         // DROPPED as unresolved and the cell went dead.
-        if hi.dimensions.is_empty() && !sv_parser::default_nettype_none_seen() {
+        if hi.dimensions.is_empty() {
             // (instance arrays excluded: their terminals are vectors that get
             // bit-selected per element — a 1-bit implicit net would be wrong)
             for t in &terms {
@@ -599,6 +632,7 @@ pub(super) fn lower_udp_instances(
                             && !elab.signals.contains_key(&name)
                             && !elab.parameters.contains_key(&name)
                         {
+                            let kind = require_implicit_net_kind(&name, default_net_type)?;
                             if crate::implicit_net_warn() {
                                 crate::elab_diag(format!(
                                     "[xezim][warning] implicit 1-bit net created for undeclared identifier '{}' \
@@ -606,23 +640,7 @@ pub(super) fn lower_udp_instances(
                                     name, inst_path
                                 ));
                             }
-                            signals_insert_traced(
-                                &mut elab.signals,
-                                line!(),
-                                name.clone(),
-                                Signal {
-                                    is_const: false,
-                                    name: name.clone().into(),
-                                    width: 1,
-                                    is_signed: false,
-                                    direction: None,
-                                    value: Value::new(1),
-                                    is_real: false,
-                                    type_name: None,
-                                },
-                            );
-                            elab.implicit_nets.insert(name.clone());
-                            elab.nets.insert(name);
+                            store_implicit_net(elab, name, kind);
                         }
                     }
                 }
@@ -665,6 +683,7 @@ pub(super) fn lower_udp_instances(
         match arr_range {
             None => {
                 elab.udp_instances.push(UdpInstance {
+                    strength: inst.strength,
                     udp_name: udp.name.name.clone(),
                     inst_path,
                     output: terms[0].clone(),
@@ -690,6 +709,7 @@ pub(super) fn lower_udp_instances(
                         )
                     };
                     elab.udp_instances.push(UdpInstance {
+                        strength: inst.strength,
                         udp_name: udp.name.name.clone(),
                         inst_path: format!("{}[{}]", inst_path, idx),
                         output: sel(&terms[0]),
@@ -705,6 +725,7 @@ pub(super) fn lower_udp_instances(
             }
         }
     }
+    Ok(())
 }
 
 /// A plain decimal integer-literal expression (for synthesized bit-selects).

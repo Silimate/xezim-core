@@ -361,25 +361,25 @@ impl<'a> Parser<'a> {
                 if is_pure || is_extern {
                     let func = self.parse_function_prototype();
                     if is_pure {
-                        ClassItem::Method(ClassMethod {
+                        ClassItem::Method(Box::new(ClassMethod {
                             qualifiers,
                             kind: ClassMethodKind::PureVirtual(func),
                             span: self.span_from(start),
-                        })
+                        }))
                     } else {
-                        ClassItem::Method(ClassMethod {
+                        ClassItem::Method(Box::new(ClassMethod {
                             qualifiers,
                             kind: ClassMethodKind::Extern(func),
                             span: self.span_from(start),
-                        })
+                        }))
                     }
                 } else {
                     let func = self.parse_function_declaration();
-                    ClassItem::Method(ClassMethod {
+                    ClassItem::Method(Box::new(ClassMethod {
                         qualifiers,
                         kind: ClassMethodKind::Function(func),
                         span: self.span_from(start),
-                    })
+                    }))
                 }
             }
             TokenKind::KwTask => {
@@ -387,18 +387,18 @@ impl<'a> Parser<'a> {
                 let is_extern = qualifiers.contains(&ClassQualifier::Extern);
                 if is_pure || is_extern {
                     let task = self.parse_task_prototype();
-                    ClassItem::Method(ClassMethod {
+                    ClassItem::Method(Box::new(ClassMethod {
                         qualifiers,
                         kind: ClassMethodKind::Task(task),
                         span: self.span_from(start),
-                    })
+                    }))
                 } else {
                     let task = self.parse_task_declaration();
-                    ClassItem::Method(ClassMethod {
+                    ClassItem::Method(Box::new(ClassMethod {
                         qualifiers,
                         kind: ClassMethodKind::Task(task),
                         span: self.span_from(start),
-                    })
+                    }))
                 }
             }
             TokenKind::KwConstraint => {
@@ -428,14 +428,16 @@ impl<'a> Parser<'a> {
                     span: self.span_from(start),
                 }))
             }
-            TokenKind::KwTypedef => ClassItem::Typedef(self.parse_typedef_declaration()),
+            TokenKind::KwTypedef => ClassItem::Typedef(Box::new(self.parse_typedef_declaration())),
             TokenKind::KwParameter | TokenKind::KwLocalparam => {
                 let pd = self.parse_parameter_declaration();
                 self.expect(TokenKind::Semicolon);
                 ClassItem::Parameter(pd)
             }
-            TokenKind::KwClass => ClassItem::Class(self.parse_class_declaration()),
-            TokenKind::KwCovergroup => ClassItem::Covergroup(self.parse_covergroup_declaration()),
+            TokenKind::KwClass => ClassItem::Class(Box::new(self.parse_class_declaration())),
+            TokenKind::KwCovergroup => {
+                ClassItem::Covergroup(Box::new(self.parse_covergroup_declaration()))
+            }
             TokenKind::KwImport => ClassItem::Import(self.parse_import_declaration()),
             _ if self.is_data_type_keyword()
                 || self.at(TokenKind::Identifier)
@@ -444,20 +446,8 @@ impl<'a> Parser<'a> {
                     && self.at(TokenKind::KwType)
                     && self.peek_kind() == TokenKind::LParen) =>
             {
-                let dt = if self.at(TokenKind::KwVar) {
-                    self.bump();
-                    if self.is_data_type_keyword() || self.at(TokenKind::Identifier) {
-                        self.parse_data_type()
-                    } else {
-                        DataType::Implicit {
-                            signing: None,
-                            dimensions: Vec::new(),
-                            span: self.span_from(start),
-                        }
-                    }
-                } else {
-                    self.parse_data_type()
-                };
+                let var_kw = self.eat(TokenKind::KwVar).is_some();
+                let dt = self.parse_var_data_type(var_kw, start);
                 let decls = self.parse_var_declarator_list();
                 self.expect(TokenKind::Semicolon);
                 ClassItem::Property(ClassProperty {

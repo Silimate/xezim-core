@@ -723,21 +723,7 @@ impl<'a> Parser<'a> {
                     }
                     _ => None,
                 };
-                // §6.8: `var name;` with no explicit type — implicit `logic`.
-                let data_type = if var_kw
-                    && self.at(TokenKind::Identifier)
-                    && matches!(
-                        self.peek_kind(),
-                        TokenKind::Semicolon | TokenKind::Comma | TokenKind::Assign
-                    ) {
-                    DataType::Implicit {
-                        signing: None,
-                        dimensions: Vec::new(),
-                        span: self.span_from(start),
-                    }
-                } else {
-                    self.parse_data_type()
-                };
+                let data_type = self.parse_var_data_type(var_kw, start);
                 let mut declarators = Vec::new();
                 loop {
                     let ds = self.current_span().start;
@@ -1095,8 +1081,32 @@ impl<'a> Parser<'a> {
                 } else if self.at(TokenKind::Leq) {
                     // Nonblocking assignment: lvalue <= rvalue
                     self.bump();
-                    self.skip_intra_assignment_timing(); // §9.4.5
-                    let rvalue = self.parse_expression();
+                    // §9.4.5: library and include text can reach the parser
+                    // without the simulator's source-level delay rewrite.
+                    // Keep the same marker shape for scaling and scheduling.
+                    let delay = if self.eat(TokenKind::Hash).is_some() {
+                        Some(if self.eat(TokenKind::LParen).is_some() {
+                            let first = self.parse_expression();
+                            let delay = self.parse_mintypmax_rest(first);
+                            self.expect(TokenKind::RParen);
+                            delay
+                        } else {
+                            self.parse_delay_value()
+                        })
+                    } else {
+                        self.skip_intra_assignment_timing();
+                        None
+                    };
+                    let mut rvalue = self.parse_expression();
+                    if let Some(delay) = delay {
+                        rvalue = Expression::new(
+                            ExprKind::SystemCall {
+                                name: "$__xz_intra_delay".to_string(),
+                                args: vec![delay, rvalue],
+                            },
+                            self.span_from(start),
+                        );
+                    }
                     self.expect(TokenKind::Semicolon);
                     Statement::new(
                         StatementKind::NonblockingAssign {
@@ -2032,6 +2042,41 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::Semicolon);
     }
 
+    /// §16.4: the pass and fail statements of a deferred immediate assertion
+    /// (`assert #0`, `assert final`) are each a single subroutine call: a
+    /// task, task method, void function or system task call, or a function
+    /// call cast to `void`. A null statement omits the action. A simple
+    /// immediate assertion takes any statement.
+    fn check_deferred_action(&mut self, deferred: Option<DeferredAssertion>, s: &Statement) {
+        if deferred.is_none() || !crate::strict_checks() {
+            return;
+        }
+        let valid_action = match &s.kind {
+            StatementKind::Null => true,
+            StatementKind::Expr(e) => {
+                let mut e = e;
+                while let ExprKind::Paren(p) = &e.kind {
+                    e = p;
+                }
+                matches!(
+                    e.kind,
+                    ExprKind::Call { .. }
+                        | ExprKind::SystemCall { .. }
+                        | ExprKind::Ident(_)
+                        | ExprKind::MemberAccess { .. }
+                )
+            }
+            _ => false,
+        };
+        if !valid_action {
+            self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                "the pass and fail statements of a deferred assertion must each be a single \
+                 subroutine call (IEEE 1800-2017 §16.4)",
+                s.span,
+            ));
+        }
+    }
+
     pub(super) fn parse_assertion_statement(&mut self) -> AssertionStatement {
         let start = self.current_span().start;
         let kind = match self.bump().kind {
@@ -2115,7 +2160,9 @@ impl<'a> Parser<'a> {
         };
         self.expect(TokenKind::RParen);
         let action = if !self.at(TokenKind::Semicolon) && !self.at(TokenKind::KwElse) {
-            Some(Box::new(self.parse_statement()))
+            let s = self.parse_statement();
+            self.check_deferred_action(deferred, &s);
+            Some(Box::new(s))
         } else {
             if self.at(TokenKind::Semicolon) {
                 self.bump();
@@ -2123,7 +2170,9 @@ impl<'a> Parser<'a> {
             None
         };
         let else_action = if self.eat(TokenKind::KwElse).is_some() {
-            Some(Box::new(self.parse_statement()))
+            let s = self.parse_statement();
+            self.check_deferred_action(deferred, &s);
+            Some(Box::new(s))
         } else {
             None
         };

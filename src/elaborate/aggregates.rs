@@ -267,9 +267,10 @@ pub(super) fn expand_struct_driver(
     out: &mut Vec<ContinuousAssignment>,
 ) {
     let start = out.len();
+    let ca_rhs = ca.rhs_expr();
     emit_struct_member_assigns(
         &make_ident_expr(base),
-        &ca.rhs,
+        &ca_rhs,
         su,
         ca,
         &elab.typedef_types,
@@ -279,7 +280,7 @@ pub(super) fn expand_struct_driver(
         out,
         0,
     );
-    if ca.delay == 0 || out.len() - start < 2 || ca.delay_fall().is_some() || ca.delay_off().is_some() {
+    if ca.delay() == 0 || out.len() - start < 2 || ca.delay_fall().is_some() || ca.delay_off().is_some() {
         return;
     }
     fn leaf_name(e: &Expression, elab: &ElaboratedModule) -> Option<String> {
@@ -298,7 +299,7 @@ pub(super) fn expand_struct_driver(
     let defaults: Option<Vec<_>> = out[start..]
         .iter()
         .map(|leaf| {
-            let name = leaf_name(&leaf.lhs, elab)?;
+            let name = leaf_name(&leaf.lhs_expr(), elab)?;
             if let Some(sig) = elab.signals.get(&name) {
                 return (!sig.is_real && sig.width > 0).then(|| sig.value.resize(sig.width));
             }
@@ -337,7 +338,7 @@ pub(super) fn expand_struct_driver(
     };
     let initial = Value::concat(&defaults);
     let width = initial.width;
-    let span = ca.lhs.span;
+    let span = ca.as_full().map_or(Span::dummy(), |f| f.lhs.span);
     let mut seq = start;
     let stage = loop {
         let name = format!("{base}$structdelay{seq}");
@@ -356,7 +357,7 @@ pub(super) fn expand_struct_driver(
             is_real: false,
             type_name: None,
             direction: None,
-            value: initial,
+            value: initial.into(),
         },
     );
     let mut parts = Vec::with_capacity(defaults.len());
@@ -373,20 +374,23 @@ pub(super) fn expand_struct_driver(
             span,
         );
         hi = lo;
-        let rhs = std::mem::replace(&mut leaf.rhs, slice);
+        let leaf_full = leaf.make_full_mut();
+        let rhs = std::mem::replace(&mut leaf_full.rhs, slice);
         parts.push(make_syscall(
             "$__xz_size_cast",
             vec![int_literal(i64::from(initial.width), span), rhs],
             span,
         ));
-        leaf.delay = 0;
+        leaf.set_delay(0);
         leaf.set_delay_exprs(None);
         leaf.set_origin(None);
         leaf.set_delay_select(None);
     }
-    let mut delayed = ca.clone();
-    delayed.lhs = make_ident_expr(&stage);
-    delayed.rhs = Expression::new(ExprKind::Concatenation(parts), span);
+    let delayed = ContinuousAssignment::with_same_metadata(
+        make_ident_expr(&stage),
+        Expression::new(ExprKind::Concatenation(parts), span),
+        ca,
+    );
     out.push(delayed);
 }
 
@@ -396,7 +400,10 @@ pub fn expand_whole_struct_continuous_assigns(elab: &mut ElaboratedModule) {
     }
     let mut expanded: Vec<ContinuousAssignment> = Vec::new();
     for ca in std::mem::take(&mut elab.continuous_assigns) {
-        let members = simple_lhs_name(&ca.lhs)
+        let members = match &ca {
+            ContinuousAssignment::PlainLink { lhs, .. } => Some(lhs.to_string()),
+            ContinuousAssignment::Full(f) => simple_lhs_name(&f.lhs),
+        }
             .and_then(|n| {
                 let tn = elab.signals.get(&n).and_then(|s| s.type_name.clone())?;
                 Some((n, tn))
@@ -532,8 +539,13 @@ pub(super) fn register_unpacked_aggregate(elab: &mut ElaboratedModule, base: &st
     // of its member names — writing `u.a` must be readable as `u.b`. So an
     // untagged union gets a single signal whose members all start at bit 0,
     // exactly like a packed one. (A TAGGED union is tag-checked: §7.3.2.)
-    if matches!(su.kind, StructUnionKind::Union) && !su.tagged {
+    if matches!(su.kind, StructUnionKind::Union) {
         let w = resolve_type_width(dt, Some(&elab.parameters), Some(&elab.typedefs)).max(1);
+        let val = if su.tagged {
+            Value::new(w)
+        } else {
+            default_value_for_type_resolved(dt, w, &elab.typedef_types)
+        };
         elab.signals.entry(base.to_string()).or_insert(Signal {
             is_const: false,
             name: base.to_string().into(),
@@ -541,11 +553,12 @@ pub(super) fn register_unpacked_aggregate(elab: &mut ElaboratedModule, base: &st
             is_signed: false,
             is_real: false,
             direction: None,
-            value: Value::new(w),
+            value: val.into(),
             type_name: None,
         });
-        if let Some(fields) =
-            flatten_struct_fields(dt, &elab.parameters, &elab.typedefs, &elab.typedef_types)
+        if !su.tagged
+            && let Some(fields) =
+                flatten_struct_fields(dt, &elab.parameters, &elab.typedefs, &elab.typedef_types)
         {
             if !fields.is_empty() {
                 elab.packed_struct_fields.insert(base.to_string(), fields);
@@ -577,7 +590,7 @@ pub(super) fn register_unpacked_aggregate(elab: &mut ElaboratedModule, base: &st
                 Some(UnpackedDimension::Associative { data_type: kdt, .. }) => {
                     let is_str = kdt.as_ref().is_some_and(|dt| {
                         matches!(
-                            dt.as_ref(),
+                            resolve_typedef_chain(dt, &elab.typedef_types),
                             DataType::Simple {
                                 kind: SimpleType::String,
                                 ..
@@ -587,6 +600,26 @@ pub(super) fn register_unpacked_aggregate(elab: &mut ElaboratedModule, base: &st
                     elab.associative_arrays
                         .entry(mbase.clone())
                         .or_insert(is_str);
+                    register_assoc_key_kind_meta(elab, &mbase, kdt.as_deref());
+                    let (kiw, ktn) = assoc_key_type_info(
+                        kdt.as_deref(),
+                        &elab.parameters,
+                        &elab.typedefs,
+                        &elab.typedef_types,
+                    );
+                    if let Some(iw) = kiw {
+                        elab.assoc_index_widths.entry(mbase.clone()).or_insert(iw);
+                    }
+                    if let Some(tn) = ktn {
+                        elab.assoc_key_type_names.entry(mbase.clone()).or_insert(tn);
+                    }
+                    let mw = resolve_type_width(
+                        &member.data_type,
+                        Some(&elab.parameters),
+                        Some(&elab.typedefs),
+                    )
+                    .max(1);
+                    elab.assoc_elem_widths.entry(mbase.clone()).or_insert(mw);
                     elab.var_decl_types
                         .insert(mbase.clone(), member.data_type.clone());
                     continue;
@@ -618,13 +651,177 @@ pub(super) fn register_unpacked_aggregate(elab: &mut ElaboratedModule, base: &st
             }
             if mdims.is_empty() {
                 register_member_leaf(elab, &mbase, &member.data_type);
+            } else if let Some(split) = coll_elem_split(&mdims)
+                && split > 0
+            {
+                let outer = &mdims[..split];
+                let qd = &mdims[split];
+                let outer_shape: Option<Vec<(i64, i64)>> = outer
+                    .iter()
+                    .map(|d| extract_array_range(std::slice::from_ref(d), &elab.parameters))
+                    .collect();
+                if let Some(shape) = outer_shape.filter(|s| {
+                    !s.is_empty() && s.iter().all(|&(lo, hi)| hi >= lo && hi - lo < 4096)
+                }) {
+                    let ew = resolve_type_width(
+                        &member.data_type,
+                        Some(&elab.parameters),
+                        Some(&elab.typedefs),
+                    )
+                    .max(1);
+                    match shape.as_slice() {
+                        [one] => {
+                            elab.arrays
+                                .entry(mbase.clone())
+                                .or_insert((one.0, one.1, ew));
+                        }
+                        [one, two] => {
+                            elab.arrays_2d
+                                .entry(mbase.clone())
+                                .or_insert((*one, *two, ew));
+                        }
+                        _ => {
+                            elab.arrays_nd
+                                .entry(mbase.clone())
+                                .or_insert((shape.clone(), ew));
+                        }
+                    }
+                    if let Some(declared) = declared_unpacked_dims(outer, &elab.parameters) {
+                        elab.unpacked_decl_dims.insert(mbase.clone(), declared);
+                    }
+                    elab.var_decl_types
+                        .insert(mbase.clone(), member.data_type.clone());
+                    let qmax = if let UnpackedDimension::Queue {
+                        max_size: Some(ms),
+                        ..
+                    } = qd
+                    {
+                        const_eval_i64_with_params(ms, Some(&elab.parameters))
+                            .filter(|n| *n >= 0)
+                            .map(|n| (n + 1) as u32)
+                    } else {
+                        None
+                    };
+                    let (assoc_key, assoc_kdt, assoc_key_info) = match qd {
+                        UnpackedDimension::Associative {
+                            data_type: kdt, ..
+                        } => {
+                            let is_str = kdt.as_ref().is_some_and(|dt| {
+                                matches!(
+                                    resolve_typedef_chain(dt, &elab.typedef_types),
+                                    DataType::Simple {
+                                        kind: SimpleType::String,
+                                        ..
+                                    }
+                                )
+                            });
+                            let info = assoc_key_type_info(
+                                kdt.as_deref(),
+                                &elab.parameters,
+                                &elab.typedefs,
+                                &elab.typedef_types,
+                            );
+                            (Some(is_str), kdt.as_deref(), info)
+                        }
+                        _ => (None, None, (None, None)),
+                    };
+                    let elem_fields = packed_struct_field_layout(
+                        &member.data_type,
+                        &elab.parameters,
+                        &elab.typedefs,
+                        &elab.typedef_types,
+                    )
+                    .filter(|f| !f.is_empty());
+                    if let Some(f) = &elem_fields {
+                        elab.packed_struct_fields
+                            .entry(mbase.clone())
+                            .or_insert_with(|| f.clone());
+                    }
+                    let is_two_state =
+                        is_type_two_state_resolved(&member.data_type, &elab.typedef_types);
+                    let is_queue = matches!(qd, UnpackedDimension::Queue { .. });
+                    let tail = &mdims[split + 1..];
+                    let tail_shape: Option<Vec<(i64, i64)>> = (!tail.is_empty()
+                        && tail.iter().all(|d| {
+                            matches!(
+                                d,
+                                UnpackedDimension::Range { .. }
+                                    | UnpackedDimension::Expression { .. }
+                            )
+                        }))
+                    .then(|| {
+                        tail.iter()
+                            .map(|d| extract_array_range(std::slice::from_ref(d), &elab.parameters))
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .flatten()
+                    .filter(|sh| sh.iter().all(|&(lo, hi)| hi >= lo && hi - lo < 4096));
+                    let tail_decl = tail_shape
+                        .as_ref()
+                        .and_then(|_| declared_unpacked_dims(tail, &elab.parameters));
+                    for suffix in index_tuples(&shape) {
+                        let en = format!("{}{}", mbase, suffix);
+                        record_coll_shape(elab, &en, &mdims[split..], None);
+                        if let Some(f) = &elem_fields {
+                            elab.packed_struct_fields
+                                .entry(en.clone())
+                                .or_insert_with(|| f.clone());
+                        }
+                        if let Some(is_str) = assoc_key {
+                            register_assoc_element_key_type(
+                                elab,
+                                en,
+                                assoc_kdt,
+                                is_str,
+                                ew,
+                                &assoc_key_info,
+                            );
+                            continue;
+                        }
+                        if is_two_state {
+                            elab.two_state_signals.insert(en.clone());
+                        }
+                        elab.dynamic_arrays.insert(en.clone());
+                        if is_queue {
+                            elab.queue_vars.insert(en.clone());
+                        }
+                        if let Some(m) = qmax {
+                            elab.queue_max_sizes.insert(en.clone(), m);
+                        }
+                        if let Some(inner) = &tail_shape {
+                            if let Some(td) = &tail_decl {
+                                let mut all = vec![(0i64, 63i64)];
+                                all.extend(td.iter().copied());
+                                elab.unpacked_decl_dims.insert(en.clone(), all);
+                            }
+                            if inner.len() == 1 {
+                                elab.arrays_2d
+                                    .insert(en.clone(), ((0, 63), inner[0], ew));
+                            } else {
+                                let mut full = vec![(0i64, 63i64)];
+                                full.extend(inner.iter().copied());
+                                elab.arrays_nd.insert(en.clone(), (full, ew));
+                            }
+                            elab.var_decl_types.insert(en.clone(), member.data_type.clone());
+                            if let DataType::TypeReference { name: tn, .. } = &member.data_type {
+                                elab.array_elem_class.insert(en, tn.name.name.clone());
+                            }
+                        } else {
+                            elab.var_decl_types.insert(en.clone(), member.data_type.clone());
+                            elab.arrays.insert(en.clone(), (0, 63, ew));
+                            if let DataType::TypeReference { name: tn, .. } = &member.data_type {
+                                elab.array_elem_class.insert(en, tn.name.name.clone());
+                            }
+                        }
+                    }
+                }
             } else {
                 let dims = mdims;
                 let shape: Option<Vec<(i64, i64)>> = dims
                     .iter()
                     .map(|d| extract_array_range(std::slice::from_ref(d), &elab.parameters))
                     .collect();
-                if let Some(shape) = shape.filter(|s| !s.is_empty()) {
+                if let Some(shape) = shape.filter(|s| !s.is_empty() && s.iter().all(|&(lo, hi)| hi >= lo)) {
                     // IEEE 1800-2017 §7.4.2: every fixed unpacked dimension
                     // belongs to the member's array shape. Recording only the
                     // first one made the next subscript select a packed bit of
@@ -762,6 +959,34 @@ pub(crate) fn packed_struct_field_layout_env(
     flatten_struct_fields(dt, params, typedefs, typedef_types)
 }
 
+/// §7.2.1, §7.4.1: for each flattened member path (`a`, `a.b`) of the
+/// struct type `dt`, in `fields` order, whether its own declared type is
+/// signed. A packed-array element pseudo-field (`dw[1]`) reads unsigned.
+pub fn struct_member_signs(
+    dt: &DataType,
+    fields: &[(String, u32, u32)],
+    typedef_types: &HashMap<String, DataType>,
+) -> Vec<bool> {
+    let signed = |path: &str| {
+        let mut cur = dt;
+        for seg in path.split('.') {
+            let DataType::Struct(su) = resolve_typedef_chain(cur, typedef_types) else {
+                return false;
+            };
+            let Some(member) = su
+                .members
+                .iter()
+                .find(|m| m.declarators.iter().any(|d| d.name.name == seg))
+            else {
+                return false;
+            };
+            cur = &member.data_type;
+        }
+        is_type_signed_resolved(cur, typedef_types)
+    };
+    fields.iter().map(|(path, _, _)| signed(path)).collect()
+}
+
 /// Recursively flatten nested struct/union members so multi-segment paths
 /// like `u.s.a` resolve via a single `packed_struct_fields` lookup. A member
 /// that is a packed array of packed structs expands into per-element
@@ -770,11 +995,66 @@ pub(crate) fn packed_struct_field_layout_env(
 /// expansion, so `b_o.dw[0].value <= d` in a sub-module had no layout to land
 /// in and left the whole variable x, while the same code in the top module
 /// worked.
-pub(super) fn flatten_struct_fields(
+pub fn flatten_struct_fields(
     dt: &DataType,
     params: &dyn ParamLookup,
     typedefs: &HashMap<String, u32>,
     typedef_types: &HashMap<String, DataType>,
+) -> Option<Vec<(String, u32, u32)>> {
+    flatten_struct_fields_mode(dt, params, typedefs, typedef_types, false)
+}
+
+/// Per-scope/per-instance memoization cache for `flatten_struct_fields` on bare
+/// named types (`DataType::TypeReference` without extra dimensions or type args).
+/// Invalidates automatically if `typedef_types`, `typedefs`, or `params` counts grow.
+#[derive(Default)]
+pub(super) struct FlattenStructCache {
+    generation: (usize, usize, usize),
+    map: HashMap<(String, bool), Option<Vec<(String, u32, u32)>>>,
+}
+
+impl FlattenStructCache {
+    pub(super) fn flatten_cached(
+        &mut self,
+        dt: &DataType,
+        params: &dyn ParamLookup,
+        params_len: usize,
+        typedefs: &HashMap<String, u32>,
+        typedef_types: &HashMap<String, DataType>,
+        env_tag: bool,
+    ) -> Option<Vec<(String, u32, u32)>> {
+        let cur_gen = (typedef_types.len(), typedefs.len(), params_len);
+        if self.generation != cur_gen {
+            self.map.clear();
+            self.generation = cur_gen;
+        }
+        if let DataType::TypeReference {
+            name,
+            dimensions,
+            type_args,
+            ..
+        } = dt
+            && dimensions.is_empty()
+            && type_args.is_empty()
+        {
+            let key = (name.qualified(), env_tag);
+            if let Some(cached) = self.map.get(&key) {
+                return cached.clone();
+            }
+            let res = flatten_struct_fields(dt, params, typedefs, typedef_types);
+            self.map.insert(key, res.clone());
+            return res;
+        }
+        flatten_struct_fields(dt, params, typedefs, typedef_types)
+    }
+}
+
+fn flatten_struct_fields_mode(
+    dt: &DataType,
+    params: &dyn ParamLookup,
+    typedefs: &HashMap<String, u32>,
+    typedef_types: &HashMap<String, DataType>,
+    lsb_first_unpacked: bool,
 ) -> Option<Vec<(String, u32, u32)>> {
     // A NESTED member typed by ANOTHER package's scoped typedef
     // (`q::inner_t` inside p's struct) needs q's params bare for ITS member
@@ -824,6 +1104,9 @@ pub(super) fn flatten_struct_fields(
     let resolved = resolve_typedef_chain(dt, typedef_types);
     if let DataType::Struct(su) = resolved {
         let is_union = matches!(su.kind, StructUnionKind::Union);
+        if is_union && su.tagged {
+            return None;
+        }
         let mut raw: Vec<(String, u32, DataType)> = Vec::new();
         for member in &su.members {
             let mw = resolve_type_width_env(&member.data_type, Some(&params), Some(typedefs));
@@ -914,17 +1197,52 @@ pub(super) fn flatten_struct_fields(
             false
         };
         let mut out: Vec<(String, u32, u32)> = Vec::new();
+        let next_lsb_first = if is_union {
+            !su.packed && !su.soft && !su.tagged
+        } else {
+            lsb_first_unpacked && !su.packed && !su.soft
+        };
         if is_union {
             for (mn, mw, mdt) in &raw {
                 out.push((mn.clone(), 0, *mw));
                 if expand_member(mn, *mw, mdt, 0, &mut out) {
                     continue;
                 }
-                if let Some(subs) = flatten_struct_fields(mdt, params, typedefs, typedef_types) {
+                if let Some(subs) = flatten_struct_fields_mode(
+                    mdt,
+                    params,
+                    typedefs,
+                    typedef_types,
+                    next_lsb_first,
+                ) {
                     for (sn, so, sw) in subs {
                         out.push((format!("{}.{}", mn, sn), so, sw));
                     }
                 }
+            }
+        } else if !su.packed && !su.soft && lsb_first_unpacked {
+            // §7.3 common initial sequence: unpacked structs inside an
+            // unpacked untagged union lay out their members from bit 0 upward
+            // in declaration order so shared initial prefixes alias identically.
+            let mut offset: u32 = 0;
+            for (mn, mw, mdt) in &raw {
+                out.push((mn.clone(), offset, *mw));
+                if expand_member(mn, *mw, mdt, offset, &mut out) {
+                    offset += mw;
+                    continue;
+                }
+                if let Some(subs) = flatten_struct_fields_mode(
+                    mdt,
+                    params,
+                    typedefs,
+                    typedef_types,
+                    next_lsb_first,
+                ) {
+                    for (sn, so, sw) in subs {
+                        out.push((format!("{}.{}", mn, sn), offset + so, sw));
+                    }
+                }
+                offset += mw;
             }
         } else {
             let mut offset: u32 = 0;
@@ -934,7 +1252,13 @@ pub(super) fn flatten_struct_fields(
                     offset += mw;
                     continue;
                 }
-                if let Some(subs) = flatten_struct_fields(mdt, params, typedefs, typedef_types) {
+                if let Some(subs) = flatten_struct_fields_mode(
+                    mdt,
+                    params,
+                    typedefs,
+                    typedef_types,
+                    next_lsb_first,
+                ) {
                     for (sn, so, sw) in subs {
                         out.push((format!("{}.{}", mn, sn), offset + so, sw));
                     }

@@ -74,6 +74,8 @@ enum WriterKind {
     Ff,
     /// `always`, `initial`, `final`.
     Other,
+    /// A declared initialization is procedural for the mixed-driver rule.
+    Initialization,
     /// §6.5, §23.3.3: the actual of an instance's OUTPUT port, which the
     /// port connection drives like a continuous assignment.
     Port,
@@ -224,7 +226,14 @@ pub(super) fn validate_driver_conflicts(
     let mut next = 0usize;
     for ca in &elab.continuous_assigns {
         let mut spans = Vec::new();
-        lvalue_write_spans(&ca.lhs, elab, &mut spans);
+        match ca {
+            ContinuousAssignment::PlainLink { lhs, .. } => {
+                if is_var(lhs.as_str()) {
+                    spans.push((lhs.to_string(), None));
+                }
+            }
+            ContinuousAssignment::Full(f) => lvalue_write_spans(&f.lhs, elab, &mut spans),
+        }
         for (n, sp) in spans {
             if is_var(&n) {
                 writers
@@ -236,27 +245,21 @@ pub(super) fn validate_driver_conflicts(
         next += 1;
     }
     // §6.5 / §23.3.3: each output-port connection of an instance in this
-    // module is a continuous driver of its actual.
+    // module is a continuous driver of its actual. §27.4/§27.5: so is each
+    // one an instance makes in every iteration or branch that a generate
+    // construct elaborates.
     if let Some(defs) = all_defs {
-        for item in module.items() {
-            let ModuleItem::ModuleInstantiation(mi) = item else {
-                continue;
-            };
+        let mut add_ports = |mi: &ModuleInstantiation| {
             let Some(sub) = defs.get(&mi.module_name.name) else {
-                continue;
+                return;
             };
             if !matches!(sub, Definition::Module(_) | Definition::Program(_)) {
-                continue;
+                return;
             }
             for hi in &mi.instances {
                 for actual in output_port_actuals(sub, &hi.connections) {
                     let mut spans = Vec::new();
                     lvalue_write_spans(&actual, elab, &mut spans);
-                    if let ExprKind::Concatenation(parts) = &actual.kind {
-                        for part in parts {
-                            lvalue_write_spans(part, elab, &mut spans);
-                        }
-                    }
                     for (n, sp) in spans {
                         if is_var(&n) {
                             writers
@@ -267,6 +270,29 @@ pub(super) fn validate_driver_conflicts(
                     }
                     next += 1;
                 }
+            }
+        };
+        for item in module.items() {
+            if let ModuleItem::ModuleInstantiation(mi) = item {
+                add_ports(mi);
+            }
+        }
+        if module.items().iter().any(is_generate_item) {
+            let mut params = elab.parameters.clone();
+            generated_instantiations(module.items(), elab, &mut params, &mut add_ports);
+        }
+    }
+    for item in module.items() {
+        let ModuleItem::DataDeclaration(declaration) = item else {
+            continue;
+        };
+        for decl in &declaration.declarators {
+            if decl.init.is_some()
+                && is_var(&decl.name.name)
+                && let Some(entries) = writers.get_mut(&decl.name.name)
+            {
+                entries.push((next, WriterKind::Initialization, None));
+                next += 1;
             }
         }
     }
@@ -333,7 +359,10 @@ pub(super) fn validate_driver_conflicts(
                             )
                         }
                     }
-                    (W::Continuous, _) | (_, W::Continuous) => {
+                    (W::Initialization, W::Port)
+                    | (W::Port, W::Initialization)
+                    | (W::Continuous, _)
+                    | (_, W::Continuous) => {
                         if sp.is_none() {
                             format!("Variable '{n}' has both continuous and procedural drivers")
                         } else {
@@ -343,6 +372,7 @@ pub(super) fn validate_driver_conflicts(
                             )
                         }
                     }
+                    (W::Initialization, _) | (_, W::Initialization) => continue,
                     (W::Comb, _) | (_, W::Comb) => format!(
                         "Variable '{}' is written by an always_comb or always_latch block and by another process (IEEE 1800-2017 §9.2.2.2)",
                         show(n, sp)
@@ -382,6 +412,144 @@ pub(super) fn validate_driver_conflicts(
     Ok(())
 }
 
+fn is_generate_item(item: &ModuleItem) -> bool {
+    matches!(
+        item,
+        ModuleItem::GenerateRegion(_)
+            | ModuleItem::GenerateIf(_)
+            | ModuleItem::GenerateCase(_)
+            | ModuleItem::GenerateFor(_)
+    )
+}
+
+/// The module instantiations the generate constructs among `items` elaborate,
+/// one per loop iteration and taken branch, each with its genvar substituted
+/// and its block's declarations renamed as `elaborate_generate_for`,
+/// `elaborate_generate_if` and `elaborate_generate_case` do, so `.o(x[g])`
+/// names a different bit in each iteration and a block-local actual keeps its
+/// scope. A construct whose condition does not fold to a constant here
+/// contributes nothing: it can only miss a conflict, never invent one.
+fn generated_instantiations(
+    items: &[ModuleItem],
+    elab: &ElaboratedModule,
+    params: &mut HashMap<String, Value>,
+    visit: &mut impl FnMut(&ModuleInstantiation),
+) {
+    'items: for item in items {
+        match item {
+            ModuleItem::GenerateRegion(gr) => generated_body(&gr.items, elab, params, visit),
+            ModuleItem::GenerateIf(gi) => {
+                for (bi, (cond, branch)) in gi.branches.iter().enumerate() {
+                    let taken = match cond {
+                        Some(c) => {
+                            let folded = fold_const_fn_in_generate(c, elab, params);
+                            let c = folded.as_ref().unwrap_or(c);
+                            if !is_const_expr(c, &*params) {
+                                break;
+                            }
+                            eval_const_expr(c, params) != 0
+                        }
+                        None => true,
+                    };
+                    if taken {
+                        if gi.branch_direct.get(bi) == Some(&true) {
+                            generated_body(branch, elab, params, visit);
+                        } else {
+                            let label = gi.branch_labels.get(bi).and_then(|l| l.as_ref());
+                            let scope = gen_scope_name(label, &gi.implicit_name);
+                            generated_body(
+                                &rename_decls_in_iter(branch, &scope),
+                                elab,
+                                params,
+                                visit,
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+            ModuleItem::GenerateCase(gc) => {
+                let folded = fold_const_fn_in_generate(&gc.selector, elab, params);
+                let selector = folded.as_ref().unwrap_or(&gc.selector);
+                if !is_const_expr(selector, &*params) {
+                    continue;
+                }
+                let sel = eval_const_expr(selector, params);
+                let mut hit = None;
+                'arms: for arm in &gc.arms {
+                    for value in &arm.values {
+                        let folded = fold_const_fn_in_generate(value, elab, params);
+                        let value = folded.as_ref().unwrap_or(value);
+                        if !is_const_expr(value, &*params) {
+                            continue 'items;
+                        }
+                        if eval_const_expr(value, params) == sel {
+                            hit = Some(arm);
+                            break 'arms;
+                        }
+                    }
+                }
+                let Some(arm) = hit.or_else(|| gc.arms.iter().find(|a| a.values.is_empty())) else {
+                    continue;
+                };
+                if arm.direct {
+                    generated_body(&arm.items, elab, params, visit);
+                } else {
+                    let scope = gen_scope_name(arm.label.as_ref(), &gc.implicit_name);
+                    generated_body(
+                        &rename_decls_in_iter(&arm.items, &scope),
+                        elab,
+                        params,
+                        visit,
+                    );
+                }
+            }
+            ModuleItem::GenerateFor(gf) => {
+                let var = gf.var.clone();
+                let saved = params.get(&var).cloned();
+                let mut i = generate_for_start(gf, params);
+                for _ in 0..10000 {
+                    let mut gv = Value::from_u64(i as u64 as u32 as u64, 32);
+                    gv.is_signed = true;
+                    params.insert(var.clone(), gv);
+                    if eval_const_expr(&gf.cond, params) == 0 {
+                        break;
+                    }
+                    let subst = substitute_genvar_in_items(&gf.items, &var, i);
+                    let scope = format!(
+                        "{}[{}]",
+                        gen_scope_name(gf.name.as_ref(), &gf.implicit_name),
+                        i
+                    );
+                    generated_body(&rename_decls_in_iter(&subst, &scope), elab, params, visit);
+                    i = generate_for_next(gf, i, params);
+                }
+                match saved {
+                    Some(v) => params.insert(var, v),
+                    None => params.remove(&var),
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The body of a generate block: its instantiations, and those of the
+/// generate constructs nested in it.
+fn generated_body(
+    items: &[ModuleItem],
+    elab: &ElaboratedModule,
+    params: &mut HashMap<String, Value>,
+    visit: &mut impl FnMut(&ModuleInstantiation),
+) {
+    for item in items {
+        if let ModuleItem::ModuleInstantiation(mi) = item {
+            visit(mi);
+        }
+    }
+    generated_instantiations(items, elab, params, visit);
+}
+
 /// The actual expressions an instance connects to the OUTPUT ports of `sub`:
 /// named (`.o(v)`), implicit (`.o`), positional and `.*` connections.
 fn output_port_actuals(sub: &Definition, conns: &[PortConnection]) -> Vec<Expression> {
@@ -409,7 +577,7 @@ fn output_port_actuals(sub: &Definition, conns: &[PortConnection]) -> Vec<Expres
         match c {
             PortConnection::Ordered(Some(e)) => {
                 if port_names.get(i).is_some_and(|n| is_output(n)) {
-                    out.push(e.clone());
+                    out.push((**e).clone());
                 }
             }
             PortConnection::Named {
@@ -422,9 +590,19 @@ fn output_port_actuals(sub: &Definition, conns: &[PortConnection]) -> Vec<Expres
                     continue;
                 }
                 match expr {
-                    Some(e) => out.push(e.clone()),
+                    Some(e) => out.push((**e).clone()),
                     None if *implicit => out.push(make_ident_expr(&name.name)),
                     None => {}
+                }
+            }
+            PortConnection::NamedIdent {
+                name,
+                actual,
+                bound,
+            } => {
+                named.insert(name.name.as_str());
+                if is_output(&name.name) {
+                    out.push(PortConnection::ident_expr(actual, *bound));
                 }
             }
             _ => {}
@@ -463,4 +641,86 @@ pub fn relax_driver_conflicts() -> bool {
             .as_deref()
             == Some("1")
     })
+}
+
+/// §6.6.2: unresolved nets permit one driver per bit.
+pub fn validate_uwire_drivers(elab: &ElaboratedModule) -> Result<(), String> {
+    let is_uwire = |name: &str| elab.resolved_net_kinds.get(name) == Some(&ResolvedNetKind::Uwire);
+    if !elab
+        .resolved_net_kinds
+        .values()
+        .any(|kind| *kind == ResolvedNetKind::Uwire)
+    {
+        return Ok(());
+    }
+    fn writes(
+        expr: &Expression,
+        elab: &ElaboratedModule,
+        spans: &mut Vec<(String, Option<(i64, i64)>)>,
+    ) {
+        match &expr.kind {
+            ExprKind::Concatenation(items) => {
+                for item in items {
+                    writes(item, elab, spans);
+                }
+            }
+            ExprKind::Paren(inner) => writes(inner, elab, spans),
+            _ => {
+                let begin = spans.len();
+                lvalue_write_spans(expr, elab, spans);
+                if spans.len() == begin {
+                    if let Some(name) = ident_flat_name(expr) {
+                        spans.push((name, None));
+                    }
+                }
+            }
+        }
+    }
+    let mut by_net: HashMap<String, Vec<Option<(i64, i64)>>> = HashMap::default();
+    let mut spans = Vec::new();
+    let mut add = |expr: &Expression| -> Result<(), String> {
+        writes(expr, elab, &mut spans);
+        for (name, span) in spans.drain(..) {
+            if !is_uwire(name.as_str()) {
+                continue;
+            }
+            let existing = by_net.entry(name.clone()).or_default();
+            if existing.iter().any(|other| match (other, span) {
+                (Some((l, r)), Some((a, b))) => *l <= b && a <= *r,
+                _ => true,
+            }) {
+                return Err(format!(
+                    "uwire net '{name}' has multiple drivers on the same bit (IEEE 1800 §6.6.2)"
+                ));
+            }
+            existing.push(span);
+        }
+        Ok(())
+    };
+    for assignment in &elab.continuous_assigns {
+        if let ContinuousAssignment::PlainLink { lhs, .. } = assignment {
+            if !is_uwire(lhs.as_str()) {
+                continue;
+            }
+        }
+        add(&assignment.lhs_expr())?;
+    }
+    for assignment in &elab.pending_cont_assign {
+        add(&assignment.materialize_lhs())?;
+    }
+    for udp in &elab.udp_instances {
+        add(&udp.output)?;
+    }
+    for switch in &elab.tran_switches {
+        for expr in [&switch.a, &switch.b] {
+            writes(expr, elab, &mut spans);
+            if let Some((name, _)) = spans.iter().find(|(name, _)| is_uwire(name.as_str())) {
+                return Err(format!(
+                    "uwire net '{name}' cannot connect to a bidirectional switch (IEEE 1800 §6.6.2)"
+                ));
+            }
+            spans.clear();
+        }
+    }
+    Ok(())
 }
