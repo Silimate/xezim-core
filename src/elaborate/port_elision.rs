@@ -344,6 +344,10 @@ pub(super) fn simple_actual_signedness(
             if nested && port_conn_width(e, elab).is_none() {
                 return None;
             }
+            // silimate: a select of a concatenation (`{1'b0, y}[i]`) is unsigned
+            if let ExprKind::Concatenation(_) | ExprKind::Replication { .. } = &inner.kind {
+                return Some(false);
+            }
             let base = whole_net_ident_name(inner)?;
             let unpacked = elab.arrays.contains_key(&base)
                 || elab.arrays_2d.contains_key(&base)
