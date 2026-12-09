@@ -669,26 +669,32 @@ pub(super) fn validate_modport_writes_at_ast(
         out
     }
 
-    // silimate: a subroutine's formals and locals hide a same-named
-    // interface port (§23.9), so `b.field` of a struct formal `b` is no
-    // modport member access.
+    // silimate: a subroutine's formals and a block's locals hide a
+    // same-named interface port (§23.9), so `b.field` of a struct `b` is no
+    // modport member access. `None` when nothing is hidden.
     fn unshadowed(
         views: &HashMap<String, ModportView>,
         ports: &[crate::ast::decl::FunctionPort],
         items: &[crate::ast::stmt::Statement],
-    ) -> HashMap<String, ModportView> {
+    ) -> Option<HashMap<String, ModportView>> {
+        let locals = items.iter().flat_map(|st| match &st.kind {
+            crate::ast::stmt::StatementKind::VarDecl { declarators, .. } => declarators.as_slice(),
+            _ => &[],
+        });
+        let hidden: Vec<&str> = ports
+            .iter()
+            .map(|p| p.name.name.as_str())
+            .chain(locals.map(|d| d.name.name.as_str()))
+            .filter(|n| views.contains_key(*n))
+            .collect();
+        if hidden.is_empty() {
+            return None;
+        }
         let mut out = views.clone();
-        for p in ports {
-            out.remove(&p.name.name);
+        for n in hidden {
+            out.remove(n);
         }
-        for st in items {
-            if let crate::ast::stmt::StatementKind::VarDecl { declarators, .. } = &st.kind {
-                for d in declarators {
-                    out.remove(&d.name.name);
-                }
-            }
-        }
-        out
+        Some(out)
     }
 
     fn check_member(
@@ -883,8 +889,9 @@ pub(super) fn validate_modport_writes_at_ast(
                 Ok(())
             }
             StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
+                let hidden = unshadowed(port_views, &[], stmts);
                 for s in stmts {
-                    walk_stmt(s, port_views, mod_name)?;
+                    walk_stmt(s, hidden.as_ref().unwrap_or(port_views), mod_name)?;
                 }
                 Ok(())
             }
@@ -989,15 +996,15 @@ pub(super) fn validate_modport_writes_at_ast(
                         walk_stmt(&fc.stmt, &port_views, &m.name.name)?;
                     }
                     ModuleItem::FunctionDeclaration(fd) => {
-                        let views = unshadowed(&port_views, &fd.ports, &fd.items);
+                        let hidden = unshadowed(&port_views, &fd.ports, &fd.items);
                         for st in &fd.items {
-                            walk_stmt(st, &views, &m.name.name)?;
+                            walk_stmt(st, hidden.as_ref().unwrap_or(&port_views), &m.name.name)?;
                         }
                     }
                     ModuleItem::TaskDeclaration(td) => {
-                        let views = unshadowed(&port_views, &td.ports, &td.items);
+                        let hidden = unshadowed(&port_views, &td.ports, &td.items);
                         for st in &td.items {
-                            walk_stmt(st, &views, &m.name.name)?;
+                            walk_stmt(st, hidden.as_ref().unwrap_or(&port_views), &m.name.name)?;
                         }
                     }
                     _ => {}
