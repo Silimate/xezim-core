@@ -76,8 +76,12 @@ const PASTE_SEPARATOR: char = '\u{1}';
 pub struct Preprocessor {
     defines: HashMap<String, MacroDef>,
     /// Directories to search for `include files (in order).
-    /// The directory of the current source file is always searched first.
+    /// Explicit `-I` / `+incdir+` directories are searched before the including
+    /// file's own directory so include-path overrides take effect (§22.4).
     include_dirs: Vec<PathBuf>,
+    /// Parent directories of top-level source files, searched after explicit
+    /// `include_dirs` and the currently-including file's own directory.
+    source_parent_dirs: Vec<PathBuf>,
     /// Current include depth (to prevent infinite recursion).
     include_depth: usize,
     /// Current source file path (for `__FILE__` expansion). Updated on entry
@@ -297,6 +301,114 @@ fn directive_word(line: &str, kw: &str) -> bool {
             .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '$')
 }
 
+/// Recursive-descent evaluator for IEEE 1800-2023 §22.6 conditional directive
+/// boolean expressions: `( text_macro_expression )` with `!`, `&&`, `||`,
+/// `->`, and `<->`.
+struct CondExprParser<'a> {
+    pp: &'a Preprocessor,
+    s: &'a str,
+    pos: usize,
+}
+
+impl<'a> CondExprParser<'a> {
+    fn rest(&self) -> &'a str {
+        &self.s[self.pos..]
+    }
+
+    fn skip_ws(&mut self) {
+        loop {
+            let trimmed = self.rest().trim_start();
+            self.pos = self.s.len() - trimmed.len();
+            if self.rest().starts_with("//") {
+                self.pos = self.s.len();
+                break;
+            }
+            if self.rest().starts_with("/*") {
+                if let Some(end) = self.rest()[2..].find("*/") {
+                    self.pos += 2 + end + 2;
+                    continue;
+                }
+                self.pos = self.s.len();
+                break;
+            }
+            break;
+        }
+    }
+
+    fn eat(&mut self, pat: &str) -> bool {
+        self.skip_ws();
+        if self.rest().starts_with(pat) {
+            self.pos += pat.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_equiv(&mut self) -> Option<bool> {
+        let lhs = self.parse_or()?;
+        if self.eat("<->") {
+            let rhs = self.parse_equiv()?;
+            Some(lhs == rhs)
+        } else if self.eat("->") {
+            let rhs = self.parse_equiv()?;
+            Some(!lhs || rhs)
+        } else {
+            Some(lhs)
+        }
+    }
+
+    fn parse_or(&mut self) -> Option<bool> {
+        let mut lhs = self.parse_and()?;
+        while self.eat("||") {
+            let rhs = self.parse_and()?;
+            lhs = lhs || rhs;
+        }
+        Some(lhs)
+    }
+
+    fn parse_and(&mut self) -> Option<bool> {
+        let mut lhs = self.parse_unary()?;
+        while self.eat("&&") {
+            let rhs = self.parse_unary()?;
+            lhs = lhs && rhs;
+        }
+        Some(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Option<bool> {
+        if self.eat("!") {
+            Some(!self.parse_unary()?)
+        } else {
+            self.parse_primary()
+        }
+    }
+
+    fn parse_primary(&mut self) -> Option<bool> {
+        if self.eat("(") {
+            let val = self.parse_equiv()?;
+            if !self.eat(")") {
+                return None;
+            }
+            Some(val)
+        } else {
+            self.skip_ws();
+            let ident: usize = self
+                .rest()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+                .map(|c| c.len_utf8())
+                .sum();
+            if ident == 0 {
+                return None;
+            }
+            let name = &self.rest()[..ident];
+            self.pos += ident;
+            Some(self.pp.is_defined(name))
+        }
+    }
+}
+
 pub(crate) const COMPILER_DIRECTIVES: &[&str] = &[
     "define",
     "undef",
@@ -385,6 +497,7 @@ impl Preprocessor {
         Self {
             defines,
             include_dirs: Vec::new(),
+            source_parent_dirs: Vec::new(),
             include_depth: 0,
             current_file: String::new(),
             current_line: 0,
@@ -565,27 +678,53 @@ impl Preprocessor {
         }
     }
 
-    /// True when `trimmed` is the directive `\`<name>` followed by whitespace
-    /// or end-of-line (so `\`line` matches but `\`linefoo` does not).
-    /// §34.2: does this `pragma`'s argument list OPEN a protected envelope?
-    /// Matches both `protect begin_protected` and the short `protect begin`.
-    /// A `begin_protected` may be followed by further arguments on the same
-    /// line, so only the leading keywords are inspected.
+    /// §34.2, §34.5.3: does a `protect begin_protected` pragma open a
+    /// decryption envelope?
     fn protect_envelope_opens(args: &str) -> bool {
-        let mut it = args.split_whitespace();
-        if it.next() != Some("protect") {
-            return false;
-        }
-        matches!(it.next(), Some("begin_protected") | Some("begin"))
+        Self::protect_has_keyword(args, "begin_protected")
     }
 
-    /// §34.2: does this `pragma`'s argument list CLOSE a protected envelope?
+    /// §34.2, §34.5.4: does a `protect end_protected` pragma close a
+    /// decryption envelope?
     fn protect_envelope_closes(args: &str) -> bool {
-        let mut it = args.split_whitespace();
-        if it.next() != Some("protect") {
+        Self::protect_has_keyword(args, "end_protected")
+    }
+
+    /// Whether the `protect` pragma `args` holds the pragma keyword `keyword`
+    /// (§22.11, §34.3): its expressions are separated by commas outside
+    /// strings and parentheses (`encoding = (enctype = "base64", ...)`), and
+    /// each starts with its keyword (`data_method = "aes128-cbc",
+    /// begin_protected`).
+    fn protect_has_keyword(args: &str, keyword: &str) -> bool {
+        let Some(rest) = args.strip_prefix("protect") else {
+            return false;
+        };
+        if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
             return false;
         }
-        matches!(it.next(), Some("end_protected") | Some("end"))
+        let bytes = rest.as_bytes();
+        let (mut depth, mut in_string, mut start) = (0usize, false, 0usize);
+        let starts_with_keyword = |expr: &str| {
+            expr.trim_start()
+                .split(|c: char| c.is_ascii_whitespace() || c == '=')
+                .next()
+                == Some(keyword)
+        };
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'"' if i == 0 || bytes[i - 1] != b'\\' => in_string = !in_string,
+                b'(' if !in_string => depth += 1,
+                b')' if !in_string => depth = depth.saturating_sub(1),
+                b',' if !in_string && depth == 0 => {
+                    if starts_with_keyword(&rest[start..i]) {
+                        return true;
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        starts_with_keyword(&rest[start..])
     }
 
     /// Whether a `` `define `` line opens a formal argument list (a `(` right
@@ -627,6 +766,8 @@ impl Preprocessor {
         true
     }
 
+    /// True when `trimmed` is the directive `\`<name>` followed by whitespace
+    /// or end-of-line (so `\`line` matches but `\`linefoo` does not).
     fn is_directive(trimmed: &str, name: &str) -> bool {
         if let Some(rest) = trimmed
             .strip_prefix('`')
@@ -896,7 +1037,9 @@ impl Preprocessor {
     /// Preprocess source text, resolving `include directives relative to `source_path`.
     /// If `source_path` is None, `include directives that require file I/O are skipped.
     pub fn preprocess_file(&mut self, source: &str, source_path: Option<&Path>) -> String {
-        // Automatically add the source file's parent directory to include search
+        // Record the source file's parent directory as a fallback include dir
+        // searched after explicit `-I` dirs and the currently-including file's
+        // own directory.
         if let Some(path) = source_path {
             if let Some(parent) = path.parent() {
                 let parent = if parent.as_os_str().is_empty() {
@@ -904,7 +1047,9 @@ impl Preprocessor {
                 } else {
                     parent.to_path_buf()
                 };
-                self.add_include_dir(parent);
+                if !self.source_parent_dirs.contains(&parent) {
+                    self.source_parent_dirs.push(parent);
+                }
             }
         }
         let name = source_path
@@ -1158,6 +1303,23 @@ impl Preprocessor {
         result
     }
 
+    /// IEEE 1800-2023 §22.6: evaluate a conditional directive operand—either a
+    /// single `text_macro_identifier` or a parenthesized boolean expression
+    /// `( text_macro_expression )` with `!`, `&&`, `||`, `->`, and `<->`.
+    fn eval_conditional_arg(&self, arg: &str) -> bool {
+        let s = arg.trim();
+        if s.starts_with('(') {
+            let mut p = CondExprParser { pp: self, s, pos: 0 };
+            let Some(val) = p.parse_equiv() else {
+                return false;
+            };
+            p.skip_ws();
+            return p.pos == s.len() && val;
+        }
+        let name = s.split_whitespace().next().unwrap_or(s);
+        self.is_defined(name)
+    }
+
     /// Length of a conditional-compilation directive at the start of `s`
     /// (including the backtick), and whether it takes a macro-name argument.
     /// Requires a word boundary after the keyword so `\`endiff` / `\`elsewhere`
@@ -1214,17 +1376,31 @@ impl Preprocessor {
         // several lines (§22.5.1): those lines belong to the define even
         // without a `\`, and so do the body lines after them (#656).
         let mut open_formals: Option<String> = None;
+        // §5.9: the string literal the previous line left open; its later
+        // lines are string text and pass through unchanged.
+        let mut open_string = OpenString::No;
         for (ln, line) in source.lines().enumerate() {
             let ln = ln as u32;
+            if open_string != OpenString::No {
+                open_string = Self::string_open_after(line, open_string);
+                out.push_str(line);
+                out.push('\n');
+                pos.push((ln, 0));
+                continue;
+            }
             // A line with no backtick outside a `define body passes through
             // unchanged (the last branch below), with no need to trim it.
             if !in_define_cont && !line.as_bytes().contains(&b'`') {
+                open_string = Self::continued_string(line);
                 out.push_str(line);
                 out.push('\n');
                 pos.push((ln, 0));
                 continue;
             }
             let trimmed = fast_trim_start(line);
+            if !in_define_cont && !directive_word(trimmed, "`define") {
+                open_string = Self::continued_string(line);
+            }
             if in_define_cont || directive_word(trimmed, "`define") {
                 let text = match open_formals.take() {
                     Some(mut t) => {
@@ -1312,11 +1488,31 @@ impl Preprocessor {
                         if takes_name {
                             let rest = &line[j..];
                             j += rest.len() - rest.trim_start().len();
-                            j += line[j..]
-                                .chars()
-                                .take_while(|ch| ch.is_alphanumeric() || *ch == '_' || *ch == '$')
-                                .map(|ch| ch.len_utf8())
-                                .sum::<usize>();
+                            if line[j..].starts_with('(') && !directive_word(&line[i..], "`undef")
+                            {
+                                // IEEE 1800-2023 §22.6: keep parenthesized boolean
+                                // condition attached to `ifdef/`ifndef/`elsif.
+                                let mut depth = 0usize;
+                                for ch in line[j..].chars() {
+                                    j += ch.len_utf8();
+                                    match ch {
+                                        '(' => depth += 1,
+                                        ')' => {
+                                            depth -= 1;
+                                            if depth == 0 {
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            } else {
+                                j += line[j..]
+                                    .chars()
+                                    .take_while(|ch| ch.is_alphanumeric() || *ch == '_' || *ch == '$')
+                                    .map(|ch| ch.len_utf8())
+                                    .sum::<usize>();
+                            }
                         }
                         let before = &line[seg..i];
                         if !before.trim().is_empty() {
@@ -1426,7 +1622,9 @@ impl Preprocessor {
             // macro: it is emitted as written. This is the path below for
             // such a line, minus the directive tests (all of which need a
             // leading backtick) and the copies macro expansion would make.
-            if !line.as_bytes().contains(&b'`') {
+            // A string it leaves open for the next line takes the path below,
+            // which joins the string's lines.
+            if !line.as_bytes().contains(&b'`') && Self::continued_string(line) == OpenString::No {
                 if !ifdef_stack.iter().all(|s| s.active) {
                     output.push('\n');
                     continue;
@@ -1450,6 +1648,8 @@ impl Preprocessor {
 
                 // For the directive, we want to strip the \ and the newline
                 let mut clean_line = String::new();
+                // The body's string literal left open by a continued line.
+                let mut body_string = OpenString::No;
                 let mut current = line.to_string();
                 // §22.5.1 / §5.2: the formal argument list may span lines
                 // (`\`define M(a,` then `b) body`): white space includes
@@ -1472,7 +1672,15 @@ impl Preprocessor {
                     // But if comment has \, it's tricky. Let's assume clean source after strip_comments.
                     if let Some(pos) = text.trim_end().rfind('\\') {
                         if text[pos + 1..].chars().all(|c| c.is_ascii_whitespace()) {
-                            clean_line.push_str(&text[..pos]);
+                            // §5.9: inside a string literal of the body the
+                            // backslash escapes the line end, so the string
+                            // ignores both. Keep the pair for the literal to
+                            // drop; elsewhere §22.5.1 keeps only the newline.
+                            if body_string != OpenString::No || text.contains('"') {
+                                body_string = Self::string_open_after(&text[..=pos], body_string);
+                            }
+                            let in_string = body_string != OpenString::No;
+                            clean_line.push_str(&text[..pos + usize::from(in_string)]);
                             if let Some((next_li, next)) = lines.next() {
                                 // Preserve the line break between continuation
                                 // lines of a multi-line `define body. Without
@@ -1549,11 +1757,8 @@ impl Preprocessor {
             }
 
             if directive_word(trimmed, "`ifdef") {
-                let name = trimmed[6..].trim();
-                // Strip trailing // comments from ifdef macro name
-                let name = name.split_whitespace().next().unwrap_or(name);
                 let parent_active = ifdef_stack.iter().all(|s| s.active);
-                let active = parent_active && self.is_defined(name);
+                let active = parent_active && self.eval_conditional_arg(&trimmed[6..]);
                 ifdef_stack.push(IfdefState {
                     parent_active,
                     branch_taken: active,
@@ -1564,10 +1769,8 @@ impl Preprocessor {
             }
 
             if directive_word(trimmed, "`ifndef") {
-                let name = trimmed[7..].trim();
-                let name = name.split_whitespace().next().unwrap_or(name);
                 let parent_active = ifdef_stack.iter().all(|s| s.active);
-                let active = parent_active && !self.is_defined(name);
+                let active = parent_active && !self.eval_conditional_arg(&trimmed[7..]);
                 ifdef_stack.push(IfdefState {
                     parent_active,
                     branch_taken: active,
@@ -1578,13 +1781,11 @@ impl Preprocessor {
             }
 
             if directive_word(trimmed, "`elsif") {
-                let name = trimmed[6..].trim();
-                let name = name.split_whitespace().next().unwrap_or(name);
                 if let Some(last) = ifdef_stack.last_mut() {
                     if !last.parent_active || last.branch_taken {
                         last.active = false;
                     } else {
-                        let active = self.is_defined(name);
+                        let active = self.eval_conditional_arg(&trimmed[6..]);
                         last.active = active;
                         if active {
                             last.branch_taken = true;
@@ -1695,7 +1896,8 @@ impl Preprocessor {
                             // reference tooling hard-errors here; so do we.
                             self.push_error_here(format!(
                                 "cannot find `include file '{}' (searched the including file's directory and {} include dir(s))",
-                                inc_file, self.include_dirs.len()
+                                inc_file,
+                                self.include_dirs.len() + self.source_parent_dirs.len()
                             ));
                         }
                     } else {
@@ -1920,14 +2122,9 @@ impl Preprocessor {
                         "`pragma requires a pragma_name (IEEE 1800-2017 §22.11)".into(),
                     );
                 }
-                // §34.2 protect pragmas: everything between
-                // `pragma protect begin_protected` and the matching
-                // `end_protected` (or the short `begin` / `end` pair) is
-                // PROTECTED payload — typically encrypted, and in general not
-                // valid SystemVerilog. It must never reach the lexer, where it
-                // explodes into Unknown tokens and unbalances the surrounding
-                // module. Skip to the matching end, emitting a newline per
-                // skipped line so diagnostics keep their line numbers.
+                // §34.2: skip encrypted payload and emit a newline per line
+                // to preserve source locations. The plaintext `begin` and
+                // `end` pragmas follow the ordinary pragma path below.
                 if Self::protect_envelope_opens(args) {
                     output.push('\n');
                     for (lj, skipped) in lines.by_ref() {
@@ -1998,21 +2195,39 @@ impl Preprocessor {
             // name is joined with the following ones like an open paren.
             // Carry the balance across physical lines. Rescanning the entire
             // prefix on each append made a long macro argument quadratic.
-            let has_macro = logical_line.contains('`')
-                && Self::has_macro_outside_string(&logical_line);
+            let mut has_macro =
+                logical_line.contains('`') && Self::has_macro_outside_string(&logical_line);
             let mut paren_depth = 0;
             let mut in_string = false;
             if has_macro {
                 Self::scan_paren_balance(&logical_line, &mut paren_depth, &mut in_string);
             }
-            while has_macro
-                && (paren_depth > 0 || self.ends_with_parameterized_macro(&logical_line))
+            // §5.9, §22.5.1: a string literal continued onto the next line
+            // (an escaped line end, or an open triple-quoted string) is one
+            // token, and no macro expands inside it; join its lines so the
+            // expansion below sees where the string ends. Only a line ending
+            // in a backslash or holding `"""` can continue one.
+            let mut open_string = Self::continued_string(line);
+            while (has_macro
+                && (paren_depth > 0 || self.ends_with_parameterized_macro(&logical_line)))
+                || open_string != OpenString::No
             {
                 if let Some((lj, next)) = lines.next() {
+                    open_string = Self::string_open_after(next, open_string);
                     Self::scan_paren_balance(next, &mut paren_depth, &mut in_string);
                     logical_line.push('\n');
                     logical_line.push_str(next);
                     joined.push(lj);
+                    // A macro use after the continued string closes: its
+                    // argument list may go on to later lines too.
+                    if !has_macro
+                        && next.contains('`')
+                        && Self::has_macro_outside_string(&logical_line)
+                    {
+                        has_macro = true;
+                        (paren_depth, in_string) = (0, false);
+                        Self::scan_paren_balance(&logical_line, &mut paren_depth, &mut in_string);
+                    }
                 } else {
                     break;
                 }
@@ -2392,9 +2607,10 @@ impl Preprocessor {
         }
     }
 
-    /// Resolve an `include filename to an absolute path by searching:
-    /// 1. The directory of the currently-processed source file
-    /// 2. Each directory in include_dirs (in order)
+    /// Resolve an `include filename by searching (§22.4):
+    /// 1. Each explicit directory in `include_dirs` (in order)
+    /// 2. The directory of the currently-processed source file
+    /// 3. Top-level source file parent directories, then CWD
     fn resolve_include(&self, filename: &str, source_dir: Option<&Path>) -> Option<PathBuf> {
         let _timer = include_stats::timer();
         include_stats::DIRECTIVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2425,10 +2641,11 @@ impl Preprocessor {
         }
         let chosen_bytes = include_stats::read(chosen).ok();
         let mut dirs: Vec<PathBuf> = Vec::new();
+        dirs.extend(self.include_dirs.iter().cloned());
         if let Some(d) = source_dir {
             dirs.push(d.to_path_buf());
         }
-        dirs.extend(self.include_dirs.iter().cloned());
+        dirs.extend(self.source_parent_dirs.iter().cloned());
         for dir in dirs {
             let other = dir.join(filename);
             if !include_stats::exists(&other) || same_file(&other, chosen) {
@@ -2464,17 +2681,34 @@ impl Preprocessor {
             return None;
         }
 
-        // Search relative to the current source file's directory first
-        if let Some(dir) = source_dir {
-            let candidate = dir.join(inc_path);
+        let join_dir = |dir: &Path| {
+            if dir.as_os_str().is_empty() || dir == Path::new(".") {
+                inc_path.to_path_buf()
+            } else {
+                dir.join(inc_path)
+            }
+        };
+
+        // Search explicit include directories first so `-I` overrides take
+        // precedence over files adjacent to the including file (§22.4).
+        for dir in &self.include_dirs {
+            let candidate = join_dir(dir);
             if include_stats::exists(&candidate) {
                 return Some(candidate);
             }
         }
 
-        // Search include directories
-        for dir in &self.include_dirs {
-            let candidate = dir.join(inc_path);
+        // Search relative to the current source file's directory
+        if let Some(dir) = source_dir {
+            let candidate = join_dir(dir);
+            if include_stats::exists(&candidate) {
+                return Some(candidate);
+            }
+        }
+
+        // Search top-level source file parent directories as fallback
+        for dir in &self.source_parent_dirs {
+            let candidate = join_dir(dir);
             if include_stats::exists(&candidate) {
                 return Some(candidate);
             }
@@ -2614,7 +2848,7 @@ impl Preprocessor {
         if !source.contains('`') {
             return source.to_string();
         }
-        let mut result = self.expand_macros_once(source);
+        let mut result = self.expand_macros_once(source, true);
         // Recursively expand up to 128 times to handle deeply nested macros.
         // C906's aq_idu_cfig.h chains 25+ DIS_VEC_* defines (DIS_VEC_WIDTH →
         // DIS_VEC_FUNC → DIS_VEC_EU → … → DIS_VEC_SRC1_DATA), each requiring
@@ -2626,7 +2860,7 @@ impl Preprocessor {
             if !result.contains('`') {
                 break;
             }
-            let next = self.expand_macros_once(&result);
+            let next = self.expand_macros_once(&result, false);
             if next == result {
                 break;
             }
@@ -2754,7 +2988,9 @@ impl Preprocessor {
         })
     }
 
-    fn expand_macros_once(&self, line: &str) -> String {
+    /// One expansion pass over `line`. `source_text` is set for the first
+    /// pass, whose text is the logical source line as written.
+    fn expand_macros_once(&self, line: &str, source_text: bool) -> String {
         let line_pasted;
         let line: &str = if line.contains("``") {
             line_pasted = self.apply_token_pasting(line);
@@ -2891,8 +3127,16 @@ impl Preprocessor {
                     }
                     result.push('\"');
                 } else if macro_name == "__LINE__" {
-                    // IEEE 1800-2023 §22.13.
-                    result.push_str(&self.current_line.to_string());
+                    // IEEE 1800-2023 §22.13: the physical line. A logical
+                    // line joins several (a macro's actual arguments, a
+                    // continued string); in the source text of the first
+                    // pass count the joined line ends before this one.
+                    let joined = if source_text {
+                        bytes[..start].iter().filter(|&&b| b == b'\n').count() as u32
+                    } else {
+                        0
+                    };
+                    result.push_str(&(self.current_line + joined).to_string());
                 } else if let Some(def) = self.defines.get(macro_name) {
                     // eprintln!("[PP] expanding macro '{}'", macro_name);
                     // §22.5.1/§5.3: white space, newlines and comments may
@@ -3064,6 +3308,16 @@ impl Preprocessor {
         out.push_str(&text[last.min(text.len())..]);
         out
     }
+}
+
+/// A string literal that a source line leaves open for the next one (§5.9).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenString {
+    No,
+    /// A quoted string whose line end is escaped.
+    Quoted,
+    /// A triple-quoted string (IEEE 1800-2023).
+    Triple,
 }
 
 /// The `` `" ... `" `` region open in one `expand_macros_once` pass
@@ -3424,6 +3678,67 @@ impl Preprocessor {
         false
     }
 
+    /// §5.9: the string literal `line` leaves open for the next line. Only
+    /// a line ending in a backslash or holding `"""` can leave one, so other
+    /// lines cost two byte tests.
+    fn continued_string(line: &str) -> OpenString {
+        let bytes = line.as_bytes();
+        let tail = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        if tail.ends_with(b"\\")
+            || (crate::is_sv2023() && bytes.contains(&b'"') && line.contains("\"\"\""))
+        {
+            Self::string_open_after(line, OpenString::No)
+        } else {
+            OpenString::No
+        }
+    }
+
+    /// §5.9: the string literal still open after `text`, which starts with
+    /// `open` (the state the previous line left). A quoted string stays open
+    /// only when its last character is a backslash escaping the line end (a
+    /// raw line end closes it); a triple-quoted string (IEEE 1800-2023) stays
+    /// open until its `"""`. A stringify delimiter (`` `" ``) opens nothing.
+    fn string_open_after(text: &str, mut open: OpenString) -> OpenString {
+        let bytes = text.as_bytes();
+        let triple = crate::is_sv2023();
+        // A backslash at `i` escapes the line end: nothing but an optional
+        // carriage return follows it.
+        let escapes_line_end = |i: usize| bytes.len() - i == 1 || &bytes[i + 1..] == b"\r";
+        let mut i = 0;
+        while i < bytes.len() {
+            match (open, bytes[i]) {
+                (OpenString::Quoted | OpenString::Triple, b'\\') => {
+                    if escapes_line_end(i) {
+                        return open;
+                    }
+                    i += 2;
+                    continue;
+                }
+                (OpenString::Triple, b'"') if bytes[i..].starts_with(b"\"\"\"") => {
+                    open = OpenString::No;
+                    i += 3;
+                    continue;
+                }
+                (OpenString::Quoted, b'"' | b'\n') => open = OpenString::No,
+                (OpenString::No, b'"') if i == 0 || bytes[i - 1] != b'`' => {
+                    if triple && bytes[i..].starts_with(b"\"\"\"") {
+                        open = OpenString::Triple;
+                        i += 3;
+                        continue;
+                    }
+                    open = OpenString::Quoted;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if open == OpenString::Triple {
+            open
+        } else {
+            OpenString::No
+        }
+    }
+
     // Each chunk starts after an inserted newline, so quote escaping cannot
     // carry across the boundary; the string and parenthesis states do.
     fn scan_paren_balance(line: &str, depth: &mut i32, in_string: &mut bool) {
@@ -3450,7 +3765,17 @@ impl Preprocessor {
         if !text.contains('`') {
             return false;
         }
+        // §5.9: a line that starts inside a continued string literal holds
+        // string text, not a directive.
+        let mut open = OpenString::No;
         text.lines().any(|line| {
+            let inside = open != OpenString::No;
+            if inside || line.ends_with('\\') || line.contains('"') {
+                open = Self::string_open_after(line, open);
+            }
+            if inside {
+                return false;
+            }
             matches!(
                 fast_trim_start(line),
                 trimmed if directive_word(trimmed, "`ifdef")

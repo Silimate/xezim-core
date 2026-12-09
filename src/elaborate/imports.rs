@@ -981,15 +981,38 @@ pub(super) fn process_import(
                                 .iter()
                                 .any(|decl| &decl.name.name == sym_name) =>
                         {
-                            let width = match &dd.data_type {
-                                DataType::TypeReference { name, .. } => {
-                                    {
+                            // §7.2.1, §8.25, §26.3: a package variable of a packed type
+                            // named through a class specialization (`pbox#(P)::item_t pv;`)
+                            // is declared as the type that specialization defines, its
+                            // arguments read in the package.
+                            let dd_spec;
+                            let dd = match specialized_pkg_data_decl(dd, pkg_name, elab) {
+                                Some(d) => {
+                                    dd_spec = d;
+                                    &dd_spec
+                                }
+                                None => dd,
+                            };
+                            let spec_res = resolve_specialized_class_data_type(
+                                &dd.data_type,
+                                &elab.parameters,
+                                elab,
+                            );
+                            let eff_dt: &DataType =
+                                spec_res.as_ref().map_or(&dd.data_type, |r| &r.data_type);
+                            let width = if let Some(res) = &spec_res {
+                                res.width
+                            } else {
+                                match &dd.data_type {
+                                    DataType::TypeReference { name, .. } => {
                                         // §26.3: a SCOPED `P::T` prefers the qualified key so
                                         // a module-local `typedef ... T` cannot capture it.
-                                        let scoped_w = specialized_class_scope_width(name, &elab)
-                                            .or_else(|| {
-                                                lookup_scoped_type(name, &elab.typedefs).copied()
-                                            });
+                                        let scoped_w =
+                                            specialized_class_scope_width_in_design(name, &elab)
+                                                .or_else(|| {
+                                                    lookup_scoped_type(name, &elab.typedefs)
+                                                        .copied()
+                                                });
                                         scoped_w
                                             .or_else(|| elab.typedefs.get(&name.name.name).copied())
                                             .unwrap_or_else(|| {
@@ -1000,23 +1023,17 @@ pub(super) fn process_import(
                                                 )
                                             })
                                     }
+                                    _ => resolve_type_width(
+                                        &dd.data_type,
+                                        Some(&elab.parameters),
+                                        Some(&elab.typedefs),
+                                    ),
                                 }
-                                _ => resolve_type_width(
-                                    &dd.data_type,
-                                    Some(&elab.parameters),
-                                    Some(&elab.typedefs),
-                                ),
                             };
                             let is_signed =
-                                is_type_signed_resolved(&dd.data_type, &elab.typedef_types);
-                            let is_real = is_type_real_resolved(&dd.data_type, &elab.typedef_types);
-                            let is_string = matches!(
-                                &dd.data_type,
-                                DataType::Simple {
-                                    kind: SimpleType::String,
-                                    ..
-                                }
-                            );
+                                is_type_signed_resolved(eff_dt, &elab.typedef_types);
+                            let is_real = is_type_real_resolved(eff_dt, &elab.typedef_types);
+                            let is_string = is_type_string_resolved(eff_dt, &elab.typedef_types);
                             for decl in &dd.declarators {
                                 if &decl.name.name == sym_name {
                                     if is_string {
@@ -1364,6 +1381,18 @@ pub(super) fn process_import(
                             );
                         }
                         PackageItem::Data(dd) if !inline_only => {
+                            // §7.2.1, §8.25, §26.3: a package variable of a packed type
+                            // named through a class specialization (`pbox#(P)::item_t pv;`)
+                            // is declared as the type that specialization defines, its
+                            // arguments read in the package.
+                            let dd_spec;
+                            let dd = match specialized_pkg_data_decl(dd, pkg_name, elab) {
+                                Some(d) => {
+                                    dd_spec = d;
+                                    &dd_spec
+                                }
+                                None => dd,
+                            };
                             // §26.2: a package net is registered as a net, so a
                             // supply net reads its constant and a wired net
                             // resolves its drivers (#610). The bare name is the
@@ -1387,15 +1416,26 @@ pub(super) fn process_import(
                                     );
                                 }
                             }
-                            let width = match &dd.data_type {
-                                DataType::TypeReference { name, .. } => {
-                                    {
+                            let spec_res = resolve_specialized_class_data_type(
+                                &dd.data_type,
+                                &elab.parameters,
+                                elab,
+                            );
+                            let eff_dt: &DataType =
+                                spec_res.as_ref().map_or(&dd.data_type, |r| &r.data_type);
+                            let width = if let Some(res) = &spec_res {
+                                res.width
+                            } else {
+                                match &dd.data_type {
+                                    DataType::TypeReference { name, .. } => {
                                         // §26.3: a SCOPED `P::T` prefers the qualified key so
                                         // a module-local `typedef ... T` cannot capture it.
-                                        let scoped_w = specialized_class_scope_width(name, &elab)
-                                            .or_else(|| {
-                                                lookup_scoped_type(name, &elab.typedefs).copied()
-                                            });
+                                        let scoped_w =
+                                            specialized_class_scope_width_in_design(name, &elab)
+                                                .or_else(|| {
+                                                    lookup_scoped_type(name, &elab.typedefs)
+                                                        .copied()
+                                                });
                                         scoped_w
                                             .or_else(|| elab.typedefs.get(&name.name.name).copied())
                                             .unwrap_or_else(|| {
@@ -1406,23 +1446,23 @@ pub(super) fn process_import(
                                                 )
                                             })
                                     }
+                                    _ => resolve_type_width(
+                                        &dd.data_type,
+                                        Some(&elab.parameters),
+                                        Some(&elab.typedefs),
+                                    ),
                                 }
-                                _ => resolve_type_width(
-                                    &dd.data_type,
-                                    Some(&elab.parameters),
-                                    Some(&elab.typedefs),
-                                ),
                             };
                             let is_signed =
-                                is_type_signed_resolved(&dd.data_type, &elab.typedef_types);
-                            let is_real = is_type_real_resolved(&dd.data_type, &elab.typedef_types);
+                                is_type_signed_resolved(eff_dt, &elab.typedef_types);
+                            let is_real = is_type_real_resolved(eff_dt, &elab.typedef_types);
                             // Register the packed-struct field layout for an
                             // imported struct variable so a package subroutine's
                             // member write (`s.v = ...` in an imported task)
                             // resolves the field instead of missing the shared
                             // storage (§26.3).
                             let struct_fields = flatten_struct_fields(
-                                &dd.data_type,
+                                eff_dt,
                                 &elab.parameters,
                                 &elab.typedefs,
                                 &elab.typedef_types,
@@ -1433,16 +1473,10 @@ pub(super) fn process_import(
                             // e = B;` otherwise read B as an unknown (0). Also
                             // key the member list by the VARIABLE name so
                             // `e.first/next` resolve (§6.19.6).
-                            register_anonymous_enum_members(&dd.data_type, elab);
+                            register_anonymous_enum_members(eff_dt, elab);
                             let anon_members =
-                                anon_enum_members_ordered(&dd.data_type, &elab.parameters);
-                            let is_string = matches!(
-                                &dd.data_type,
-                                DataType::Simple {
-                                    kind: SimpleType::String,
-                                    ..
-                                }
-                            );
+                                anon_enum_members_ordered(eff_dt, &elab.parameters);
+                            let is_string = is_type_string_resolved(eff_dt, &elab.typedef_types);
                             for decl in &dd.declarators {
                                 let qualified =
                                     if decl.name.name.starts_with(&format!("{}::", pkg_name)) {
@@ -1620,4 +1654,32 @@ pub(super) fn process_import(
         }
     }
     Ok(())
+}
+
+/// [`specialized_decl_type_in`] for a data declaration of package `pkg`:
+/// the `#(...)` arguments are constants of the package, read under their
+/// bare names. None when the type is not a packed type named through a
+/// class specialization.
+pub(super) fn specialized_pkg_data_decl(
+    dd: &DataDeclaration,
+    pkg: &str,
+    elab: &ElaboratedModule,
+) -> Option<DataDeclaration> {
+    let DataType::TypeReference { name, .. } = &dd.data_type else {
+        return None;
+    };
+    if !name.scopes.iter().any(|s| !s.type_args.is_empty()) {
+        return None;
+    }
+    let own = owner_param_overrides(pkg, &elab.parameters);
+    let scope = ParamEnv::Overlay {
+        base: &elab.parameters,
+        top: &own,
+    };
+    let data_type =
+        specialized_decl_type_in(&dd.data_type, elab, &scope).filter(packed_specialized_type)?;
+    Some(DataDeclaration {
+        data_type,
+        ..dd.clone()
+    })
 }

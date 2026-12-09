@@ -325,6 +325,10 @@ fn class_member_names(c: &ClassDeclaration, f: &mut dyn FnMut(&str)) {
                 for_each_enum_member(&t.data_type, &mut |n| f(&n.name));
                 f(&t.name.name);
             }
+            ClassItem::Nettype(n) => {
+                for_each_enum_member(&n.data_type, &mut |id| f(&id.name));
+                f(&n.name.name);
+            }
             ClassItem::Parameter(p) => param_names(p, f),
             ClassItem::Class(i) => f(&i.name.name),
             ClassItem::Covergroup(g) => f(&g.name.name),
@@ -496,6 +500,10 @@ struct Binder<'a> {
     callee: bool,
     pos: &'static str,
     mentions: Option<Vec<AuditLine>>,
+    /// §9.3.4: the labels of the procedure being walked that its enclosing
+    /// scope declares (by the label's span). Inside the block such a label
+    /// names that declaration, so it is not hidden like a nested label.
+    process_labels: Vec<Span>,
 }
 
 /// §26.7, Annex G: the classes of `std`, wildcard imported into every
@@ -806,6 +814,29 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// §9.3.4: the declarations of the labels a procedure's body declares
+    /// in the current scope (`for_each_block_label`); empty when it has none.
+    fn process_labels(&self, stmt: &Statement) -> Vec<Bound> {
+        let mut out = Vec::new();
+        crate::scope_tree::for_each_block_label(stmt, &mut |l| out.push(self.own_label(&l.name)));
+        out
+    }
+
+    /// A procedure's body. A path through one of its labels the scope
+    /// declares (`blk.v` inside `blk`) binds to that label, as from the
+    /// procedure's other blocks and the other procedures of the scope.
+    fn procedure(&mut self, stmt: &mut Statement) {
+        let mut labels = Vec::new();
+        crate::scope_tree::for_each_block_label(stmt, &mut |l| {
+            if self.own_label(&l.name).as_decl().is_some() {
+                labels.push(l.span);
+            }
+        });
+        let old = std::mem::replace(&mut self.process_labels, labels);
+        self.stmt(stmt);
+        self.process_labels = old;
+    }
+
     /// The current scope's declaration of `name`.
     /// §27.6: a generate block's label, declared in the current scope.
     fn own_label(&self, name: &str) -> Bound {
@@ -925,11 +956,21 @@ impl<'a> Binder<'a> {
                 self.with_pos("typedef", |b| {
                     b.data_type(&mut t.data_type);
                     b.unpacked(&mut t.dimensions);
+                    t.iface_selects.iter_mut().for_each(|e| b.expr(e));
                 });
             }
-            ModuleItem::AlwaysConstruct(a) => self.stmt(&mut a.stmt),
-            ModuleItem::InitialConstruct(a) => self.stmt(&mut a.stmt),
-            ModuleItem::FinalConstruct(a) => self.with_pos("final", |b| b.stmt(&mut a.stmt)),
+            ModuleItem::AlwaysConstruct(a) => {
+                a.label_decls = self.process_labels(&a.stmt);
+                self.procedure(&mut a.stmt)
+            }
+            ModuleItem::InitialConstruct(a) => {
+                a.label_decls = self.process_labels(&a.stmt);
+                self.procedure(&mut a.stmt)
+            }
+            ModuleItem::FinalConstruct(a) => {
+                a.label_decls = self.process_labels(&a.stmt);
+                self.with_pos("final", |b| b.procedure(&mut a.stmt))
+            }
             ModuleItem::ContinuousAssign(c) => {
                 [&mut c.delay, &mut c.delay_fall, &mut c.delay_off]
                     .into_iter()
@@ -1072,7 +1113,14 @@ impl<'a> Binder<'a> {
             ModuleItem::LetDeclaration(l) => self.with_pos("let", |b| b.let_decl(l)),
             ModuleItem::NettypeDeclaration(n) => self.with_pos("nettype", |b| {
                 b.data_type(&mut n.data_type);
-                if let Some(r) = &n.resolver {
+                for sc in &mut n.resolver_scopes {
+                    for a in &mut sc.type_args {
+                        b.expr(a);
+                    }
+                }
+                if n.resolver_scopes.is_empty()
+                    && let Some(r) = &n.resolver
+                {
                     b.ident(r);
                 }
             }),
@@ -1154,6 +1202,7 @@ impl<'a> Binder<'a> {
             callee: false,
             pos: self.pos,
             mentions,
+            process_labels: Vec::new(),
         };
         inner.definition(params, ports, items);
         self.mentions = inner.mentions.take();
@@ -1230,6 +1279,19 @@ impl<'a> Binder<'a> {
                     self.data_type(&mut t.data_type);
                     self.unpacked(&mut t.dimensions);
                 }
+                ClassItem::Nettype(n) => self.with_pos("nettype", |b| {
+                    b.data_type(&mut n.data_type);
+                    for sc in &mut n.resolver_scopes {
+                        for a in &mut sc.type_args {
+                            b.expr(a);
+                        }
+                    }
+                    if n.resolver_scopes.is_empty()
+                        && let Some(r) = &n.resolver
+                    {
+                        b.ident(r);
+                    }
+                }),
                 ClassItem::Parameter(p) => self.parameter(p),
                 ClassItem::Class(i) => self.class(i),
                 ClassItem::Covergroup(g) => self.covergroup(g),
@@ -1548,7 +1610,9 @@ impl<'a> Binder<'a> {
     fn block_labels(&mut self, stmts: &[Statement]) {
         for s in stmts {
             for_each_block_label(s, &mut |n| {
-                self.hide(&n.name, Hide::Label);
+                if !self.process_labels.contains(&n.span) {
+                    self.hide(&n.name, Hide::Label);
+                }
             });
         }
     }
@@ -1669,7 +1733,9 @@ impl<'a> Binder<'a> {
             | StatementKind::RsAction { body } => self.stmt(body),
             StatementKind::SeqBlock { name, stmts }
             | StatementKind::ParBlock { name, stmts, .. } => {
-                if let Some(n) = name {
+                if let Some(n) = name
+                    && !self.process_labels.contains(&n.span)
+                {
                     self.hide(&n.name, Hide::Label);
                 }
                 self.block_labels(stmts);
@@ -2341,6 +2407,7 @@ fn run<'a>(
         callee: false,
         pos: "process",
         mentions: record.then(Vec::new),
+        process_labels: Vec::new(),
     }
 }
 

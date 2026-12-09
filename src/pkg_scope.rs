@@ -53,6 +53,12 @@ thread_local! {
     static EXTERNAL_TYPE_KEYS: std::cell::RefCell<Vec<String>> = const {
         std::cell::RefCell::new(Vec::new())
     };
+    /// The primary pass's collision info and unit frame, captured BEFORE its
+    /// rewrite renamed the declarations. Library adoption replays it on the
+    /// adopted definitions (`prepare_adopted_qualification`); recomputing from
+    /// the rewritten primary AST would see no collisions left.
+    static PRIMARY_QUAL: std::cell::RefCell<Option<(std::rc::Rc<Info>, Frame)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) fn external_type_key(bound: Bound) -> Option<String> {
@@ -203,6 +209,9 @@ fn count_class_types(
             ClassItem::Typedef(td) if class_typedef_renamable(td, class_names) => {
                 *count.entry(td.name.name.clone()).or_default() += 1;
             }
+            ClassItem::Nettype(nd) => {
+                *count.entry(nd.name.name.clone()).or_default() += 1;
+            }
             ClassItem::Class(nc) => {
                 *count.entry(nc.name.name.clone()).or_default() += 1;
                 count_class_types(nc, class_names, count);
@@ -237,6 +246,9 @@ fn record_class(
         match it {
             ClassItem::Typedef(td) if class_typedef_renamable(td, class_names) => {
                 ci.types.insert(td.name.name.clone());
+            }
+            ClassItem::Nettype(nd) => {
+                ci.types.insert(nd.name.name.clone());
             }
             ClassItem::Class(nc) => {
                 ci.types.insert(nc.name.name.clone());
@@ -763,7 +775,7 @@ fn quoted_list(names: &[String]) -> String {
 }
 
 /// One lexical scope's names, innermost last on the walker's stack.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Frame {
     /// Set on a package's own frame: its declarations resolve to `pkg::name`.
     pkg: Option<String>,
@@ -893,11 +905,14 @@ pub fn stamp_automatic_subroutines(descs: &mut [Description]) {
 pub fn qualify_colliding_package_types(descs: &mut [Description]) -> Result<(), String> {
     QUALIFIED_MEMBERS.with(|m| m.borrow_mut().clear());
     EXTERNAL_TYPE_KEYS.with(|keys| keys.borrow_mut().clear());
+    PRIMARY_QUAL.with(|c| *c.borrow_mut() = None);
 
     let unit = unit_frame(descs);
     let Some(info) = collect(descs, &unit) else {
         return Ok(());
     };
+    let info = std::rc::Rc::new(info);
+    PRIMARY_QUAL.with(|c| *c.borrow_mut() = Some((std::rc::Rc::clone(&info), unit.clone())));
 
     QUALIFIED_MEMBERS.with(|m| {
         m.borrow_mut()
@@ -921,6 +936,108 @@ pub fn qualify_colliding_package_types(descs: &mut [Description]) -> Result<(), 
     }
 }
 
+/// §26.3 (#300): qualification state for definitions adopted from `-v`/`-y`
+/// library files. The primary pass (`qualify_colliding_package_types`) runs
+/// before library resolution, so an adopted definition's bare reference to a
+/// name two packages declare would keep its bare spelling and resolve against
+/// the design-wide hoisted type table — the last package hoisted wins, or the
+/// lookup fails and a port silently takes a 32-bit fallback. The collision
+/// info is the one the primary pass computed, captured before its rewrite, so
+/// both passes mangle a colliding name identically.
+pub struct AdoptedQualification {
+    info: std::rc::Rc<Info>,
+    unit: Frame,
+}
+
+/// The primary pass's captured collision info, for the definitions adopted
+/// from `-v`/`-y` library files after it ran. `None` when the primary design
+/// declared no packages, classes or unit types — nothing an adopted definition
+/// could collide with. The info is the PRE-rewrite one: the primary pass
+/// already renamed the colliding declarations, so recomputing from the current
+/// AST would find no collisions left.
+pub fn prepare_adopted_qualification() -> Option<AdoptedQualification> {
+    PRIMARY_QUAL
+        .with(|c| c.borrow_mut().take())
+        .map(|(info, unit)| AdoptedQualification { info, unit })
+}
+
+/// Give one adopted library definition the same `pkg::name` spellings the
+/// primary pass gave the explicit sources, BEFORE `scope_tree::adopt` builds
+/// its scope tree and bind rewrites from the declaration names. The
+/// thread-local key tables are appended to, never cleared: the primary pass's
+/// `EXTERNAL_TYPE_KEYS` indices stay valid.
+///
+/// §3.12.1: a library file is a compilation unit of its own. Its unit-scope
+/// declarations are gathered in a package (`lib_unit`), which the definition
+/// imports; `unit_imports` are the unit-scope import declarations that precede
+/// the definition in its file. Both are visible in the definition the way
+/// `$unit` is (§26.3), so a colliding name imported at the top of a library
+/// file resolves to that package's declaration. The unit package itself is
+/// qualified as `$unit` too: its declarations keep their names.
+pub fn qualify_adopted_definition(
+    q: &AdoptedQualification,
+    def: &mut crate::SourceDefinition,
+    lib_unit: Option<&crate::ast::module::PackageDeclaration>,
+    unit_imports: &[ImportDeclaration],
+) -> Result<(), String> {
+    use crate::SourceDefinition as D;
+    use std::rc::Rc;
+    let mut unit = q.unit.clone();
+    if let D::Package(p) = def {
+        let p = Rc::make_mut(p);
+        unit_scope_names(&p.items, &mut unit);
+        let mut rw = Rw::new(&q.info, unit);
+        for it in p.items.iter_mut() {
+            if let PackageItem::Import(imp) = it {
+                rw.unit_import(imp);
+            }
+            rw.package_item(None, it);
+        }
+        return rw.finish();
+    }
+    if let Some(p) = lib_unit {
+        unit_scope_names(&p.items, &mut unit);
+    }
+    for imp in unit_imports {
+        unit.add_imports(imp);
+    }
+    let mut d = match def {
+        D::Module(m) => Description::Module(Rc::unwrap_or_clone(m.clone())),
+        D::Interface(i) => Description::Interface(Rc::unwrap_or_clone(i.clone())),
+        D::Program(p) => Description::Program(Rc::unwrap_or_clone(p.clone())),
+        D::Class(c) => Description::Class(Rc::unwrap_or_clone(c.clone())),
+        D::Typedef(t) => Description::TypedefDecl(Rc::unwrap_or_clone(t.clone())),
+        D::Package(_) | D::Udp(_) => return Ok(()),
+    };
+    let mut rw = Rw::new(&q.info, unit);
+    rw.description(&mut d);
+    rw.finish()?;
+    *def = match d {
+        Description::Module(m) => D::Module(Rc::new(m)),
+        Description::Interface(i) => D::Interface(Rc::new(i)),
+        Description::Program(p) => D::Program(Rc::new(p)),
+        Description::Class(c) => D::Class(Rc::new(c)),
+        Description::TypedefDecl(t) => D::Typedef(Rc::new(t)),
+        _ => return Ok(()),
+    };
+    Ok(())
+}
+
+/// The type and value names a library file's unit-scope declarations add to
+/// its compilation unit (as `unit_frame` gathers them for `$unit`).
+fn unit_scope_names(items: &[PackageItem], f: &mut Frame) {
+    for it in items {
+        match it {
+            PackageItem::Typedef(td) => {
+                f.types.insert(td.name.name.clone());
+                enum_members(&td.data_type, &mut f.values);
+            }
+            PackageItem::Import(_) => {}
+            pi => package_item_values(pi, &mut f.values),
+        }
+    }
+}
+
 /// Gather lexical type declarations and imports.
 fn collect(descs: &[Description], unit: &Frame) -> Option<Info> {
     let all_classes = design_classes(descs);
@@ -935,6 +1052,7 @@ fn collect(descs: &[Description], unit: &Frame) -> Option<Info> {
     let mut pkgs: HashMap<String, PkgInfo> = HashMap::default();
     let mut other: HashSet<String> = HashSet::default();
     let mut other_members: HashSet<String> = HashSet::default();
+    let mut unit_members: HashSet<String> = HashSet::default();
     let mut other_values: HashSet<String> = HashSet::default();
     let mut module_values: HashSet<String> = HashSet::default();
     for d in descs {
@@ -991,11 +1109,11 @@ fn collect(descs: &[Description], unit: &Frame) -> Option<Info> {
             }
             Description::TypedefDecl(td) => {
                 other.insert(td.name.name.clone());
-                enum_members(&td.data_type, &mut other_members);
+                enum_members(&td.data_type, &mut unit_members);
             }
             Description::PackageItem(PackageItem::Typedef(td)) => {
                 other.insert(td.name.name.clone());
-                enum_members(&td.data_type, &mut other_members);
+                enum_members(&td.data_type, &mut unit_members);
             }
             Description::Class(c) => {
                 other.insert(c.name.name.clone());
@@ -1043,6 +1161,7 @@ fn collect(descs: &[Description], unit: &Frame) -> Option<Info> {
             _ => {}
         }
     }
+    other_members.extend(unit_members.iter().cloned());
     let clash = |decls: fn(&PkgInfo) -> &HashSet<String>, other: &dyn Fn(&str) -> bool| {
         let mut count: HashMap<&str, u32> = HashMap::default();
         for pi in pkgs.values() {
@@ -1063,13 +1182,21 @@ fn collect(descs: &[Description], unit: &Frame) -> Option<Info> {
         .values()
         .flat_map(|pi| pi.values.iter().map(String::as_str))
         .collect();
-    let colliding_members = clash(|pi| &pi.members, &|n| {
+    let mut colliding_members = clash(|pi| &pi.members, &|n| {
         other_members.contains(n) || other_values.contains(n) || package_values.contains(n)
     });
     let mut colliding_values = clash(|pi| &pi.values, &|n| other_values.contains(n));
-    // §23.8.1: a module data name can collide with a flattened package
-    // value. It does not change a package subroutine's import binding.
     for pi in pkgs.values() {
+        // §6.19, §26.3: a package parameter can share the name of a `$unit`
+        // enum literal. Both are bare names in the flattened design, so the
+        // importing scope's references are spelled `pkg::name` and the
+        // literal keeps its value for every other scope.
+        for name in pi.params.intersection(&unit_members) {
+            colliding_members.insert(name.clone());
+            colliding_values.insert(name.clone());
+        }
+        // §23.8.1: a module data name can collide with a flattened package
+        // value. It does not change a package subroutine's import binding.
         colliding_values.extend(pi.params.iter().chain(&pi.vars)
             .filter(|name| module_values.contains(*name)).cloned());
     }
@@ -1550,6 +1677,29 @@ fn plain_ident(e: &Expression) -> Option<&str> {
             Some(h.path[0].name.name.as_str())
         }
         _ => None,
+    }
+}
+
+impl<'a> Rw<'a> {
+    /// A walker for library-adopted definitions, starting in `unit`.
+    fn new(info: &'a Info, unit: Frame) -> Self {
+        Rw {
+            info,
+            frames: vec![unit],
+            external_keys: HashMap::default(),
+            errors: Vec::new(),
+            in_const: 0,
+            inline_depth: 0,
+            warned: Default::default(),
+        }
+    }
+
+    /// The first error the walk reported, if any.
+    fn finish(self) -> Result<(), String> {
+        match self.errors.into_iter().next() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -2100,7 +2250,12 @@ impl Rw<'_> {
         }
         // `C::t` (`Outer::Inner::t`, `pkg::C::t`) naming a renamed class-scoped type.
         let segs: Vec<String> = tn.scopes.iter().map(|s| s.name.name.clone()).collect();
-        if tn.scopes.iter().all(|s| s.type_args.is_empty()) {
+        if tn
+            .scopes
+            .iter()
+            .enumerate()
+            .all(|(i, s)| s.type_args.is_empty() && !tn.bound.has_explicit_empty_spec(i))
+        {
             if let Some(m) = self.class_scoped_type(&segs, &tn.name.name) {
                 tn.scopes.clear();
                 tn.name.name = m;
@@ -2134,6 +2289,7 @@ impl Rw<'_> {
                     if tn.scopes.len() > 1 {
                         tn.scopes.remove(0);
                         tn.scopes[0].name.name = m;
+                        tn.bound = tn.bound.shift_explicit_empty_spec_down();
                     } else {
                         tn.scopes.clear();
                         tn.name.name = m;
@@ -2144,6 +2300,31 @@ impl Rw<'_> {
         }
         // `C::t` / `C#(..)::t` with C itself a colliding class name.
         self.type_ident(&mut tn.scopes[0].name);
+    }
+
+    fn rewrite_type_scopes(&mut self, scopes: &mut Vec<TypeScope>) {
+        for s in scopes.iter_mut() {
+            for a in &mut s.type_args {
+                self.expr(a);
+            }
+        }
+        if scopes.is_empty() {
+            return;
+        }
+        let first = scopes[0].name.name.clone();
+        if self.is_package(&first) && scopes.len() > 1 {
+            let next = scopes[1].name.name.clone();
+            if self.info.colliding.contains(&next)
+                && let Some(o) = self.info.owner(&first, &next, 0)
+            {
+                scopes.remove(0);
+                scopes[0].name.name = mangle(&o, &next);
+            }
+            return;
+        }
+        if !self.is_package(&first) {
+            self.type_ident(&mut scopes[0].name);
+        }
     }
 
     /// Save the declaration key for the consumers that need type identity.
@@ -3227,6 +3408,9 @@ impl Rw<'_> {
                     f.types.insert(td.name.name.clone());
                     enum_members(&td.data_type, &mut f.values);
                 }
+                ClassItem::Nettype(nd) => {
+                    f.types.insert(nd.name.name.clone());
+                }
                 ClassItem::Parameter(pd) => param_names(pd, &mut f.types, &mut f.values),
                 ClassItem::Class(nc) => {
                     f.types.insert(nc.name.name.clone());
@@ -3271,6 +3455,19 @@ impl Rw<'_> {
                     }
                     self.dtype(&mut td.data_type);
                     self.unpacked(&mut td.dimensions);
+                }
+                ClassItem::Nettype(nd) => {
+                    if self.info.class_colliding.contains(&nd.name.name)
+                        && self
+                            .info
+                            .classes
+                            .get(&named)
+                            .is_some_and(|ci| ci.types.contains(&nd.name.name))
+                    {
+                        nd.name.name = mangle(&named, &nd.name.name);
+                    }
+                    self.dtype(&mut nd.data_type);
+                    self.rewrite_type_scopes(&mut nd.resolver_scopes);
                 }
                 ClassItem::Parameter(pd) => self.param_decl(pd),
                 ClassItem::Class(nc) => {
@@ -3492,6 +3689,7 @@ impl Rw<'_> {
                 }
                 self.dtype(&mut td.data_type);
                 self.unpacked(&mut td.dimensions);
+                td.iface_selects.iter_mut().for_each(|e| self.expr(e));
             }
             ModuleItem::AlwaysConstruct(a) => self.body(&mut a.stmt),
             ModuleItem::InitialConstruct(i) => self.body(&mut i.stmt),
@@ -3592,7 +3790,10 @@ impl Rw<'_> {
                 self.frames.pop();
             }
             ModuleItem::LetDeclaration(l) => self.expr(&mut l.expr),
-            ModuleItem::NettypeDeclaration(n) => self.dtype(&mut n.data_type),
+            ModuleItem::NettypeDeclaration(n) => {
+                self.dtype(&mut n.data_type);
+                self.rewrite_type_scopes(&mut n.resolver_scopes);
+            }
             ModuleItem::DPIImport(d) => self.dpi(&mut d.proto),
             ModuleItem::DPIExport(d) => self.dpi(&mut d.proto),
             ModuleItem::OutOfClassConstraint {
@@ -3720,6 +3921,7 @@ impl Rw<'_> {
                     n.name.name = m;
                 }
                 self.dtype(&mut n.data_type);
+                self.rewrite_type_scopes(&mut n.resolver_scopes);
             }
             PackageItem::Property(p) => {
                 p.items.iter_mut().for_each(|s| self.stmt(s));
@@ -3902,6 +4104,39 @@ mod tests {
             panic!("expected a named-type variable declaration: {stmt:?}");
         };
         &name.name.name
+    }
+
+    /// §6.19, §26.3: a wildcard import in a sibling cannot change a $unit enumerator.
+    #[test]
+    fn sibling_package_parameter_does_not_replace_unit_enum_value() {
+        let source = r#"
+typedef enum logic [3:0] {GROUP1=0, GROUP8=3} group_e;
+package model_pkg; parameter real GROUP8=8.0; endpackage
+module env;
+  import model_pkg::*;
+  class model;
+    function real group_value(); return GROUP8; endfunction
+  endclass
+endmodule
+module decode(input group_e group_size, output logic [4:0] lim);
+  always_comb case (group_size)
+    GROUP8: lim=24;
+    default: lim=0;
+  endcase
+endmodule
+module top(input group_e group_size, output logic [4:0] lim);
+  env tb(); decode dut(group_size,lim);
+endmodule"#;
+        let (_, design) = crate::parse_and_elaborate_multi(
+            &[source.to_owned()],
+            Some("top"),
+            &[],
+            &["groups.sv".to_owned()],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(design.parameters["GROUP8"].to_u64(), Some(3));
+        assert_eq!(design.parameters["model_pkg::GROUP8"].to_f64(), 8.0);
     }
 
     /// §26.3: the enum member imported into the module is nearer than a

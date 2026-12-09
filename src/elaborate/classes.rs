@@ -58,12 +58,38 @@ pub(super) struct ClassConstDecl {
     /// base, positional, evaluated in THIS class's parameter environment
     /// (`extends Base#(Q + 1)` reads the derived `Q`).
     extends_args: Vec<(Option<String>, Option<Expression>)>,
+    /// §6.18, §20.6.2: the class's typedefs as written, so
+    /// `$bits(C#(args)::td)` in a constant expression can size `td` under
+    /// that specialization's constants.
+    typedefs: HashMap<String, DataType>,
+    /// The typedefs declared with unpacked dimensions.
+    typedef_unpacked: HashSet<String>,
+    /// The type parameters (a typedef naming one is not sized here).
+    type_params: Vec<String>,
+}
+
+impl ClassTypedefScope for ClassConstDecl {
+    fn typedef_exact(&self, key: &str) -> Option<(&str, &DataType)> {
+        self.typedefs.get_key_value(key).map(|(k, t)| (k.as_str(), t))
+    }
+    fn typedef_entries(&self) -> Vec<(&str, &DataType)> {
+        self.typedefs.iter().map(|(k, t)| (k.as_str(), t)).collect()
+    }
+    fn typedef_has_unpacked(&self, key: &str) -> bool {
+        self.typedef_unpacked.contains(key)
+    }
+    fn is_type_param(&self, name: &str) -> bool {
+        self.type_params.iter().any(|t| t == name)
+    }
 }
 
 fn class_const_decl(c: &ClassDeclaration) -> ClassConstDecl {
     let mut header_order = Vec::new();
     let mut values = Vec::new();
     let mut real_kinds = HashMap::default();
+    let mut typedefs = HashMap::default();
+    let mut typedef_unpacked = HashSet::default();
+    let mut type_params = Vec::new();
     for p in &c.params {
         match &p.kind {
             ParameterKind::Data {
@@ -80,6 +106,17 @@ fn class_const_decl(c: &ClassDeclaration) -> ClassConstDecl {
             }
             ParameterKind::Type { assignments } => {
                 header_order.extend(assignments.iter().map(|a| a.name.name.clone()));
+                type_params.extend(assignments.iter().map(|a| a.name.name.clone()));
+            }
+        }
+    }
+    for item in &c.items {
+        if let ClassItem::Typedef(td) = item
+            && !forward_nested_class_typedef(c, td)
+        {
+            typedefs.insert(td.name.name.clone(), td.data_type.clone());
+            if !td.dimensions.is_empty() {
+                typedef_unpacked.insert(td.name.name.clone());
             }
         }
     }
@@ -117,7 +154,48 @@ fn class_const_decl(c: &ClassDeclaration) -> ClassConstDecl {
                     .collect()
             })
             .unwrap_or_default(),
+        typedefs,
+        typedef_unpacked,
+        type_params,
     }
+}
+
+/// §20.6.2, §8.25: `$bits(C#(args)::td)` in a constant expression: the
+/// typedef `td` of class `C` sized under the constants of that
+/// specialization (the arguments read in `params`). The evaluator's typedef
+/// table holds the default specialization's `C::td` only. None when `base`
+/// is no specialization of a registered class or the typedef cannot be
+/// written out.
+pub(super) fn class_spec_typedef_bits<P: ParamLookup>(
+    base: &Expression,
+    leaf: &str,
+    params: Option<&P>,
+) -> Option<i64> {
+    let ExprKind::Specialization {
+        base: inner,
+        type_args_text,
+    } = &base.kind
+    else {
+        return None;
+    };
+    let cls = match &inner.kind {
+        ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
+            h.path.last()?.name.name.as_str()
+        }
+        ExprKind::MemberAccess { member, .. } => member.name.as_str(),
+        _ => return None,
+    };
+    let decl = CLASS_CONST_DECLS_TLS.with(|m| m.borrow().get(cls).cloned())?;
+    let args = parse_spec_args(type_args_text);
+    let mut env: HashMap<String, Value> = params
+        .map(|p| p.to_hashmap().into_owned())
+        .unwrap_or_default();
+    let mut consts = Vec::new();
+    class_spec_consts(cls, &args, &env, 0, &mut consts)?;
+    env.extend(consts);
+    let dt = specialize_class_typedef(&*decl, leaf, &env)?;
+    let w = typedefs_snapshot(|td| resolve_type_width_env(&dt, Some(&env), td));
+    (w > 0).then_some(i64::from(w))
 }
 
 /// §6.12, §6.20.2: the real type a scalar class constant is declared with.
@@ -148,12 +226,12 @@ fn inherited_class_consts(
     let mut guard = 0;
     while let Some(anc) = cur {
         guard += 1;
-        let Some(decl) = CLASS_CONST_DECLS_TLS.with(|m| m.borrow().get(&anc).cloned()) else {
-            break;
-        };
         if guard > 64 {
             break;
         }
+        let Some(decl) = CLASS_CONST_DECLS_TLS.with(|m| m.borrow().get(&anc).cloned()) else {
+            break;
+        };
         for (n, _) in &decl.values {
             if own.contains(n) || out.iter().any(|(o, _)| o == n) {
                 continue;
@@ -167,6 +245,39 @@ fn inherited_class_consts(
             }
         }
         cur = decl.extends.clone();
+    }
+    // §8.26.5: an interface class inherits the constants of every interface
+    // class it extends BEYOND the first (the extra ones folded into
+    // `implements`), as well as any it implements directly.
+    let mut extra: Vec<String> = c.implements.iter().map(|i| i.name.as_str().to_string()).collect();
+    let mut eguard = 0;
+    while let Some(iname) = extra.pop() {
+        eguard += 1;
+        if eguard > 64 {
+            break;
+        }
+        let Some(decl) = CLASS_CONST_DECLS_TLS.with(|m| m.borrow().get(&iname).cloned()) else {
+            continue;
+        };
+        for (n, _) in &decl.values {
+            if own.contains(n) || out.iter().any(|(o, _)| o == n) {
+                continue;
+            }
+            if let Some(v) = params
+                .get(&format!("{}::{}", iname, n))
+                .cloned()
+                .or_else(|| param_fallback_get(&format!("{}::{}", iname, n)))
+            {
+                out.push((n.clone(), v));
+            }
+        }
+        // Follow the extra interface's own single-base extends chain too
+        // (its multi-`extends` extra bases are folded into its `implements`,
+        // which the ClassConstDecl does not carry, so transitively-rest them
+        // here — the direct single-extends path is what consts need).
+        if let Some(e) = &decl.extends {
+            extra.push(e.clone());
+        }
     }
     out
 }
@@ -197,8 +308,10 @@ pub(super) fn register_class_consts(
     }
     let decl = class_const_decl(c);
     // §8.13: a base class's constants are reachable through the derived
-    // class's scope (`der_c::B`).
-    if c.extends.is_some() {
+    // class's scope (`der_c::B`); §8.26.5: so are every extended/implemented
+    // interface class's.
+    let has_ancestors = c.extends.is_some() || !c.implements.is_empty();
+    if has_ancestors {
         for (n, v) in inherited_class_consts(c, &elab.parameters) {
             for pfx in prefixes {
                 elab.set_param(line!(), format!("{}::{}", pfx, n), v.clone());
@@ -206,7 +319,7 @@ pub(super) fn register_class_consts(
         }
     }
     if !class_binds_values(c) {
-        if c.extends.is_some() {
+        if has_ancestors {
             CLASS_CONST_DECLS_TLS.with(|m| {
                 m.borrow_mut().insert(c.name.name.clone(), Rc::new(decl));
             });
@@ -791,7 +904,9 @@ pub(super) fn class_const_scope(
 ) -> HashMap<String, Value> {
     let mut params = class_enclosing_scope(c, scope_params);
     // §8.13: inherited constants, overridden below by the class's own.
-    if c.extends.is_some() {
+    // §8.26.5: an interface class also inherits from its extra extended /
+    // implemented interface classes.
+    if c.extends.is_some() || !c.implements.is_empty() {
         for (n, v) in inherited_class_consts(c, &params) {
             params.insert(n, v);
         }
@@ -1002,7 +1117,9 @@ fn elaborate_class_in_scope(
         }
     };
     // §8.13: constants inherited from a base class size declarations too.
-    let inherited = if c.extends.is_some() {
+    // §8.26.5: an interface class also inherits from every extra extended /
+    // implemented interface class's constants.
+    let inherited = if c.extends.is_some() || !c.implements.is_empty() {
         inherited_class_consts(c, enclosing)
     } else {
         Vec::new()
@@ -1092,6 +1209,7 @@ fn elaborate_class_in_scope(
     let mut assoc_key_struct_props: HashMap<String, DataType> = HashMap::default();
     let mut static_assoc_key_struct_props: HashMap<String, DataType> = HashMap::default();
     let mut static_fixed_arrays: Vec<(String, i64, i64, u32)> = Vec::new();
+    let mut static_nd_arrays: HashMap<String, (Vec<(i64, i64)>, u32)> = HashMap::default();
     let mut property_inits: HashMap<String, crate::ast::expr::Expression> = HashMap::default();
     let mut constraints = HashMap::default();
     // Class-local typedefs carrying unpacked dimensions
@@ -1286,6 +1404,19 @@ fn elaborate_class_in_scope(
                                 const_eval_i64_with_params(left, None).is_none()
                                     || const_eval_i64_with_params(right, None).is_none()
                             }
+                            // §7.4.5: a multi-dimensional static array with a
+                            // bound that names a class parameter
+                            // (`static int S[N][2]`).
+                            dims if dims.len() >= 2 => dims.iter().any(|d| match d {
+                                UnpackedDimension::Expression { expr, .. } => {
+                                    const_eval_i64_with_params(expr, None).is_none()
+                                }
+                                UnpackedDimension::Range { left, right, .. } => {
+                                    const_eval_i64_with_params(left, None).is_none()
+                                        || const_eval_i64_with_params(right, None).is_none()
+                                }
+                                _ => false,
+                            }),
                             _ => false,
                         };
                         let fixed_params = if spec_fixed { class_params } else { unpacked_params };
@@ -1410,6 +1541,38 @@ fn elaborate_class_in_scope(
                                 }
                             }
                             _ => {}
+                        }
+                        // §7.4.5: the match above sized the store from the
+                        // first dimension only, so `static int S[2][2]` was
+                        // two 32-bit cells and `S[1][0]` a bit select of one.
+                        // Record the full constant shape of a multi-
+                        // dimensional fixed array.
+                        if static_fixed_arrays.len() != count_before && effective_dims.len() >= 2 {
+                            let shape: Option<Vec<(i64, i64)>> = effective_dims
+                                .iter()
+                                .map(|dm| match dm {
+                                    UnpackedDimension::Range { left, right, .. } => {
+                                        match (
+                                            const_eval_i64_with_params(left, fixed_params),
+                                            const_eval_i64_with_params(right, fixed_params),
+                                        ) {
+                                            (Some(l), Some(r)) => Some((l.min(r), l.max(r))),
+                                            _ => None,
+                                        }
+                                    }
+                                    UnpackedDimension::Expression { expr, .. } => {
+                                        match const_eval_i64_with_params(expr, fixed_params) {
+                                            Some(n) if n > 0 => Some((0, n - 1)),
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            if let Some(shape) = shape {
+                                static_nd_arrays
+                                    .insert(decl.name.name.clone(), (shape, width.max(1)));
+                            }
                         }
                         if spec_fixed && static_fixed_arrays.len() != count_before {
                             param_sized_props
@@ -1794,15 +1957,27 @@ fn elaborate_class_in_scope(
                     if let Some(init) = &decl.init {
                         property_inits.insert(decl.name.name.clone(), init.as_ref().clone());
                     }
+                    let is_string_prop = matches!(
+                        &p.data_type,
+                        DataType::Simple {
+                            kind: SimpleType::String,
+                            ..
+                        }
+                    );
                     let mut v = if let Some(init) = &decl.init {
-                        let mut val =
-                            eval_init_for_target(init, &HashMap::default(), width, is_real);
+                        let mut val = if is_string_prop {
+                            eval_const_expr_val(init, &HashMap::default()).sv_string_strip_nul()
+                        } else {
+                            eval_init_for_target(init, &HashMap::default(), width, is_real)
+                        };
                         if is_real {
                             val = Value::from_f64(val.to_f64());
                         }
                         val
                     } else if is_real {
                         Value::from_f64(0.0)
+                    } else if is_string_prop {
+                        Value::zero(0)
                     } else if is_named_type {
                         Value::zero(width)
                     } else {
@@ -1841,7 +2016,7 @@ fn elaborate_class_in_scope(
                     properties.insert(
                         decl.name.name.clone(),
                         Signal {
-                            is_const: false,
+                            is_const: p.qualifiers.contains(&ClassQualifier::Const),
                             name: decl.name.name.clone().into(),
                             width,
                             is_signed,
@@ -2169,6 +2344,11 @@ fn elaborate_class_in_scope(
             .as_ref()
             .map(|e| e.args.iter().map(param_value_to_arg_string).collect())
             .unwrap_or_default(),
+        extends_param_values: c
+            .extends
+            .as_ref()
+            .map(|e| e.args.clone())
+            .unwrap_or_default(),
         properties,
         property_types,
         property_order,
@@ -2253,6 +2433,7 @@ fn elaborate_class_in_scope(
         assoc_key_struct_props,
         static_assoc_key_struct_props,
         static_fixed_arrays,
+        static_nd_arrays,
         array_properties,
         param_sized_props,
         array_nd_properties,
@@ -2262,4 +2443,151 @@ fn elaborate_class_in_scope(
         prop_coll_shapes,
         array_prop_decl_dims,
     }
+}
+
+/// §6.18, §8.25, §8.25.1: a class property declared with a type named
+/// through a specialization (`box#(PX)::item_t prop;`) is as wide as that
+/// specialization's typedef. A class is elaborated as it is registered,
+/// with no table of the classes around it, so such a property took the
+/// table's `box::item_t` entry: the default specialization's width. Once
+/// every class is registered, each class (shared copies once) has every such
+/// property re-sized with the arguments read in the design's scope; a
+/// changed class replaces every entry that shared it. A class with type
+/// parameters, an associative, multi-dimensional or collection-of-collections
+/// property, and a property whose arguments name a parameter of its own
+/// class (its width depends on the object's specialization) keep their width.
+pub fn size_specialized_scope_properties(elab: &mut ElaboratedModule) {
+    let mut names: Vec<String> = elab.classes.keys().cloned().collect();
+    names.sort_unstable();
+    let mut done: HashMap<usize, Option<std::sync::Arc<ElaboratedClass>>> = HashMap::default();
+    for name in names {
+        let Some(cls) = elab.classes.get(&name).cloned() else {
+            continue;
+        };
+        let key = std::sync::Arc::as_ptr(&cls) as usize;
+        let resized = match done.get(&key) {
+            Some(r) => r.clone(),
+            None => {
+                let r = resize_specialized_scope_properties(&cls, elab).map(std::sync::Arc::new);
+                done.insert(key, r.clone());
+                r
+            }
+        };
+        if let Some(r) = resized {
+            elab.classes.insert(name, r);
+        }
+    }
+}
+
+/// [`size_specialized_scope_properties`] for one class: the class with its
+/// re-sized properties, or None when none changes.
+fn resize_specialized_scope_properties(
+    cls: &ElaboratedClass,
+    elab: &ElaboratedModule,
+) -> Option<ElaboratedClass> {
+    if !cls.type_param_names.is_empty() {
+        return None;
+    }
+    let own: HashSet<String> = cls.param_defaults.iter().map(|(p, _)| p.clone()).collect();
+    let mut out: Option<ElaboratedClass> = None;
+    for pname in &cls.property_order {
+        let Some(DataType::TypeReference {
+            name,
+            dimensions,
+            type_args,
+            ..
+        }) = cls.property_types.get(pname)
+        else {
+            continue;
+        };
+        if !type_args.is_empty()
+            || !name.scopes.iter().any(|s| !s.type_args.is_empty())
+            || cls.assoc_properties.contains_key(pname)
+            || cls.array_nd_properties.contains_key(pname)
+            || cls.array_of_coll_properties.contains_key(pname)
+            || cls.param_sized_props.contains_key(pname)
+            || name
+                .scopes
+                .iter()
+                .flat_map(|s| s.type_args.iter())
+                .any(|a| expr_names_any(a, &own))
+        {
+            continue;
+        }
+        let Some(sig) = cls.properties.get(pname) else {
+            continue;
+        };
+        let Some(w) = specialized_class_scope_width_in_design(name, elab).filter(|&w| w > 0) else {
+            continue;
+        };
+        // Packed dimensions written on the declaration (`box#(PX)::item_t
+        // [1:0] pair;`) multiply the element.
+        let mut total = u64::from(w);
+        let mut sized = true;
+        for d in dimensions {
+            let PackedDimension::Range { left, right, .. } = d else {
+                sized = false;
+                break;
+            };
+            let (Some(l), Some(r)) = (
+                const_eval_i64_with_params_env(left, Some(&elab.parameters)),
+                const_eval_i64_with_params_env(right, Some(&elab.parameters)),
+            ) else {
+                sized = false;
+                break;
+            };
+            total = total.saturating_mul(l.abs_diff(r).saturating_add(1));
+        }
+        let Some(w) = sized.then(|| u32::try_from(total).ok()).flatten() else {
+            continue;
+        };
+        // §7.2.1, §8.25: the declared type, written out with the
+        // specialization's values, so a member select lays the members out
+        // as the specialization does (the `box::item_t` entry is the default
+        // specialization's struct, whose ranges name `W`).
+        if let Some(dt) = cls.property_types.get(pname)
+            && let Some(st) = specialized_decl_type_in_design(dt, elab)
+            && packed_specialized_type(&st)
+        {
+            // Declared like an anonymous struct property: no type name
+            // leads back to the default specialization's table entry.
+            let c = out.get_or_insert_with(|| cls.clone());
+            c.property_types.insert(pname.clone(), st);
+            if let Some(s) = c.properties.get_mut(pname) {
+                s.type_name = None;
+            }
+        }
+        let array = cls.array_properties.get(pname).copied();
+        let queue = cls.queue_properties.get(pname).copied();
+        let elem = array.map(|a| a.2).or(queue.map(|q| q.0));
+        let same = match elem {
+            Some(ew) => ew == w,
+            None => sig.width == w,
+        };
+        if same {
+            continue;
+        }
+        let c = out.get_or_insert_with(|| cls.clone());
+        if let Some((lo, hi, _)) = array {
+            c.array_properties.insert(pname.clone(), (lo, hi, w));
+        }
+        if let Some((_, cap)) = queue {
+            c.queue_properties.insert(pname.clone(), (w, cap));
+        }
+        // The scalar's own storage (an array's or queue's carrier keeps the
+        // element width it was given, as at registration).
+        if let Some(s) = c.properties.get_mut(pname)
+            && (elem.is_none() || s.width == elem.unwrap_or(0))
+        {
+            let mut v = if s.value.has_xz() {
+                Value::new(w)
+            } else {
+                Value::zero(w)
+            };
+            v.is_signed = s.is_signed;
+            s.width = w;
+            s.value = v.into();
+        }
+    }
+    out
 }

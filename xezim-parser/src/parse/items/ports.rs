@@ -346,8 +346,21 @@ impl<'a> Parser<'a> {
                     (d.direction, d.data_type)
                 }
             };
-            if dir == PortDirection::Inout || direction.is_some_and(|d| d != dir) {
-                return Err("an inout or mixed-direction port expression".into());
+            if dir == PortDirection::Inout && items.iter().any(|item| match item {
+                ModuleItem::PortDeclaration(d) => d.declarators.iter()
+                    .any(|v| v.name.name == id.name && !v.dimensions.is_empty()),
+                ModuleItem::NetDeclaration(d) => d.declarators.iter()
+                    .any(|v| v.name.name == id.name && !v.dimensions.is_empty()),
+                ModuleItem::DataDeclaration(d) => d.declarators.iter()
+                    .any(|v| v.name.name == id.name && !v.dimensions.is_empty()),
+                _ => false,
+            }) {
+                return Err("a whole unpacked array in an inout port expression".into());
+            }
+            if direction.is_some_and(|d| d != dir)
+                || (dir == PortDirection::Inout && !matches!(e.kind, ExprKind::Ident(_)))
+            {
+                return Err("an inout select, inout concatenation, or mixed-direction port expression".into());
             }
             direction = Some(dir);
             let w = if *bit {
@@ -407,7 +420,9 @@ impl<'a> Parser<'a> {
             if completed {
                 continue;
             }
-            let is_var = net_type.is_none() && !matches!(data_type, DataType::Implicit { .. });
+            let is_var = direction != PortDirection::Inout
+                && net_type.is_none()
+                && !matches!(data_type, DataType::Implicit { .. });
             // In the port declaration's place, so later items see it.
             items.insert(
                 at + 1,
@@ -488,6 +503,12 @@ impl<'a> Parser<'a> {
                 span,
             }),
         );
+        // §23.2.2.1: a whole-net inout port and its internal net share drivers.
+        // Net aliasing also joins distinct external names bound to the same net.
+        if direction == PortDirection::Inout {
+            items.push(ModuleItem::AliasDecl(vec![port_ref, e.clone()]));
+            return Ok(());
+        }
         let (lhs, rhs) = match direction {
             PortDirection::Input => (e.clone(), port_ref),
             _ => (port_ref, e.clone()),
@@ -507,6 +528,10 @@ impl<'a> Parser<'a> {
         let start = self.current_span().start;
         let direction = self.parse_optional_direction();
         let net_type = self.parse_optional_net_type();
+        // §6.7.1: a net type keyword shall not be followed directly by `reg`.
+        if net_type.is_some() && self.at(TokenKind::KwReg) {
+            self.error("a net type keyword shall not be followed directly by 'reg' (IEEE 1800-2023 §6.7.1)");
+        }
         let var_kw = self.eat(TokenKind::KwVar).is_some();
         // LRM §25.9: `virtual <iface_t> [.<modport>] <name>` — module
         // port form. Mirror `parse_function_ports` so a child module
@@ -624,6 +649,16 @@ impl<'a> Parser<'a> {
             (Some(nt), Some(dt)) => Some(self.wreal_data_type(nt, dt, wreal_span)),
             (_, dt) => dt,
         };
+        if matches!(net_type, Some(NetType::Interconnect)) {
+            if var_kw {
+                self.error("'interconnect' port cannot specify 'var' (IEEE 1800-2023 §6.7.1)");
+            }
+            if let Some(dt) = &data_type
+                && !matches!(dt, DataType::Implicit { .. })
+            {
+                self.error("'interconnect' net shall not specify an explicit data type (IEEE 1800-2023 §6.7.1)");
+            }
+        }
         let mut dimensions = if data_type.is_some() {
             self.parse_unpacked_dimensions()
         } else {

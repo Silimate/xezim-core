@@ -264,6 +264,7 @@ impl Serialize for ElaboratedModule {
             class_type_args,
             interfaces,
             interface_param_defaults,
+            interface_param_default_exprs,
             checker_decls,
             property_decls,
             property_params,
@@ -276,6 +277,7 @@ impl Serialize for ElaboratedModule {
             nets,
             implicit_nets,
             interconnect_nets,
+            interconnect_elem_types,
             elab_diagnostics,
             instances,
             upward_scopes: _,
@@ -303,6 +305,7 @@ impl Serialize for ElaboratedModule {
             net_delays: _,
             const_decl_inits,
             forward_typedef_names,
+            forward_class_names,
             events,
             port_aliases,
             tri_select_pulls: _,
@@ -314,17 +317,19 @@ impl Serialize for ElaboratedModule {
             elided_port_leaves,
             alias_pairs,
             alias_groups,
+            selected_port_connections: _,
             alias_canon,
             net_port_merges,
-            source_texts: _,
+            source_texts,
             source_files,
             src_file_of_module,
             source_orig_lines,
-            source_line_maps: _,
+            source_line_maps,
+            default_automatic: _,
             adopted_libs,
         } = self;
 
-        let mut st = serializer.serialize_struct("ElaboratedModule", 122)?;
+        let mut st = serializer.serialize_struct("ElaboratedModule", 125)?;
         st.serialize_field("name", name)?;
         st.serialize_field("default_net_type", default_net_type)?;
         st.serialize_field("default_net_types", default_net_types)?;
@@ -448,6 +453,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("class_type_args", class_type_args)?;
         st.serialize_field("interfaces", interfaces)?;
         st.serialize_field("interface_param_defaults", interface_param_defaults)?;
+        st.serialize_field("interface_param_default_exprs", interface_param_default_exprs)?;
         st.serialize_field("checker_decls", checker_decls)?;
         st.serialize_field("property_decls", property_decls)?;
         st.serialize_field("property_params", property_params)?;
@@ -460,6 +466,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("nets", nets)?;
         st.serialize_field("implicit_nets", implicit_nets)?;
         st.serialize_field("interconnect_nets", interconnect_nets)?;
+        st.serialize_field("interconnect_elem_types", interconnect_elem_types)?;
         st.serialize_field("elab_diagnostics", elab_diagnostics)?;
         st.serialize_field("instances", instances)?;
         st.serialize_field("resolved_binds", resolved_binds)?;
@@ -476,6 +483,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("z_init_signals", z_init_signals)?;
         st.serialize_field("const_decl_inits", const_decl_inits)?;
         st.serialize_field("forward_typedef_names", forward_typedef_names)?;
+        st.serialize_field("forward_class_names", forward_class_names)?;
         st.serialize_field("events", events)?;
         st.serialize_field("port_aliases", port_aliases)?;
         st.serialize_field("interface_port_aliases", interface_port_aliases)?;
@@ -488,9 +496,11 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("alias_groups", alias_groups)?;
         st.serialize_field("alias_canon", alias_canon)?;
         st.serialize_field("net_port_merges", net_port_merges)?;
+        st.serialize_field("source_texts", source_texts)?;
         st.serialize_field("source_files", source_files)?;
         st.serialize_field("src_file_of_module", src_file_of_module)?;
         st.serialize_field("source_orig_lines", source_orig_lines)?;
+        st.serialize_field("source_line_maps", source_line_maps)?;
         st.serialize_field("adopted_libs", adopted_libs)?;
         st.end()
     }
