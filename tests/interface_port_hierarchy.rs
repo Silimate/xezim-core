@@ -175,6 +175,8 @@ module top; bus_if i(); m u(i); endmodule
         .expect("a struct formal named like the port");
     elab("task automatic t(input s_t b, output logic [3:0] o); o = b.field; endtask")
         .expect("a task formal named like the port");
+    elab("function logic [3:0] f; input s_t b; f = b.field; endfunction")
+        .expect("a non-ANSI formal named like the port");
     elab("function automatic logic [3:0] f(); s_t b; b = '0; return b.field; endfunction")
         .expect("a local named like the port");
     elab("logic [3:0] o; initial begin s_t b; b = '0; o = b.field; end")
