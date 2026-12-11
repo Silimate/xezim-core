@@ -448,6 +448,53 @@ thread_local! {
     /// True while `process_local_typedef` registers a typedef that the scope
     /// being elaborated declares itself.
     static LOCAL_TYPEDEF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// True while `process_class_body_typedef` registers a typedef that a
+    /// class body declares.
+    static CLASS_BODY_TYPEDEF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `process_typedef` for a typedef a class body declares. The arguments of a
+/// specialization written there are the class's own constants, which the
+/// design's table does not hold, so such a typedef keeps the class-scope
+/// sizing (`specialized_typedef_width` does not apply).
+pub(super) fn process_class_body_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {
+    let prev = CLASS_BODY_TYPEDEF.with(|c| c.replace(true));
+    process_typedef(td, elab);
+    CLASS_BODY_TYPEDEF.with(|c| c.set(prev));
+}
+
+/// §6.18, §8.25, §8.25.1: the width of a typedef at module, package or
+/// `$unit` scope whose type is named through a specialization (`typedef
+/// box#(PX)::item_t t9;`): that specialization's typedef, its arguments read
+/// in the design's scope, times packed dimensions written on the reference.
+/// The table's `box::item_t` entry is the default specialization's. None
+/// for any other type, and in a class body.
+fn specialized_typedef_width(dt: &DataType, elab: &ElaboratedModule) -> Option<u32> {
+    let DataType::TypeReference {
+        name,
+        dimensions,
+        type_args,
+        ..
+    } = dt
+    else {
+        return None;
+    };
+    if !type_args.is_empty()
+        || !name.scopes.iter().any(|s| !s.type_args.is_empty())
+        || CLASS_BODY_TYPEDEF.with(|c| c.get())
+    {
+        return None;
+    }
+    let mut total = u64::from(specialized_class_scope_width_in_design(name, elab)?);
+    for d in dimensions {
+        let PackedDimension::Range { left, right, .. } = d else {
+            return None;
+        };
+        let l = const_eval_i64_with_params_env(left, Some(&elab.parameters))?;
+        let r = const_eval_i64_with_params_env(right, Some(&elab.parameters))?;
+        total = total.saturating_mul(l.abs_diff(r).saturating_add(1));
+    }
+    u32::try_from(total).ok()
 }
 
 /// `process_typedef` for a typedef the elaborated scope declares itself. Its
@@ -809,6 +856,13 @@ pub fn drop_forward_class_placeholders(elab: &mut ElaboratedModule) {
 }
 
 pub fn process_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {
+    // §6.18/§8.26.4: a forward CLASS typedef (`typedef class Name;` /
+    // `typedef interface class Name;`) must resolve to a real class; track it
+    // so an unresolved one is diagnosed (the bare `typedef name;` promise is
+    // tracked separately in `forward_typedef_names`).
+    if matches!(td.data_type, DataType::Void(_)) && !td.forward {
+        elab.forward_class_names.insert(td.name.name.clone());
+    }
     // A later package may reuse a bare typedef name with scalar geometry.
     // Do not carry an earlier declaration's packed element stride into it.
     if !matches!(td.data_type, DataType::Void(_)) {
@@ -954,24 +1008,27 @@ pub fn process_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {
             .insert(td.name.name.clone(), members_ordered);
     } else {
         // Non-enum typedef: resolve width from the underlying type.
-        // `$bits(<signal>)` in the dims is prebound against the signal
-        // table first (and the REWRITTEN type is what gets recorded, so
-        // every later resolution agrees).
-        let bound_dt = prebind_type_dims(&td.data_type, elab);
+        // Resolve specialized class typedefs (`C#(W)::word_t`, `C#(T)::pair_t`)
+        // first so sibling class typedefs and type parameters become concrete,
+        // then prebind `$bits(<signal>)` and fold struct/packed dims.
+        let spec_res =
+            resolve_specialized_class_data_type(&td.data_type, &elab.parameters, elab);
+        let raw_dt: &DataType = spec_res.as_ref().map_or(&td.data_type, |r| &r.data_type);
+        let bound_dt = prebind_type_dims(raw_dt, elab);
         let bound_dt = size_struct_member_dims(
-            bound_dt.as_ref().unwrap_or(&td.data_type),
+            bound_dt.as_ref().unwrap_or(raw_dt),
             &elab.parameters,
             &elab.typedef_types,
             true,
         )
         .or(bound_dt);
         let bound_dt = fold_packed_dims_with(
-            bound_dt.as_ref().unwrap_or(&td.data_type),
+            bound_dt.as_ref().unwrap_or(raw_dt),
             &elab.parameters,
             &|_, _| true,
         )
         .or(bound_dt);
-        let eff_dt: &DataType = bound_dt.as_ref().unwrap_or(&td.data_type);
+        let eff_dt: &DataType = bound_dt.as_ref().unwrap_or(raw_dt);
         // A `typedef class foo_pool;` is parsed as a Void placeholder with
         // `forward:false` (a forward CLASS declaration — §6.18). When the same
         // name is later/more-specifically defined as a REAL typedef alias to a
@@ -986,7 +1043,18 @@ pub fn process_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {
         {
             // preserve the resolved typedef — placeholder Void, no override
         } else {
-            let w = resolve_type_width(eff_dt, Some(&elab.parameters), Some(&elab.typedefs));
+            let w = specialized_typedef_width(eff_dt, elab).unwrap_or_else(|| {
+                resolve_type_width(eff_dt, Some(&elab.parameters), Some(&elab.typedefs))
+            });
+            // §7.2.1, §8.25: a packed struct named through a specialization
+            // is recorded as the struct that specialization defines, so a
+            // member select through the typedef lays the members out as it
+            // does (the `box::item_t` entry is the default specialization's).
+            let spec_dt = (!CLASS_BODY_TYPEDEF.with(|c| c.get()))
+                .then(|| specialized_decl_type_in_design(eff_dt, elab))
+                .flatten()
+                .filter(packed_specialized_type);
+            let eff_dt: &DataType = spec_dt.as_ref().unwrap_or(eff_dt);
             typedefs_insert_traced(
                 &mut elab.typedefs,
                 "insert:process_typedef",
@@ -1003,7 +1071,7 @@ pub fn process_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {
             // the port width-mismatch diagnostic can name the underflowed
             // parameter (`[P:0]` collapses to `[0:0]` in `typedef_types`).
             let mut range_ids: HashMap<String, Vec<String>> = HashMap::default();
-            if let DataType::Struct(su) = &td.data_type {
+            if let DataType::Struct(su) = raw_dt {
                 for m in &su.members {
                     let mut ids: Vec<String> = Vec::new();
                     if let DataType::IntegerVector { dimensions, .. } = &m.data_type {
@@ -1034,15 +1102,23 @@ pub fn process_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {
     // `typedef A C [2];`) carries the base's unpacked dimensions after its
     // own, and its element type is the base's element type. Recording only
     // the alias's own dimensions made `B v;` a scalar of the element width.
-    let base_dims = match &td.data_type {
-        DataType::TypeReference {
-            name, dimensions, ..
-        } if dimensions.is_empty() && name.qualified() != td.name.name => {
-            lookup_scoped_type(name, &elab.typedef_unpacked_dims)
-                .cloned()
-                .map(|d| (d, lookup_scoped_type(name, &elab.typedef_types).cloned()))
+    let spec_udims =
+        resolve_specialized_class_data_type(&td.data_type, &elab.parameters, elab)
+            .map(|r| r.unpacked_dims)
+            .filter(|d| !d.is_empty());
+    let base_dims = if let Some(sd) = spec_udims {
+        Some((sd, None))
+    } else {
+        match &td.data_type {
+            DataType::TypeReference {
+                name, dimensions, ..
+            } if dimensions.is_empty() && name.qualified() != td.name.name => {
+                lookup_scoped_type(name, &elab.typedef_unpacked_dims)
+                    .cloned()
+                    .map(|d| (d, lookup_scoped_type(name, &elab.typedef_types).cloned()))
+            }
+            _ => None,
         }
-        _ => None,
     };
     if let Some((bd, elem)) = base_dims {
         let mut dims = fold_unpacked_dims(&td.dimensions, &elab.parameters, &elab.typedef_types);
@@ -1071,5 +1147,44 @@ pub fn process_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {
     // Refresh the thread-local typedef snapshot so any subsequent
     // const-eval `$bits(typedef_name)` call sees this typedef (M2).
     type_trace_tls_refresh("process_typedef", &elab.typedefs);
+    sync_typedefs_tls(&elab.typedefs);
+}
+
+/// Register an interface-based typedef (`typedef p.data_t my_t;` or
+/// `typedef p[0].data_t my_t;`) without polluting the caller's parameter table
+/// with enumerator constants from the interface body (§6.18).
+pub(super) fn register_resolved_interface_typedef(
+    td: &TypedefDeclaration,
+    res: interface_ports::ResolvedInterfaceTypedef,
+    elab: &mut ElaboratedModule,
+) {
+    elab.forward_typedef_names.remove(&td.name.name);
+    typedefs_insert_traced(
+        &mut elab.typedefs,
+        "insert:interface_typedef",
+        td.name.name.clone(),
+        res.width,
+    );
+    if let Some(ew) = res.elem_width {
+        elab.typedef_elem_widths.insert(td.name.name.clone(), ew);
+    }
+    elab.typedef_types
+        .insert(td.name.name.clone(), res.data_type.clone());
+    if !res.unpacked_dims.is_empty() {
+        elab.typedef_unpacked_dims
+            .insert(td.name.name.clone(), res.unpacked_dims.clone());
+    } else {
+        elab.typedef_unpacked_dims.remove(&td.name.name);
+    }
+    if !res.enum_members.is_empty() {
+        let ordered: Vec<(String, u64)> = res
+            .enum_members
+            .iter()
+            .map(|(nm, val, _)| (nm.clone(), *val))
+            .collect();
+        elab.enum_members.insert(td.name.name.clone(), ordered);
+    }
+    tls_register_typedef_shape(&td.name.name, &res.data_type, &res.unpacked_dims);
+    type_trace_tls_refresh("interface_typedef", &elab.typedefs);
     sync_typedefs_tls(&elab.typedefs);
 }

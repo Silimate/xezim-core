@@ -488,6 +488,15 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                         .or_else(|| atom_keyword_width(n))
                         .unwrap_or(0)
                 }
+                // §20.6.2, §8.25: `$bits(cls#(args)::td)` — see the matching
+                // arm in `const_eval_i64_with_params`.
+                ExprKind::MemberAccess { expr: base, member }
+                    if matches!(base.kind, ExprKind::Specialization { .. }) =>
+                {
+                    class_spec_typedef_bits(base, &member.name, Some(params))
+                        .and_then(|b| u32::try_from(b).ok())
+                        .unwrap_or(0)
+                }
                 // §7.2.2: `a[i].field.subfield` — the base is not a bare ident.
                 ExprKind::MemberAccess { expr: base, member }
                     if !matches!(base.kind, ExprKind::Ident(_)) =>
@@ -790,8 +799,10 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 // §6.24.1: an integral target is the operand's context width.
                 let integral = matches!(
                     dt.as_ref(),
-                    DataType::IntegerAtom { .. } | DataType::IntegerVector { .. } | DataType::Enum(_)
-                );
+                    DataType::IntegerAtom { .. }
+                        | DataType::IntegerVector { .. }
+                        | DataType::Enum(_)
+                ) || matches!(dt.as_ref(), DataType::Struct(s) if s.packed);
                 let v = if integral {
                     eval_const_expr_val_with_ctx(&args[1], params, Some(w), types)
                 } else {

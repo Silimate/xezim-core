@@ -156,7 +156,7 @@ fn inline_instantiations_inner(
                 register_class_scoped_typedef_aliases(c, None, elab);
                 let cls = elaborate_class_with_params(c, Some(&elab.parameters));
                 elab.classes.insert(name.clone(), std::sync::Arc::new(cls));
-                register_nested_classes(c, name, elab);
+                register_nested_classes(c, name, elab)?;
             }
             Definition::Covergroup(cg) => {
                 elab.covergroups.insert(name.clone(), (*cg).clone());
@@ -360,7 +360,7 @@ fn inline_instantiations_inner(
                             // Arcs, so a class-heavy package tree is not
                             // elaborated once per outer spelling (previously
                             // it was done twice, doubling every inner class).
-                            for key in register_nested_classes(c, &c.name.name, elab) {
+                            for key in register_nested_classes(c, &c.name.name, elab)? {
                                 let qualified = format!("{}::{}", name, key);
                                 if let Some(existing) = elab.classes.get(&key) {
                                     let arc = existing.clone();
@@ -473,6 +473,18 @@ fn inline_instantiations_inner(
                         // it at time 0 (enum members are already in scope, having
                         // been processed from this same package's typedefs).
                         crate::ast::decl::PackageItem::Data(dd) => {
+                            // §7.2.1, §8.25, §26.3: a package variable of a packed type
+                            // named through a class specialization (`pbox#(P)::item_t pv;`)
+                            // is declared as the type that specialization defines, its
+                            // arguments read in the package.
+                            let dd_spec;
+                            let dd = match specialized_pkg_data_decl(dd, name, elab) {
+                                Some(d) => {
+                                    dd_spec = d;
+                                    &dd_spec
+                                }
+                                None => dd,
+                            };
                             // §26.2: a package net is registered as a net, so a
                             // supply net reads its constant and a wired net
                             // resolves its drivers (#610). The bare name is the
@@ -952,15 +964,10 @@ fn inline_instantiations_inner(
                                     elab.var_decl_types
                                         .entry(decl.name.name.clone())
                                         .or_insert_with(|| dd.data_type.clone());
-                                    // §6.16: a package `string` variable reads
-                                    // as text, like a module-scope one.
-                                    if matches!(
-                                        &dd.data_type,
-                                        DataType::Simple {
-                                            kind: SimpleType::String,
-                                            ..
-                                        }
-                                    ) {
+                                    // §6.16, §6.18 (#1826): a package `string`
+                                    // (or typedef-of-string) variable reads as
+                                    // text, like a module-scope one.
+                                    if is_type_string_resolved(&dd.data_type, &elab.typedef_types) {
                                         elab.string_signals.insert(decl.name.name.clone());
                                     }
                                     let qualified = format!("{}::{}", name, decl.name.name);

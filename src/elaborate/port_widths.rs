@@ -40,6 +40,10 @@ pub(super) fn port_conn_width(e: &Expression, elab: &ElaboratedModule) -> Option
             // A bit-select of a packed vector is 1 bit; an element-select of
             // an unpacked array or multi-dim packed vector is the ELEMENT
             // width. Skip (None) when the base isn't resolvable.
+            // silimate: a bit of a concatenation or replication (§11.4.12)
+            if let EK::Concatenation(_) | EK::Replication { .. } = &base.kind {
+                return Some(1);
+            }
             if let EK::Ident(h) = &base.kind {
                 let name = h
                     .path
