@@ -1181,6 +1181,23 @@ pub(super) fn ai_typedef_unpacked_dims(
     (!out.is_empty()).then_some(out)
 }
 
+// silimate: a declarator's own unpacked dims come first, then its typedef's (§7.4.2)
+pub(super) fn ai_decl_unpacked_dims(
+    dims: &[UnpackedDimension],
+    dt: Option<&DataType>,
+    params: &HashMap<String, Value>,
+) -> Option<Vec<(i64, i64)>> {
+    let typed = dt
+        .and_then(|dt| ai_typedef_unpacked_dims(dt, params))
+        .unwrap_or_default();
+    if dims.is_empty() {
+        return (!typed.is_empty()).then_some(typed);
+    }
+    let mut own = declared_unpacked_dims(dims, params)?;
+    own.extend(typed);
+    Some(own)
+}
+
 /// §23.2: a non-ANSI port list declares its ports' types in the body. The
 /// body's port declarations by declarator name: the declared data type and
 /// the declarator's own unpacked dimensions.
@@ -1254,15 +1271,11 @@ pub(super) fn ai_module_port_shapes(
     match def.ports() {
         PortList::Ansi(ps) => ps
             .iter()
-            .map(|p| match declared_unpacked_dims(&p.dimensions, params) {
-                Some(shape) => shape,
-                // §7.4.2: the formal's unpacked dimensions may live in the
-                // typedef it is declared with (`input un_row_t p;`).
-                None => p
-                    .data_type
-                    .as_ref()
-                    .and_then(|dt| ai_typedef_unpacked_dims(dt, params))
-                    .unwrap_or_default(),
+            // §7.4.2: the formal's unpacked dimensions may live in the
+            // typedef it is declared with (`input un_row_t p;`).
+            .map(|p| {
+                ai_decl_unpacked_dims(&p.dimensions, p.data_type.as_ref(), params)
+                    .unwrap_or_default()
             })
             .collect(),
         // §23.2: the shapes come from the body's port declarations.
@@ -1271,9 +1284,9 @@ pub(super) fn ai_module_port_shapes(
             names
                 .iter()
                 .map(|n| match by_name.get(n.name.as_str()) {
-                    Some((dt, dims)) => declared_unpacked_dims(dims, params)
-                        .or_else(|| ai_typedef_unpacked_dims(dt, params))
-                        .unwrap_or_default(),
+                    Some((dt, dims)) => {
+                        ai_decl_unpacked_dims(dims, Some(dt), params).unwrap_or_default()
+                    }
                     None => Vec::new(),
                 })
                 .collect()
@@ -1370,9 +1383,7 @@ pub(super) fn ai_scan_unpacked_shapes(
     ) {
         // §7.4.2: the unpacked dimensions may live in the typedef the
         // declaration spells (`un_arr_t a;`) rather than in the declarator.
-        let Some(shape) =
-            declared_unpacked_dims(dims, params).or_else(|| ai_typedef_unpacked_dims(dt, params))
-        else {
+        let Some(shape) = ai_decl_unpacked_dims(dims, Some(dt), params) else {
             return;
         };
         if !shape.is_empty() {
