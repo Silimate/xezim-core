@@ -669,7 +669,7 @@ pub(super) fn validate_modport_writes_at_ast(
         out
     }
 
-    // silimate: a subroutine's formals and a block's locals hide a
+    // A subroutine's formals and a block's locals hide a
     // same-named interface port (§23.9), so `b.field` of a struct `b` is no
     // modport member access. `None` when nothing is hidden.
     fn unshadowed(

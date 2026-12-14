@@ -1696,7 +1696,18 @@ pub fn elaborate_module_with_defs(
     // `extends` when their constraints are validated.
     let local_defs = defs_with_local_classes(module.items(), all_defs);
     let cls_defs = local_defs.as_ref().or(all_defs);
-    for (item_index, item) in module.items().iter().enumerate() {
+    // §6.20.1, §9.3: a parameter declared in a procedural body sizes the
+    // locals after it only through the dimension fold; the run-time sizing
+    // sees the module's parameters, not the block's, and left such a local
+    // of the top module 1 bit wide.
+    let folded_items: Option<Vec<ModuleItem>> =
+        items_declare_stmt_params(module.items()).then(|| {
+            let mut items = module.items().to_vec();
+            literalize_stmt_decl_dims(&mut items, &elab.parameters);
+            items
+        });
+    let body_items: &[ModuleItem] = folded_items.as_deref().unwrap_or(module.items());
+    for (item_index, item) in body_items.iter().enumerate() {
         if item_index + 4096 >= module.items().len() && crate::oom_trace::enabled() {
             crate::oom_trace::checkpoint("elaborate.last_item", &[
                 ("item_index", item_index), ("signals", elab.signals.len()),
@@ -4246,7 +4257,15 @@ pub fn elaborate_module_with_defs(
                         let td_dims = if assign.dimensions.is_empty() {
                             typedef_array_dims(data_type, &elab)
                         } else {
-                            None
+                            // §7.4.5: declarator dimensions come before the
+                            // typedef's, so `localparam row_t LPK[2]` (row_t =
+                            // `int[2]`) is a `[2][2]` unpacked array, not a
+                            // flattened `[2]` of `row_t`.
+                            typedef_array_dims(data_type, &elab).map(|td| {
+                                let mut d = assign.dimensions.clone();
+                                d.extend(td);
+                                d
+                            })
                         };
                         if !assign.dimensions.is_empty() || td_dims.is_some() {
                             let dims = td_dims.as_deref().unwrap_or(&assign.dimensions);
@@ -4777,20 +4796,135 @@ pub fn elaborate_module_with_defs(
                 }
             }
             ModuleItem::AliasDecl(terms) => {
-                // §10.11: resolve each term to a flat name; widths must
-                // agree. The whole statement names ONE physical net, so it
-                // is recorded as a GROUP (see `alias_groups`).
-                let Ok(names) = alias_term_names(terms) else {
+                // §10.11: `alias net_lvalue = net_lvalue { = net_lvalue };`
+                // needs at least TWO operands, each resolved to a flat net
+                // name; widths must agree. The whole statement names ONE
+                // physical net, so it is recorded as a GROUP.
+                if terms.len() < 2 {
                     return Err(
-                        "alias operands must be plain nets (IEEE 1800-2017 \u{00a7}10.11)"
+                        "an alias statement requires at least two net operands (IEEE 1800-2017 \u{00a7}10.11)"
                             .to_string(),
                     );
+                }
+                let Ok(names) = alias_term_names(terms) else {
+                    // §10.11 `constant_select` / ``{ }`` concat operand: a
+                    // bit-overlay alias. Every term must be a same-width,
+                    // distinct-base slice group; the reference simulators
+                    // accept these (byte_swap / byte_rip in §10.11), so a
+                    // valid statement is recorded as a slice group, and only
+                    // an unsupported term is rejected as "not a plain net".
+                    let mut groups_slices: Vec<Vec<(String, i64, u64)>> =
+                        Vec::with_capacity(terms.len());
+                    for t in terms {
+                        match alias_term_slices(&elab, t) {
+                            Ok(sl) => groups_slices.push(sl),
+                            Err(()) => {
+                                return Err(
+                                    "alias operands must be plain nets (IEEE 1800-2017 \u{00a7}10.11)"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    // §10.11: every operand overlays the same bits, so the
+                    // total width must agree. A bare net's width is its whole
+                    // width; a slice's is the slice width.
+                    if groups_slices.len() < 2 {
+                        return Err(
+                            "an alias statement requires at least two net operands (IEEE 1800-2017 \u{00a7}10.11)"
+                                .to_string(),
+                        );
+                    }
+                    let w0: u64 = groups_slices[0].iter().map(|s| s.2).sum();
+                    for g in &groups_slices[1..] {
+                        let w: u64 = g.iter().map(|s| s.2).sum();
+                        if w != w0 {
+                            return Err(format!(
+                                "alias operands must have identical widths (one has {} bits, another {} bits) — IEEE 1800-2017 \u{00a7}10.11",
+                                w0, w
+                            ));
+                        }
+                    }
+                    // §10.11: only NETS may be aliased — a variable operand
+                    // is illegal; a base that is already a declared variable
+                    // (in `signals`) but not a net is rejected.
+                    for g in &groups_slices {
+                        for (n, _, _) in g {
+                            if elab.signals.contains_key(n.as_str())
+                                && !elab.nets.contains(n.as_str())
+                            {
+                                return Err(format!(
+                                    "'{}' is not allowed in an alias statement (only nets may be aliased) — IEEE 1800-2017 \u{00a7}10.11",
+                                    n
+                                ));
+                            }
+                        }
+                    }
+                    // §10.11: aliasing a net to itself is illegal. A base
+                    // net that appears in TWO different operands makes the
+                    // net a member of itself (the reference rejects
+                    // `alias a[1:0] = a[3:2]`). A base repeated within ONE
+                    // operand (a concat like ``{a[1:0], a[3:2]}``) is fine.
+                    let mut base_ops: std::collections::HashMap<String, usize> =
+                        std::collections::HashMap::new();
+                    for g in &groups_slices {
+                        let mut seen_this_op: std::collections::HashSet<&str> =
+                            std::collections::HashSet::new();
+                        for (n, _, _) in g {
+                            if seen_this_op.insert(n.as_str()) {
+                                *base_ops.entry(n.clone()).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    if let Some((self_net, _)) = base_ops.iter().find(|(_, c)| **c > 1) {
+                        return Err(format!(
+                            "aliasing a net to itself is not allowed ('{}') — IEEE 1800-2017 \u{00a7}10.11",
+                            self_net
+                        ));
+                    }
+                    // The overlay's canonical home: the first operand's first
+                    // slice (its lowest-address byte of the overlay). Base
+                    // nets stay in their own slices; the runtime overlays.
+                    let canon = (
+                        groups_slices[0][0].0.clone(),
+                        groups_slices[0][0].1,
+                    );
+                    elab.alias_slice_groups.push(AliasSliceGroup {
+                        operands: groups_slices,
+                        canon,
+                    });
+                    continue;
                 };
                 if names.len() != terms.len() {
                     return Err(
                         "alias operands must be plain nets (IEEE 1800-2017 \u{00a7}10.11)"
                             .to_string(),
                     );
+                }
+                // §10.11: an aliasing statement may not name an individual
+                // signal to itself, nor repeat an operand — each operand must
+                // be a distinct net (the reference simulators reject a
+                // self-alias `alias a = a`).
+                if let Some(dupe) = names.iter().find(|n| {
+                    names.iter().filter(|m| m == n).count() > 1
+                }) {
+                    return Err(format!(
+                        "aliasing a net to itself is not allowed ('{}') — IEEE 1800-2017 \u{00a7}10.11",
+                        dupe
+                    ));
+                }
+                // §10.11: only NETS may be aliased — a variable (or any
+                // non-net) operand is illegal. An unpublished operand is
+                // still an implicit net candidate (see create_implicit_nets),
+                // so only a name that is already a declared VALUE (in
+                // `signals`) but not a NET is rejected here.
+                if let Some(v) = names.iter().find(|n| {
+                    elab.signals.contains_key(n.as_str()) && !elab.nets.contains(n.as_str())
+                }) {
+                    return Err(format!(
+                        "'{}' is not allowed in an alias statement (only nets may be aliased) — IEEE 1800-2017 \u{00a7}10.11",
+                        v
+                    ));
                 }
                 let w0 = names
                     .first()
@@ -4811,6 +4945,36 @@ pub fn elaborate_module_with_defs(
                 let (delay, delay_fall, delay_off, delay_exprs) = cont_assign_delays(
                     [ca.delay.as_deref(), ca.delay_fall.as_deref(), ca.delay_off.as_deref()], &elab.parameters);
                 for (lhs, rhs) in &ca.assignments {
+                    // §10.3.3: a user-defined nettype allows at most a single
+                    // delay value; two or three delays on such a target is
+                    // illegal. (A variable continuous assignment §10.3.2 takes
+                    // a single `delay_control`, but the reference simulators
+                    // accept the extra values and use them, so only the nettype
+                    // case is rejected.)
+                    if (delay_fall.is_some() || delay_off.is_some())
+                        && let Some(n) = ident_flat_name(lhs)
+                        && is_net_name(&elab, &n)
+                        && let Some(t) = elab.signals.get(&n).and_then(|s| s.type_name.as_deref())
+                        && elab.nettype_resolvers.contains_key(t)
+                    {
+                        return Err(format!(
+                            "a continuous assignment to a user-defined nettype '{}' permits at most one delay value (IEEE 1800-2023 \u{00a7}10.3.3)",
+                            t
+                        ));
+                    }
+                    // §10.3.4/Syntax 10-1: a drive strength is a net
+                    // property; a continuous assignment to a variable cannot
+                    // carry one (the reference simulators reject it).
+                    if ca.strength.is_some()
+                        && let Some(n) = ident_flat_name(lhs)
+                        && elab.signals.contains_key(&n)
+                        && !is_net_name(&elab, &n)
+                    {
+                        return Err(format!(
+                            "drive strength is not allowed on a continuous assignment to the variable '{}' (IEEE 1800-2023 \u{00a7}10.3.4)",
+                            n
+                        ));
+                    }
                     // §10.3.1 / §21.2.1.5: record the drive strength pair on
                     // the target net so `%v` can report it (e.g. "Pu0").
                     if let Some(s) = &ca.strength {
@@ -5337,10 +5501,10 @@ pub fn elaborate_module_with_defs(
         out
     };
     for ib in &elab.initial_blocks {
-        validate_stmt_idents(&ib.stmt, &elab, &mut block_labels.clone())?;
+        validate_stmt_idents(&ib.stmt, &elab, &mut block_labels.clone(), &mut HashSet::default())?;
     }
     for ab in &elab.always_blocks {
-        validate_stmt_idents(&ab.stmt, &elab, &mut block_labels.clone())?;
+        validate_stmt_idents(&ab.stmt, &elab, &mut block_labels.clone(), &mut HashSet::default())?;
     }
     for ca in &elab.continuous_assigns {
         validate_expr_idents(&ca.lhs_expr(), &elab, &HashSet::default())?;
@@ -5581,6 +5745,28 @@ pub fn elaborate_module_with_defs(
         let initials = std::mem::take(&mut elab.initial_blocks);
         elab.program_initial_blocks.extend(initials);
     }
+
+    // §3.12.1: mark the bare function/task keys whose table entry is the
+    // injected `$unit` copy — every copy shares the compilation-unit
+    // declaration's span, which a module declaring the same name itself
+    // does not. `%m` inside one then renders at unit scope (`ufn`), under
+    // no instance, instead of relative to the caller's.
+    elab.unit_subr_scope = UNIT_FUNCTION_SITES.with(|sites| {
+        let sites = sites.borrow();
+        let mut out = HashMap::default();
+        for (name, start, end) in sites.iter() {
+            let span = crate::ast::Span::new(*start, *end);
+            let entry = elab
+                .functions
+                .get(name)
+                .map(|f| f.span)
+                .or_else(|| elab.tasks.get(name).map(|t| t.span));
+            if entry == Some(span) {
+                out.insert(name.clone(), span);
+            }
+        }
+        out
+    });
 
     check_packed_widths()?;
     Ok(elab)
