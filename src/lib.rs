@@ -134,7 +134,8 @@ pub use sv_parser::{self, ParseResult, ast, diagnostics, lexer, parse, preproces
 pub use value::Value;
 
 /// Magic bytes identifying a xezim compiled artifact.
-/// Version byte: \x20 = \x1f + ContinuousAssignment.origin (source span
+/// Version byte: \x21 = \x20 + ElaboratedModule.alias_slice_groups
+/// (§10.11 bit-overlay select/concat aliases, item 10); \x20 = \x1f + ContinuousAssignment.origin (source span
 /// and scope of an `assign` or net declaration assignment, for code
 /// coverage); \x1f = \x1e + PackageItem::Covergroup (package and
 /// file-scope covergroups, §19.3), CoverBin.array_size, TransStep transitions,
@@ -401,12 +402,19 @@ pub use value::Value;
 ///         v0x86: constant-function calls under a select, member selects of a call, nested
 ///         struct-member reads and writes in a constant function, and a part-select of a
 ///         parameter bounding a dimension fold at elaboration (§7.2.1, §11.5.1, §13.4.3, #341).
-///         v0x87: instance-array port actuals split per element through typedef'd packed and
+///         v0x87: ElaboratedModule.net_types — the declared §6.6.2 built-in net type of every
+///         net, added to enforce the §10.11 net-alias type-compatibility rule.
+///         v0x88: instance-array port actuals split per element through typedef'd packed and
 ///         unpacked shapes, and non-ANSI port lists take their declared widths (§7.4, §23.2.2.1,
 ///         §23.3.2, §23.3.3.5, #1940).
-///         v0x88: downstream wildcard-import relaxation and unconnected-interface-port checks
-///         (downstream's earlier `\x7c` and `\x87`) with upstream through `\x87` (§25.3, §26.3).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x88";
+///         v0x89: procedural block parameter dimensions, checker event actuals,
+///         first_match items, unpacked struct imports and non-ANSI output initializers.
+///         v0x8a: generated local dimensions and patterns, constant-function array returns,
+///         and instance arrays with dimensions inherited from a typedef.
+///         v0x8b: downstream wildcard-import relaxation and unconnected-interface-port checks
+///         (downstream's earlier `\x7c`, `\x87` and `\x88`) with upstream through `\x8a`
+///         (§25.3, §26.3).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8b";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -3059,11 +3067,18 @@ fn parse_and_elaborate(
     }
 
     // §13.4.3/§6.24.1: constant folding distinguishes a retained `$unit`
-    // function from a function the module declares itself.
+    // function from a function the module declares itself. §3.12.1: the
+    // same sites mark the bare table entries that are `$unit` copies (of
+    // functions AND tasks), for `%m` scope resolution.
     elaborate::set_unit_function_sites(
         top_level_functions
             .iter()
             .map(|f| (f.name.name.name.clone(), f.span.start, f.span.end))
+            .chain(
+                top_level_tasks
+                    .iter()
+                    .map(|t| (t.name.name.name.clone(), t.span.start, t.span.end)),
+            )
             .collect(),
     );
 
@@ -4658,7 +4673,11 @@ fn parse_and_elaborate(
     // The unification renames the group's members onto one name, so their
     // drivers resolve together and every read of any of them sees the
     // resolved value.
-    elaborate::unify_alias_nets(&mut elab);
+    elaborate::unify_alias_nets(&mut elab)?;
+    // §10.11 bit-overlay aliases (constant_select / concat members): partition
+    // participating nets into cells, reassemble them and retarget their
+    // drivers so aliased bits share one wire.
+    elaborate::apply_alias_overlays(&mut elab);
     // §6.6.1: a net with several continuous drivers resolves them all.
     elaborate::resolve_multi_driver_nets(&mut elab);
     elab_phase("net delays and multi-driver nets", &mut phase_t);

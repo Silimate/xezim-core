@@ -1181,7 +1181,9 @@ pub(super) fn ai_typedef_unpacked_dims(
     (!out.is_empty()).then_some(out)
 }
 
-// silimate: a declarator's own unpacked dims come first, then its typedef's (§7.4.2)
+/// §7.4.2: a declarator's own unpacked dimensions, outermost first, then
+/// those of the typedef it is declared with (`row_t bus [0:1]`). None when
+/// one of its own dimensions does not resolve.
 pub(super) fn ai_decl_unpacked_dims(
     dims: &[UnpackedDimension],
     dt: Option<&DataType>,

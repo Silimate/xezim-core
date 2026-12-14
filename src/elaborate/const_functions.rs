@@ -397,11 +397,24 @@ fn const_fn_array_shape(
     let mut nd: Vec<Vec<i64>> = Vec::with_capacity(dims.len());
     let mut total: usize = 1;
     for d in &dims {
-        let crate::ast::types::UnpackedDimension::Range { left, right, .. } = d else {
-            return None;
+        // §7.4.2: `[N]` is shorthand for `[0:N-1]`. Without this arm a
+        // size-form dimension returned None here, the function fell back to
+        // the scalar return path, and every element of the folded array was
+        // truncated to one bit (`typedef logic [31:0] t [N]`).
+        let (l, r) = match d {
+            crate::ast::types::UnpackedDimension::Range { left, right, .. } => (
+                const_eval_i64_with_params_env(left, Some(geom))?,
+                const_eval_i64_with_params_env(right, Some(geom))?,
+            ),
+            crate::ast::types::UnpackedDimension::Expression { expr, .. } => {
+                let n = const_eval_i64_with_params_env(expr, Some(geom))?;
+                if n <= 0 {
+                    return None;
+                }
+                (0, n - 1)
+            }
+            _ => return None,
         };
-        let l = const_eval_i64_with_params_env(left, Some(geom))?;
-        let r = const_eval_i64_with_params_env(right, Some(geom))?;
         let count = (l - r).abs() + 1;
         total = total.checked_mul(count as usize)?;
         if total > 65536 {
@@ -454,7 +467,8 @@ fn const_fn_array_key(name: &str, t: &[i64]) -> String {
 
 /// §13.4.1: a const function's result — a scalar Value, or the elements of a
 /// typedef'd unpacked-array return in assignment-pattern order (left bound
-/// first), folded to literal expressions.
+/// first), folded to literal expressions: one item per index of the
+/// outermost dimension, each a row pattern when there are more dimensions.
 pub(super) enum ConstFnResult {
     Scalar(Value),
     Array(Vec<Expression>),
@@ -1636,6 +1650,22 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             let v = locals.get(&const_fn_array_key(&fname, t))?;
             items.push(const_value_literal(v, fd.name.span)?);
         }
+        // §10.9.1: a pattern for a multi-dimensional array nests one pattern
+        // level per unpacked dimension, so group the elements into rows from
+        // the innermost dimension out.
+        for dim in nd[1..].iter().rev() {
+            items = items
+                .chunks(dim.len().max(1))
+                .map(|row| {
+                    Expression::new(
+                        ExprKind::AssignmentPattern(
+                            row.iter().cloned().map(AssignmentPatternItem::Ordered).collect(),
+                        ),
+                        fd.name.span,
+                    )
+                })
+                .collect();
+        }
         return Some(ConstFnResult::Array(items));
     }
     let v = locals.remove(&fname)?;
@@ -1839,9 +1869,12 @@ thread_local! {
     /// Set while a `$unit` constant function called from inside an instance
     /// is folded: its bare cast targets resolve in `CONST_FN_UNIT_TYPES`.
     pub(super) static CONST_FN_IN_UNIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// (name, span start, span end) of each `$unit` function. They are
-    /// injected into every module's items, where they look like the
-    /// module's own; see `set_unit_function_sites`.
+    /// (name, span start, span end) of each `$unit` function or task. They
+    /// are injected into every module's items, where they look like the
+    /// module's own; see `set_unit_function_sites`. Besides constant
+    /// folding, the end-of-elaboration pass marks the bare entries that
+    /// are these copies (`ElaboratedModule::unit_subr_scope`), so `%m`
+    /// inside one renders at unit scope.
     pub(super) static UNIT_FUNCTION_SITES: std::cell::RefCell<HashSet<(String, u32, u32)>> =
         std::cell::RefCell::new(HashSet::default());
     /// The `$unit` typedefs' declared types, taken once they are all
@@ -1919,9 +1952,9 @@ fn const_fn_local_typedef(name: &str, elab: &ElaboratedModule) -> Option<DataTyp
     })
 }
 
-/// Record the `$unit` functions of the design being elaborated (name and
-/// declaration span), so an injected copy in a module is not taken for a
-/// function the module declares itself.
+/// Record the `$unit` functions and tasks of the design being elaborated
+/// (name and declaration span), so an injected copy in a module is not
+/// taken for a subroutine the module declares itself.
 pub(crate) fn set_unit_function_sites(sites: HashSet<(String, u32, u32)>) {
     UNIT_FUNCTION_SITES.with(|c| *c.borrow_mut() = sites);
 }
