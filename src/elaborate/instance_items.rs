@@ -1898,7 +1898,12 @@ pub(super) fn inline_instantiation_items(
                     }
                 });
                 // Its own functions, not the `$unit` ones injected into it.
-                let local_funcs: HashSet<String> = UNIT_FUNCTION_SITES.with(|u| {
+                // The bodies go with the names: `elab.functions` is keyed by
+                // the bare name design-wide and keeps the FIRST registration,
+                // so a call to a helper the instance declares itself
+                // (`calcBaseAddrs`) otherwise folded through another module's
+                // same-named function, with the wrong parameters.
+                let own_funcs: Vec<&FunctionDeclaration> = UNIT_FUNCTION_SITES.with(|u| {
                     let u = u.borrow();
                     sub_mod
                         .items()
@@ -1911,17 +1916,30 @@ pub(super) fn inline_instantiation_items(
                                     fd.span.end,
                                 )) =>
                             {
-                                Some(fd.name.name.name.clone())
+                                Some(fd.as_ref())
                             }
                             _ => None,
                         })
                         .collect()
                 });
+                let local_funcs: HashSet<String> = own_funcs
+                    .iter()
+                    .map(|fd| fd.name.name.name.clone())
+                    .collect();
+                let local_bodies: HashMap<String, FunctionDeclaration> = own_funcs
+                    .into_iter()
+                    .map(|fd| (fd.name.name.name.clone(), fd.clone()))
+                    .collect();
                 let mut prev_local_funcs =
                     Some(CONST_FN_LOCAL_FUNCS.with(|c| c.replace(Some(local_funcs))));
+                let mut prev_local_bodies =
+                    Some(CONST_FN_LOCAL_BODIES.with(|c| c.replace(Some(local_bodies))));
                 let _local_funcs = scopeguard_lite(move || {
                     if let Some(prev) = prev_local_funcs.take() {
                         CONST_FN_LOCAL_FUNCS.with(|c| *c.borrow_mut() = prev);
+                    }
+                    if let Some(prev) = prev_local_bodies.take() {
+                        CONST_FN_LOCAL_BODIES.with(|c| *c.borrow_mut() = prev);
                     }
                 });
                 let mut inst_types: HashMap<String, DataType> = HashMap::default();
@@ -7636,47 +7654,52 @@ pub(super) fn inline_instantiation_items(
                         // §14.7: one clocking block per instance, registered as
                         // `inst.cb`; the clock and clocking signals resolve in the
                         // instance scope.
-                        let resolve = |name: &str| -> String {
-                            let e = make_ident_expr(name);
-                            let re = rewrite_expr(
-                                &e,
+                        let rewrite = |e: &Expression| {
+                            rewrite_expr(
+                                e,
                                 &inst_prefix,
                                 &rewrite_port_map,
                                 &prepared_sub.local_names,
                                 &sub_interface_map,
-                            );
-                            match &re.kind {
-                                ExprKind::Ident(h) => h
-                                    .path
-                                    .iter()
-                                    .map(|s| s.name.name.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join("."),
-                                _ => cat2(&inst_prefix, &name),
-                            }
+                            )
                         };
                         let mut new_cd = cd.as_ref().clone();
                         new_cd.name.name = cat2(&inst_prefix, &cd.name.name);
                         if let Some(clk) = &cd.clock_signal {
+                            let clock = rewrite(&make_ident_expr(&clk.name));
+                            let name = match &clock.kind {
+                                ExprKind::Ident(h) => h.path
+                                    .iter()
+                                    .map(|s| s.name.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("."),
+                                _ => cat2(&inst_prefix, &clk.name),
+                            };
                             new_cd.clock_signal = Some(crate::ast::Identifier {
-                                name: resolve(&clk.name),
+                                name,
                                 span: clk.span,
                             });
                         }
-                        // §14.3: with `= expression` the clockvar name is local to
-                        // the block and the expression is the clocking signal.
                         for s in &mut new_cd.signals {
-                            match &mut s.bound_to {
-                                Some(e) => {
-                                    *e = rewrite_expr(
-                                        e,
-                                        &inst_prefix,
-                                        &rewrite_port_map,
-                                        &prepared_sub.local_names,
-                                        &sub_interface_map,
-                                    )
-                                }
-                                None => s.name.name = resolve(&s.name.name),
+                            if let Some(e) = &mut s.bound_to {
+                                *e = rewrite(e);
+                                continue;
+                            }
+                            let mut reference = make_ident_expr(&s.name.name);
+                            reference.span = s.name.span;
+                            if let ExprKind::Ident(h) = &mut reference.kind {
+                                h.bound = s.bound;
+                            }
+                            let signal = rewrite(&reference);
+                            // §14.3: the implicitly bound clockvar keeps its
+                            // source name if its input port is substituted by
+                            // an actual with a different name or a select.
+                            if let Some(net) = whole_net_ident_name(&signal)
+                                && net.rsplit('.').next() == Some(s.name.name.as_str())
+                            {
+                                s.name.name = net;
+                            } else {
+                                s.bound_to = Some(signal);
                             }
                         }
                         let mut dirs = HashMap::default();
@@ -7953,6 +7976,7 @@ pub(super) fn inline_instantiation_items(
                         }
                     }
                     if let ModuleItem::FinalConstruct(fc) = sub_item {
+                        validate_final_procedure(&fc.stmt)?;
                         // §9.2.3: a submodule's `final` blocks run at
                         // simulation end just like the top module's, but
                         // inlining dropped them — only top-level finals ever

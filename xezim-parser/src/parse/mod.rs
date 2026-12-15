@@ -8,7 +8,7 @@ mod lets;
 mod statements;
 mod types;
 
-use crate::ast::decl::{ModuleItem, PackageItem};
+use crate::ast::decl::{ModuleItem, PackageItem, ParameterDeclaration};
 use crate::ast::*;
 use crate::diagnostics::Diagnostic;
 use crate::lexer::stream::TokenStream;
@@ -24,6 +24,15 @@ fn compact_syntax_list<T>(mut items: Vec<T>) -> Vec<T> {
     let mut compact = Vec::with_capacity(items.len());
     compact.append(&mut items);
     compact
+}
+
+#[derive(Clone)]
+struct DesignHeader {
+    lifetime: Option<crate::ast::types::Lifetime>,
+    imports: Vec<ModuleItem>,
+    params: Vec<ParameterDeclaration>,
+    ports: crate::ast::module::PortList,
+    port_exprs: Vec<(usize, crate::ast::expr::Expression)>,
 }
 
 pub struct Parser<'a> {
@@ -91,6 +100,8 @@ pub struct Parser<'a> {
     /// §18.17.7: the productions of the randsequence rule being parsed. A
     /// code block of the rule reads each as an implicit variable.
     pub(super) rs_values: Vec<String>,
+    /// §23.5: extern headers by name and whether they declare an interface.
+    extern_headers: std::collections::HashMap<(String, bool), DesignHeader>,
 }
 
 impl<'a> Parser<'a> {
@@ -173,7 +184,10 @@ impl<'a> Parser<'a> {
     /// retaining the net kind and source position for each declaration.
     fn take_default_net_types(
         mut tokens: TokenStream<'a>,
-    ) -> (TokenStream<'a>, Vec<(u32, Option<crate::ast::types::NetType>)>) {
+    ) -> (
+        TokenStream<'a>,
+        Vec<(u32, Option<crate::ast::types::NetType>)>,
+    ) {
         let is_directive = |tokens: &TokenStream<'a>, tok: Token| {
             tok.kind == TokenKind::Directive && tokens.text(tok) == "`default_nettype"
         };
@@ -252,6 +266,7 @@ impl<'a> Parser<'a> {
             let_scopes: Vec::new(),
             let_live: 0,
             rs_values: Vec::new(),
+            extern_headers: std::collections::HashMap::new(),
         }
     }
 
@@ -479,6 +494,39 @@ impl<'a> Parser<'a> {
         path
     }
 
+    /// §23.5: retain the extern header for a later (.*) definition.
+    /// If the header cannot be read, restore the position for recovery.
+    fn record_extern_prototype(&mut self, is_interface: bool) -> bool {
+        let saved_pos = self.pos;
+        let saved_diagnostics = self.diagnostics.len();
+        let lifetime = self.parse_optional_lifetime();
+        if self.at(TokenKind::Identifier) || self.at(TokenKind::EscapedIdentifier) {
+            let name = self.parse_identifier();
+            let imports = self.parse_module_header_imports();
+            let params = self.parse_parameter_port_list();
+            let ports = self.parse_port_list();
+            let port_exprs = std::mem::take(&mut self.port_exprs);
+            if self.at(TokenKind::Semicolon) && self.diagnostics.len() == saved_diagnostics {
+                self.bump();
+                self.extern_headers.insert(
+                    (name.name, is_interface),
+                    DesignHeader {
+                        lifetime,
+                        imports,
+                        params,
+                        ports,
+                        port_exprs,
+                    },
+                );
+                return true;
+            }
+        }
+        self.pos = saved_pos;
+        self.diagnostics.truncate(saved_diagnostics);
+        self.port_exprs.clear();
+        false
+    }
+
     fn parse_description(&mut self) -> Option<Description> {
         match self.current_kind() {
             // §23.5: `extern module <name> [#(params)] (ports);` — a PROTOTYPE
@@ -495,7 +543,18 @@ impl<'a> Parser<'a> {
                 ) =>
             {
                 self.bump(); // extern
+                let proto_kind = self.current_kind();
                 self.bump(); // module/primitive/interface
+                // Record the ports of a module or interface prototype for a
+                // later `(.*)` definition; anything else, or a prototype that
+                // does not read as a plain header, is skipped as before.
+                if matches!(
+                    proto_kind,
+                    TokenKind::KwModule | TokenKind::KwMacromodule | TokenKind::KwInterface
+                ) && self.record_extern_prototype(proto_kind == TokenKind::KwInterface)
+                {
+                    return None;
+                }
                 while !self.at(TokenKind::Semicolon) && !self.at(TokenKind::Eof) {
                     self.bump();
                 }
