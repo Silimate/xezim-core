@@ -1,5 +1,3 @@
-//! Elaboration of instance items and their parameter environments.
-
 use super::*;
 
 // A collection member needs an object copy and collection sensitivity.

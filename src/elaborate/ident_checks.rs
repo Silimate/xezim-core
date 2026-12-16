@@ -1,5 +1,3 @@
-//! Identifier binding and declaration checks for statements and nets.
-
 use super::*;
 
 /// §9.4.2.1 / §15.5 (#1717): an event-control expression that names a WHOLE

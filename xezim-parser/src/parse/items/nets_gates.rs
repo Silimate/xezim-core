@@ -1,5 +1,3 @@
-//! Parsing nets, gate instantiations, and net delays.
-
 use super::*;
 use crate::ast::Span;
 use crate::diagnostics::Diagnostic;

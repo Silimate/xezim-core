@@ -1,5 +1,3 @@
-//! Scoped substitution and rewriting of expression trees.
-
 use super::*;
 
 /// Internal key prefix for split parameter member paths. A dotted escaped
