@@ -548,9 +548,6 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                         packed_elems.bind(&d.name.name, data_type, &geom, elab);
                     }
                 }
-                SK::SeqBlock { stmts, .. } => {
-                    bind_decls(stmts, layouts, packed_elems, geom, elab)
-                }
                 _ => {}
             }
         }
@@ -919,13 +916,49 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         match &stmt.kind {
             SK::Null => Some(Flow::Normal),
             SK::SeqBlock { stmts, .. } => {
-                for st in stmts {
-                    match exec_stmt(st, locals, fd, geom, elab, depth, fuel)? {
-                        Flow::Returned => return Some(Flow::Returned),
-                        Flow::Normal => {}
+                let execute = |locals: &mut HashMap<String, Value>, fuel: &mut u32| {
+                    for st in stmts {
+                        if let Flow::Returned = exec_stmt(st, locals, fd, geom, elab, depth, fuel)? {
+                            return Some(Flow::Returned);
+                        }
                     }
+                    Some(Flow::Normal)
+                };
+                // §9.3.4: hide declarations shadowed by this block while
+                // keeping assignments to the enclosing scope.
+                let names: HashSet<&str> = stmts
+                    .iter()
+                    .flat_map(|st| match &st.kind {
+                        SK::VarDecl { declarators, .. } | SK::ParamDecl { declarators, .. } => {
+                            declarators.as_slice()
+                        }
+                        _ => &[],
+                    })
+                    .map(|d| d.name.name.as_str())
+                    .collect();
+                if names.is_empty() {
+                    return execute(locals, fuel);
                 }
-                Some(Flow::Normal)
+                let is_local = |key: &str| names.contains(key.split('[').next().unwrap_or(key));
+                let saved: Vec<_> = locals.extract_if(|key, _| is_local(key)).collect();
+                let saved_shapes: Vec<_> = CONST_FN_ARRAY_LOCALS.with(|shapes| {
+                    shapes
+                        .borrow_mut()
+                        .extract_if(|name, _| names.contains(name.as_str()))
+                        .collect()
+                });
+                let mut layouts = ScopedStructLayouts::default();
+                let mut packed_elems = ConstFnPackedElems::default();
+                bind_decls(stmts, &mut layouts, &mut packed_elems, geom, elab);
+                let outcome = execute(locals, fuel);
+                locals.retain(|key, _| !is_local(key));
+                locals.extend(saved);
+                CONST_FN_ARRAY_LOCALS.with(|shapes| {
+                    let mut shapes = shapes.borrow_mut();
+                    shapes.retain(|name, _| !names.contains(name.as_str()));
+                    shapes.extend(saved_shapes);
+                });
+                outcome
             }
             SK::VarDecl {
                 data_type,
@@ -1936,6 +1969,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// §26.3: an unqualified nested call starts in the function's package.
+pub(super) fn const_fn_lexical_key(name: &str) -> Option<String> {
+    CONST_FN_PACKAGE.with(|c| {
+        c.borrow().as_ref().map(|pkg| format!("{pkg}::{name}"))
+    })
+}
+
 /// The package that declares `fd`, found through its qualified registration
 /// (`pkg::f`), so a module function that happens to share a package
 /// function's name is not attributed to the package.
@@ -2394,6 +2434,7 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
                     return None;
                 }
             };
+            let scoped_key = scoped_key.or_else(|| const_fn_lexical_key(&fname));
             // §13.4.3: a call the instance declares at its own scope is that
             // declaration, not whichever same-named function registered
             // first design-wide (`calcBaseAddrs` in verilog-axi's

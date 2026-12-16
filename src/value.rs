@@ -1928,9 +1928,9 @@ impl Value {
         }
         let width = a.width.max(1);
         if a.has_xz() || (!b.is_real && b.has_xz()) {
-            let mut x = Value::all_x(width);
-            x.is_signed = a.is_signed;
-            return x;
+            let mut unknown = Value::all_x(width);
+            unknown.is_signed = a.is_signed;
+            return unknown;
         }
         let mut tolerance = if relative {
             Value::from_real_wrapped((a.to_f64() * b.to_f64() / 100.0).trunc(), width)
@@ -1940,10 +1940,9 @@ impl Value {
             b.resize(width)
         };
         tolerance.is_signed = a.is_signed;
-        let minus = a.sub(&tolerance);
-        let plus = a.add(&tolerance);
-        let plus_is_lower = plus.less_than(&minus).to_u64() == Some(1);
-        if upper == plus_is_lower { minus } else { plus }
+        let lo = a.sub(&tolerance);
+        let hi = a.add(&tolerance);
+        if upper == lo.less_than(&hi).is_true() { hi } else { lo }
     }
 
     /// IEEE 1800-2023 §20.5: `$rtoi(r)`, a signed 32-bit `integer` holding `r`

@@ -442,13 +442,22 @@ impl Walk<'_> {
             ExprKind::Unary { operand, .. } => self.read(operand, set),
             ExprKind::Binary { op, left, right } => {
                 self.read(left, set);
-                if matches!(
-                    op,
-                    BinaryOp::LogAnd | BinaryOp::LogOr | BinaryOp::LogImplies
-                ) {
-                    // The right operand may be skipped. Check its reads without
-                    // crediting its writes on the path that bypasses it.
-                    self.read(right, &mut set.clone());
+                if matches!(op, BinaryOp::LogAnd | BinaryOp::LogOr) {
+                    // §11.4.7: a short-circuited operand may read state,
+                    // but its writes are not guaranteed on every path.
+                    let known = if matches!(left.kind, ExprKind::Number(_)) {
+                        let value = super::eval_const_expr_val(left, &HashMap::default());
+                        (!value.has_xz()).then(|| value.is_true())
+                    } else {
+                        None
+                    };
+                    match known {
+                        Some(value) if value == (*op == BinaryOp::LogAnd) => {
+                            self.read(right, set);
+                        }
+                        Some(_) => {}
+                        None => self.read(right, &mut set.clone()),
+                    }
                 } else {
                     self.read(right, set);
                 }

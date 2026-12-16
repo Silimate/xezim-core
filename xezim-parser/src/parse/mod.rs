@@ -2,6 +2,7 @@
 
 mod declarations;
 mod expressions;
+mod global_clock;
 mod helpers;
 mod items;
 mod lets;
@@ -34,6 +35,10 @@ struct DesignHeader {
     ports: crate::ast::module::PortList,
     port_exprs: Vec<(usize, crate::ast::expr::Expression)>,
 }
+
+/// Extern design headers recorded while parsing one compilation unit.
+#[derive(Default)]
+pub struct ExternDesignHeaders(std::collections::HashMap<(String, bool), DesignHeader>);
 
 pub struct Parser<'a> {
     // §22.8 directive transitions in source order, consumed outside the grammar.
@@ -102,6 +107,15 @@ pub struct Parser<'a> {
     pub(super) rs_values: Vec<String>,
     /// §23.5: extern headers by name and whether they declare an interface.
     extern_headers: std::collections::HashMap<(String, bool), DesignHeader>,
+    /// §14.14: the global clocking of the design element being parsed, found
+    /// by a look-ahead when its header was read (see `global_clock.rs`).
+    pub(super) global_clock: Option<global_clock::GlobalClock>,
+    /// Nesting depth of an `always_comb` / `always_latch` process body being
+    /// parsed. A blocking intra-assignment timing control (`y = #5 a`,
+    /// `repeat(3) @(posedge clk) x = b`) is illegal there (§9.2.2.2/§9.2.2.3),
+    /// but the delay itself is otherwise discarded by the parser, so the flag
+    /// lets `skip_intra_assignment_timing` reject it while reading.
+    pub(super) always_comb_latch_depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -267,6 +281,8 @@ impl<'a> Parser<'a> {
             let_live: 0,
             rs_values: Vec::new(),
             extern_headers: std::collections::HashMap::new(),
+            global_clock: None,
+            always_comb_latch_depth: 0,
         }
     }
 
@@ -281,6 +297,15 @@ impl<'a> Parser<'a> {
     }
 
     /// source_text ::= { description }
+    /// Parse one source of a compilation unit, keeping preceding extern
+    /// headers visible while spans still refer to this file.
+    pub fn parse_source_text_with_externs(&mut self, externs: &mut ExternDesignHeaders) -> SourceText {
+        std::mem::swap(&mut self.extern_headers, &mut externs.0);
+        let source = self.parse_source_text();
+        std::mem::swap(&mut self.extern_headers, &mut externs.0);
+        source
+    }
+
     pub fn parse_source_text(&mut self) -> SourceText {
         let start = self.current_span().start;
         let mut descriptions = Vec::new();
