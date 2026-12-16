@@ -1,5 +1,3 @@
-//! Class handle initialization, nested classes, and external method definitions.
-
 use super::*;
 
 use crate::ast::decl::ClassMethodKind;

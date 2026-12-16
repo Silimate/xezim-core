@@ -1,5 +1,3 @@
-//! Evaluating integral constants, array bounds, and indexed parameter references.
-
 use super::*;
 
 /// True when `e` references any identifier not resolvable in `params` (or the
