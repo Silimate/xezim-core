@@ -417,10 +417,18 @@ pub use value::Value;
 ///         and package or unit typedefs fold constants at their declared width (§6.20.2, §23.5).
 ///         v0x8d: packed-struct constant-function patterns and instance clockvar names
 ///         keep their declaration context (§10.9.2, §13.4.3, §14.3).
-///         v0x8e: downstream wildcard-import relaxation and unconnected-interface-port checks
-///         (downstream's earlier `\x7c`, `\x87`, `\x88` and `\x8b`) with upstream through `\x8d`
-///         (§25.3, §26.3).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8e";
+///         v0x8e: a clocking event inside a sequence (`a ##1 @(posedge c2) b`) is kept as an
+///         `SvaClocked` operand instead of being dropped (§16.13.1).
+///         v0x8f: `$global_clock` in an event expression resolves to the event of the
+///         design element's global clocking (§14.14).
+///         v0x90: preserve nettype element drivers, typed patterns and structured-process checks.
+///         v0x91: retain structural timing options for user-written artifacts.
+///         v0x92: sequences and properties declared in a clocking block are kept as
+///         `cb::name`, clocked by the block's event (§14.3, §16.14.6).
+///         v0x93: downstream wildcard-import relaxation and unconnected-interface-port checks
+///         (downstream's earlier `\x7c`, `\x87`, `\x88`, `\x8b` and `\x8e`) with upstream through
+///         `\x92` (§25.3, §26.3).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x93";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -1726,6 +1734,7 @@ fn parse_and_elaborate_multi_traced(
         crate::hasher::HashMap::default();
     let mut pp = new_design_preprocessor(include_dirs, defines);
     let mut duplicate_definitions = duplicate_definitions::DuplicateDefinitions::default();
+    let mut externs = sv_parser::parse::ExternDesignHeaders::default();
 
     for i in 0..file_count {
         let source_bytes = sources
@@ -1808,7 +1817,7 @@ fn parse_and_elaborate_multi_traced(
             ],
         );
         let mut parser = sv_parser::parse::Parser::new(tokens);
-        let mut source_ast = parser.parse_source_text();
+        let mut source_ast = parser.parse_source_text_with_externs(&mut externs);
         let diags = parser.diagnostics().to_vec();
         drop(parser);
 
@@ -4616,6 +4625,7 @@ fn parse_and_elaborate(
             }
         }
     }
+    elaborate::validate_inlined_procedural_drivers(&elab)?;
     elab_phase("inline instantiations", &mut phase_t);
     // §26.3: a bare `$unit` enum member that a package also declares reads
     // the `$unit` value at run time, not the last package registered.
@@ -4732,6 +4742,7 @@ fn parse_and_elaborate(
     }
     // Every class is registered now (the hoists above included).
     elaborate::drop_forward_class_placeholders(&mut elab);
+    elaborate::validate_class_fork_rules(&elab)?;
     // §8.25: a property typed through a specialization, sized now that every
     // class it may name is registered.
     elaborate::size_specialized_scope_properties(&mut elab);

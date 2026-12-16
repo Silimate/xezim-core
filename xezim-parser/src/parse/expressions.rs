@@ -636,7 +636,9 @@ impl<'a> Parser<'a> {
             // `pkg::type_t'{...}` (the bare `type_t'{...}` form is folded in
             // the primary). Only a scoped NAME can be a type: `f(x)'{...}`
             // or `a[0]'{...}` stays an error, as for scoped casts.
-            if self.at(TokenKind::ApostropheLBrace) && Self::scoped_name_expr(&lhs) {
+            if self.at(TokenKind::ApostropheLBrace)
+                && (Self::scoped_name_expr(&lhs) || Self::is_type_op_expr(&lhs))
+            {
                 self.bump();
                 let items = self.parse_assignment_pattern_items();
                 self.expect(TokenKind::RBrace);
@@ -1151,8 +1153,9 @@ impl<'a> Parser<'a> {
             // in the primary; the scoped name only exists here, as a member
             // access chain.
             if self.at(TokenKind::ApostropheLBrace)
-                && matches!(lhs.kind, ExprKind::MemberAccess { .. })
-                && Self::scoped_name_expr(&lhs)
+                && ((matches!(lhs.kind, ExprKind::MemberAccess { .. })
+                    && Self::scoped_name_expr(&lhs))
+                    || Self::is_type_op_expr(&lhs))
             {
                 self.bump();
                 let items = self.parse_assignment_pattern_items();
@@ -1182,9 +1185,17 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// §10.9: `T'{...}` with `ty_expr` the scoped name `T`. The pattern
-    /// keeps `T` as its type (a `TypedPattern`); a name that is not a pure
-    /// scoped name leaves the plain pattern.
+    fn is_type_op_expr(e: &Expression) -> bool {
+        matches!(
+            &e.kind,
+            ExprKind::SystemCall { name, args }
+                if name == "$__xz_type_op" && args.len() == 1
+        )
+    }
+
+    /// §10.9: `T'{...}` with `ty_expr` the scoped name `T` or `type(...)`.
+    /// The pattern keeps `T` as its type (a `TypedPattern`); a name that is
+    /// not a pure scoped name or type operator leaves the plain pattern.
     fn typed_pattern(
         ty_expr: &Expression,
         items: Vec<crate::ast::expr::AssignmentPatternItem>,
@@ -1192,6 +1203,32 @@ impl<'a> Parser<'a> {
     ) -> Expression {
         use crate::ast::types::{DataType, TypeName, TypeScope};
         let pattern = Expression::new(ExprKind::AssignmentPattern(items), span);
+        if let ExprKind::SystemCall { name, args } = &ty_expr.kind
+            && name == "$__xz_type_op"
+            && args.len() == 1
+        {
+            let ty = DataType::TypeReference {
+                name: Box::new(TypeName {
+                    scopes: Vec::new(),
+                    name: crate::ast::Identifier {
+                        name: "$__xz_type_op".to_string(),
+                        span: ty_expr.span,
+                    },
+                    span: ty_expr.span,
+                    bound: Default::default(),
+                }),
+                dimensions: Vec::new(),
+                type_args: vec![args[0].clone()],
+                span: ty_expr.span,
+            };
+            return Expression::new(
+                ExprKind::TypedPattern {
+                    ty: Box::new(ty),
+                    pattern: Box::new(pattern),
+                },
+                span,
+            );
+        }
         let mut links = Vec::new();
         let mut cur = ty_expr;
         loop {
@@ -1284,8 +1321,9 @@ impl<'a> Parser<'a> {
         match self.current_kind() {
             // §16.13 multiclock sequence: a clocking-event prefix `@(event)` on
             // a (sub-)sequence operand — `… ##1 @(posedge clk1) out1`. Only in
-            // an SVA sequence/property body; consume the event and continue with
-            // the operand (the clock retiming is parse-accepted, not modelled).
+            // an SVA sequence/property body; the operand becomes an
+            // `SvaClocked` with that event, which reaches to the end of the
+            // operand (§16.13.1).
             // §16.9.3 sampled-value function clocking argument:
             // `$rose(x, @(posedge clk))` — parse `@(edge sig)` into the
             // internal marker call `$__xz_clocking_arg(edge_code, sig)`
@@ -1342,27 +1380,33 @@ impl<'a> Parser<'a> {
             }
             TokenKind::At if self.in_sva_seq => {
                 self.bump(); // @
-                if self.at(TokenKind::LParen) {
-                    self.bump();
-                    let mut depth = 1;
-                    while depth > 0 && !self.at(TokenKind::Eof) {
-                        match self.current_kind() {
-                            TokenKind::LParen => depth += 1,
-                            TokenKind::RParen => depth -= 1,
-                            _ => {}
-                        }
-                        self.bump();
-                    }
-                } else if matches!(
+                let events = if matches!(
                     self.current_kind(),
                     TokenKind::Identifier | TokenKind::EscapedIdentifier
                 ) {
                     // §16.13.1, §9.4.2: `clocking_event ::= @ identifier`
                     // too: `a ##1 @e b` changes the clock to the event `e`.
                     // The name is the event, not the start of the operand.
-                    let _ = self.parse_hierarchical_identifier();
-                }
-                self.parse_expr_bp(0)
+                    let ev_start = self.current_span().start;
+                    let hier = self.parse_hierarchical_identifier();
+                    let span = self.span_from(ev_start);
+                    vec![crate::ast::stmt::EventExpr {
+                        edge: None,
+                        expr: Expression::new(ExprKind::Ident(hier), span),
+                        iff: None,
+                        span,
+                    }]
+                } else {
+                    self.parse_sva_clock_event()
+                };
+                let body = self.parse_expr_bp(0);
+                Expression::new(
+                    ExprKind::SvaClocked {
+                        events,
+                        body: Box::new(body),
+                    },
+                    self.span_from(start),
+                )
             }
             // Unary operators
             TokenKind::Plus => {
@@ -1569,6 +1613,22 @@ impl<'a> Parser<'a> {
                         self.span_from(start),
                     )
                 } else {
+                    self.pos = save_pos;
+                    self.diagnostics.truncate(save_diags);
+                    let dt = self.parse_data_type();
+                    if self.at(TokenKind::RParen) && self.diagnostics.len() == save_diags {
+                        self.bump();
+                        return Expression::new(
+                            ExprKind::SystemCall {
+                                name: "$__xz_type_op".to_string(),
+                                args: vec![Expression::new(
+                                    ExprKind::TypeLiteral(Box::new(dt)),
+                                    self.span_from(start),
+                                )],
+                            },
+                            self.span_from(start),
+                        );
+                    }
                     self.pos = save_pos;
                     self.diagnostics.truncate(save_diags);
                     let mut depth = 1i32;

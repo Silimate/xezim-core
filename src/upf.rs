@@ -44,7 +44,7 @@ use crate::ast::decl::{ModuleItem, PortConnection};
 use crate::ast::expr::ExprKind;
 use crate::ast::module::{ModuleDeclaration, PortList};
 use crate::ast::types::PortDirection;
-use crate::ast::types::{DataType, SimpleType};
+use crate::ast::types::{DataType, SimpleType, UnpackedDimension};
 
 #[derive(Default)]
 struct Config {
@@ -86,103 +86,132 @@ pub fn upf_configured() -> bool {
 // Tcl-subset reader
 // ---------------------------------------------------------------------------
 
-/// Split UPF text into commands (word lists). Handles `#` comments, `;` and
-/// newline separators, backslash continuations, `{...}` (nested) and
-/// `"..."` words, and `$var` substitution from `set`.
-fn read_commands(text: &str, vars: &HashMap<String, String>) -> Vec<Vec<String>> {
-    let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
-    let chars: Vec<char> = joined.chars().collect();
-    let mut out: Vec<Vec<String>> = Vec::new();
-    let mut cur: Vec<String> = Vec::new();
-    let mut i = 0;
-    let n = chars.len();
-    while i < n {
-        let c = chars[i];
-        if c == '\n' || c == ';' {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
-            i += 1;
-            continue;
+/// Incremental Tcl-subset reader. One command is tokenized at a time so that
+/// a `set` executed by an earlier command is visible to `$var` in the next.
+/// Handles `#` comments, `;` and newline separators, backslash continuations,
+/// `{...}` (nested), `"..."` words, and `$var` substitution from `set`.
+struct CommandReader {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl CommandReader {
+    fn new(text: &str) -> Self {
+        let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
+        Self {
+            chars: joined.chars().collect(),
+            pos: 0,
         }
-        if c.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        if c == '#' && cur.is_empty() {
-            while i < n && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if c == '{' {
-            let mut depth = 0;
-            let start = i + 1;
-            let mut j = i;
-            while j < n {
-                match chars[j] {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
+    }
+
+    /// Read the next command, substituting `$var` with the *current* `vars`.
+    /// Returns `None` once the input is exhausted.
+    fn next_command(&mut self, vars: &HashMap<String, String>) -> Option<Vec<String>> {
+        let chars = &self.chars;
+        let n = chars.len();
+        let mut cur: Vec<String> = Vec::new();
+        while self.pos < n {
+            let c = chars[self.pos];
+            if c == '\n' || c == ';' {
+                self.pos += 1;
+                if !cur.is_empty() {
+                    return Some(cur);
                 }
-                j += 1;
+                continue;
             }
-            let word: String = chars[start..j.min(n)].iter().collect();
-            cur.push(word);
-            i = j + 1;
-            continue;
-        }
-        if c == '"' {
-            let mut j = i + 1;
-            let mut word = String::new();
-            while j < n && chars[j] != '"' {
-                if chars[j] == '\\' && j + 1 < n {
+            if c.is_whitespace() {
+                self.pos += 1;
+                continue;
+            }
+            if c == '#' && cur.is_empty() {
+                while self.pos < n && chars[self.pos] != '\n' {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            if c == '{' {
+                let mut depth = 0;
+                let start = self.pos + 1;
+                let mut j = self.pos;
+                while j < n {
+                    match chars[j] {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
                     j += 1;
                 }
+                let word: String = chars[start..j.min(n)].iter().collect();
+                cur.push(word);
+                self.pos = j + 1;
+                continue;
+            }
+            if c == '"' {
+                let mut j = self.pos + 1;
+                let mut word = String::new();
+                while j < n && chars[j] != '"' {
+                    if chars[j] == '\\' && j + 1 < n {
+                        j += 1;
+                    }
+                    word.push(chars[j]);
+                    j += 1;
+                }
+                cur.push(substitute_vars(&word, vars));
+                self.pos = j + 1;
+                continue;
+            }
+            if c == '[' {
+                let mut depth = 0;
+                let start = self.pos;
+                let mut j = self.pos;
+                while j < n {
+                    match chars[j] {
+                        '[' => depth += 1,
+                        ']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let word: String = chars[start..(j + 1).min(n)].iter().collect();
+                cur.push(word);
+                self.pos = j + 1;
+                continue;
+            }
+            let mut j = self.pos;
+            let mut word = String::new();
+            while j < n && !chars[j].is_whitespace() && chars[j] != ';' {
                 word.push(chars[j]);
                 j += 1;
             }
             cur.push(substitute_vars(&word, vars));
-            i = j + 1;
-            continue;
+            self.pos = j;
         }
-        if c == '[' {
-            let mut depth = 0;
-            let mut j = i;
-            while j < n {
-                match chars[j] {
-                    '[' => depth += 1,
-                    ']' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                j += 1;
-            }
-            let word: String = chars[i..(j + 1).min(n)].iter().collect();
-            cur.push(word);
-            i = j + 1;
-            continue;
+        if cur.is_empty() {
+            None
+        } else {
+            Some(cur)
         }
-        let mut j = i;
-        let mut word = String::new();
-        while j < n && !chars[j].is_whitespace() && chars[j] != ';' {
-            word.push(chars[j]);
-            j += 1;
-        }
-        cur.push(substitute_vars(&word, vars));
-        i = j;
     }
-    if !cur.is_empty() {
-        out.push(cur);
+}
+
+/// Tokenize the whole file at once with a fixed `vars` snapshot. Used by
+/// `list()` for option values; `parse_upf_file` drives `CommandReader`
+/// directly so each command sees the variables set so far.
+fn read_commands(text: &str, vars: &HashMap<String, String>) -> Vec<Vec<String>> {
+    let mut reader = CommandReader::new(text);
+    let mut out = Vec::new();
+    while let Some(words) = reader.next_command(vars) {
+        out.push(words);
     }
     out
 }
@@ -301,7 +330,6 @@ struct Switch {
     output: (String, String),
     controls: Vec<(String, String)>,
     on_states: Vec<(String, String, String)>,
-    #[expect(dead_code, reason = "retain parsed UPF metadata for model extensions")]
     off_states: Vec<(String, String)>,
 }
 
@@ -320,10 +348,10 @@ struct Isolation {
 
 #[derive(Debug, Clone)]
 struct Retention {
-    #[expect(dead_code, reason = "retain parsed UPF metadata for model extensions")]
     name: String,
     domain: String,
     elements: Vec<String>,
+    exclude_elements: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -337,6 +365,10 @@ struct Pst {
 struct Model {
     design_top: Option<String>,
     scope: String,
+    /// Instance path of the current design top relative to the original
+    /// design top (non-empty only while a `load_upf -scope` file is parsed,
+    /// IEEE 1801 §6.28).
+    design_top_prefix: String,
     domains: Vec<Domain>,
     supply_sets: HashMap<String, SupplySet>,
     nets: Vec<String>,
@@ -352,9 +384,23 @@ struct Model {
 }
 
 impl Model {
+    /// Resolve a name written in a UPF command. A simple or scope-relative
+    /// name is rooted in the current scope; a name with a leading `/` is
+    /// design-relative, i.e. rooted in the design top instance regardless of
+    /// the current scope (IEEE 1801 §5.3.3.3).
     fn scoped(&self, name: &str) -> String {
         if name == "." {
             return self.scope.clone();
+        }
+        if let Some(rest) = name.strip_prefix('/') {
+            let rest = rest.trim_start_matches('/');
+            if self.design_top_prefix.is_empty() {
+                return rest.to_string();
+            }
+            if rest.is_empty() {
+                return self.design_top_prefix.clone();
+            }
+            return format!("{}/{}", self.design_top_prefix, rest);
         }
         if self.scope.is_empty() {
             name.to_string()
@@ -377,7 +423,10 @@ fn parse_upf_file(
         std::fs::read_to_string(path).map_err(|e| format!("UPF: cannot read '{}': {}", path, e))?;
     let dir = std::path::Path::new(path).parent().map(|p| p.to_path_buf());
     let file_label = path.to_string();
-    for words in read_commands(&text, vars) {
+    // Tokenize one command at a time: a `set` executed by an earlier command
+    // must be visible to `$var` in the commands that follow (IEEE 1801 §8.1).
+    let mut reader = CommandReader::new(&text);
+    while let Some(words) = reader.next_command(vars) {
         let Some(cmd) = words.first() else { continue };
         let a = parse_args(&words[1..]);
         let name = a.positional.first().cloned().unwrap_or_default();
@@ -403,6 +452,7 @@ fn parse_upf_file(
                 // carry no simulation meaning.
                 let saved_scope = model.scope.clone();
                 let saved_top = model.design_top.clone();
+                let saved_top_prefix = model.design_top_prefix.clone();
                 if let Some(sc) = a.opts.get("scope") {
                     model.scope = if sc == "." || sc == "/" {
                         model.scope.clone()
@@ -411,9 +461,11 @@ fn parse_upf_file(
                     } else {
                         model.scoped(sc)
                     };
+                    model.design_top_prefix = model.scope.clone();
                 }
                 parse_upf_file(&full, model, vars, depth + 1)?;
                 model.scope = saved_scope;
+                model.design_top_prefix = saved_top_prefix;
                 if saved_top.is_some() {
                     model.design_top = saved_top;
                 }
@@ -427,18 +479,26 @@ fn parse_upf_file(
                 }
             }
             "set_scope" => {
-                model.scope = if name == "." || name.is_empty() {
-                    String::new()
+                // IEEE 1801 §6.52: "." leaves the current scope unchanged,
+                // ".." moves to the parent, "/" returns to the design top,
+                // and a leading "/name" is design-relative.
+                if name == "." {
+                    // unchanged
                 } else if name == ".." {
-                    match model.scope.rsplit_once('/') {
-                        Some((h, _)) => h.to_string(),
-                        None => String::new(),
+                    if model.scope.is_empty() {
+                        model.warnings.push(
+                            "set_scope ..: already at the design top scope".to_string(),
+                        );
+                    } else if let Some((h, _)) = model.scope.rsplit_once('/') {
+                        model.scope = h.to_string();
+                    } else {
+                        model.scope.clear();
                     }
                 } else if let Some(rest) = name.strip_prefix('/') {
-                    rest.to_string()
-                } else {
-                    model.scoped(&name)
-                };
+                    model.scope = rest.trim_start_matches('/').to_string();
+                } else if !name.is_empty() {
+                    model.scope = model.scoped(&name);
+                }
             }
             "create_power_domain" => {
                 let mut elements: Vec<String> =
@@ -467,8 +527,35 @@ fn parse_upf_file(
                         i += 1;
                     }
                 }
+                let dom_key = model.scoped(&name);
+                // IEEE 1801 §6.17: -update adds elements/supplies to a domain
+                // already defined in this scope; it is an error during the
+                // initial creation.
+                if a.flags.iter().any(|f| f == "update") {
+                    if let Some(existing) = model.domains.iter_mut().find(|d| d.name == dom_key) {
+                        for e in elements {
+                            if !existing.elements.contains(&e) {
+                                existing.elements.push(e);
+                            }
+                        }
+                        for e in exclude_elements {
+                            if !existing.exclude_elements.contains(&e) {
+                                existing.exclude_elements.push(e);
+                            }
+                        }
+                        if primary_supply_set.is_some() {
+                            existing.primary_supply_set = primary_supply_set;
+                        }
+                    } else {
+                        model.warnings.push(format!(
+                            "create_power_domain -update: unknown power domain '{}'",
+                            dom_key
+                        ));
+                    }
+                    continue;
+                }
                 model.domains.push(Domain {
-                    name: name.clone(),
+                    name: dom_key,
                     elements,
                     exclude_elements,
                     power: None,
@@ -502,7 +589,8 @@ fn parse_upf_file(
             "set_domain_supply_net" => {
                 let pw = a.opts.get("primary_power_net").map(|s| model.scoped(s));
                 let gd = a.opts.get("primary_ground_net").map(|s| model.scoped(s));
-                match model.domains.iter_mut().find(|d| d.name == name) {
+                let dom_key = model.scoped(&name);
+                match model.domains.iter_mut().find(|d| d.name == dom_key) {
                     Some(d) => {
                         d.power = pw;
                         d.ground = gd;
@@ -554,7 +642,8 @@ fn parse_upf_file(
                     && slot == "primary"
                 {
                     let ss_key = model.scoped(&name);
-                    if let Some(d) = model.domains.iter_mut().find(|d| d.name == dom_name) {
+                    let dom_key = model.scoped(dom_name);
+                    if let Some(d) = model.domains.iter_mut().find(|d| d.name == dom_key) {
                         d.primary_supply_set = Some(ss_key);
                     }
                 }
@@ -580,22 +669,22 @@ fn parse_upf_file(
                         l.get(1).map(|s| model.scoped(s)).unwrap_or_default(),
                     )
                 };
-                let controls: Vec<(String, String)> = {
-                    let l = lst("control_port");
-                    let mut v = Vec::new();
-                    let mut it = l.into_iter();
-                    while let (Some(p), Some(s)) = (it.next(), it.next()) {
-                        v.push((p, s));
-                    }
-                    v
-                };
+                let mut controls = Vec::new();
                 let mut on_states = Vec::new();
                 let mut off_states = Vec::new();
-                // Several -on_state/-off_state may appear: parse_args keeps
-                // only the last per key, so rescan the raw words.
+                // Repeated -control_port/-on_state/-off_state may appear:
+                // parse_args keeps only the last value per key, so rescan the
+                // raw words to collect every one (IEEE 1801 §6.22).
                 let mut i = 0;
                 while i + 1 < words.len() {
                     match words[i].as_str() {
+                        "-control_port" => {
+                            let l = list(&words[i + 1]);
+                            if let (Some(p), Some(s)) = (l.first(), l.get(1)) {
+                                controls.push((p.clone(), model.scoped(s)));
+                            }
+                            i += 2;
+                        }
                         "-on_state" => {
                             let l = list(&words[i + 1]);
                             on_states.push((
@@ -617,8 +706,8 @@ fn parse_upf_file(
                     }
                 }
                 model.switches.push(Switch {
-                    name: name.clone(),
-                    domain: a.opts.get("domain").cloned(),
+                    name: model.scoped(&name),
+                    domain: a.opts.get("domain").map(|d| model.scoped(d)),
                     input: pair("input_supply_port"),
                     output: pair("output_supply_port"),
                     controls,
@@ -627,7 +716,8 @@ fn parse_upf_file(
                 });
             }
             "set_isolation" => {
-                let domain = a.opts.get("domain").cloned().unwrap_or_default();
+                let strat = model.scoped(&name);
+                let domain = a.opts.get("domain").map(|d| model.scoped(d)).unwrap_or_default();
                 let elements: Vec<String> =
                     lst("elements").iter().map(|e| model.scoped(e)).collect();
                 if a.flags.iter().any(|f| f == "no_isolation") {
@@ -636,38 +726,44 @@ fn parse_upf_file(
                         .push(format!("set_isolation {}: -no_isolation, ignored", name));
                     continue;
                 }
+                let opt_signal = a.opts.get("isolation_signal").map(|v| model.scoped(v));
+                let opt_power = a.opts.get("isolation_power_net").map(|v| model.scoped(v));
+                let opt_ground = a.opts.get("isolation_ground_net").map(|v| model.scoped(v));
                 if a.flags.iter().any(|f| f == "update") {
                     if let Some(st) = model
                         .isolations
                         .iter_mut()
-                        .find(|st| st.name == name && (domain.is_empty() || st.domain == domain))
+                        .find(|st| st.name == strat && (domain.is_empty() || st.domain == domain))
                     {
                         if let Some(v) = a.opts.get("applies_to") {
                             st.applies_to = Some(v.clone());
                         }
-                        if !elements.is_empty() {
-                            st.elements = elements;
+                        // IEEE 1801 §6.41: -update adds to the selection.
+                        for element in elements {
+                            if !st.elements.contains(&element) {
+                                st.elements.push(element);
+                            }
                         }
                         if let Some(v) = a.opts.get("clamp_value") {
                             st.clamp = v.clone();
                         }
-                        if let Some(v) = a.opts.get("isolation_signal") {
+                        if let Some(v) = &opt_signal {
                             st.signal = Some(v.clone());
                         }
                         if let Some(v) = a.opts.get("isolation_sense") {
                             st.sense = v.clone();
                         }
-                        if let Some(v) = a.opts.get("isolation_power_net") {
+                        if let Some(v) = &opt_power {
                             st.power = Some(v.clone());
                         }
-                        if let Some(v) = a.opts.get("isolation_ground_net") {
+                        if let Some(v) = &opt_ground {
                             st.ground = Some(v.clone());
                         }
                         continue;
                     }
                 }
                 model.isolations.push(Isolation {
-                    name: name.clone(),
+                    name: strat,
                     domain,
                     applies_to: a.opts.get("applies_to").cloned(),
                     elements,
@@ -676,26 +772,28 @@ fn parse_upf_file(
                         .get("clamp_value")
                         .cloned()
                         .unwrap_or_else(|| "0".into()),
-                    signal: a.opts.get("isolation_signal").cloned(),
+                    signal: opt_signal,
                     sense: a
                         .opts
                         .get("isolation_sense")
                         .cloned()
                         .unwrap_or_else(|| "high".into()),
-                    power: a.opts.get("isolation_power_net").cloned(),
-                    ground: a.opts.get("isolation_ground_net").cloned(),
+                    power: opt_power,
+                    ground: opt_ground,
                 });
             }
             "set_isolation_control" => {
-                let domain = a.opts.get("domain").cloned().unwrap_or_default();
+                let strat = model.scoped(&name);
+                let domain = a.opts.get("domain").map(|d| model.scoped(d)).unwrap_or_default();
+                let sig = a.opts.get("isolation_signal").map(|v| model.scoped(v));
                 match model
                     .isolations
                     .iter_mut()
-                    .find(|s| s.name == name && (domain.is_empty() || s.domain == domain))
+                    .find(|s| s.name == strat && (domain.is_empty() || s.domain == domain))
                 {
                     Some(s) => {
-                        if let Some(sig) = a.opts.get("isolation_signal") {
-                            s.signal = Some(sig.clone());
+                        if let Some(sig) = sig {
+                            s.signal = Some(sig);
                         }
                         if let Some(sense) = a.opts.get("isolation_sense") {
                             s.sense = sense.clone();
@@ -708,17 +806,29 @@ fn parse_upf_file(
                 }
             }
             "set_retention" => {
-                model.retentions.push(Retention {
-                    name: name.clone(),
-                    domain: a.opts.get("domain").cloned().unwrap_or_default(),
+                let mut strategy = Retention {
+                    name: model.scoped(&name),
+                    domain: a.opts.get("domain").map(|d| model.scoped(d)).unwrap_or_default(),
                     elements: lst("elements").iter().map(|e| model.scoped(e)).collect(),
-                });
+                    exclude_elements: lst("exclude_elements").iter().map(|e| model.scoped(e)).collect(),
+                };
+                if a.flags.iter().any(|f| f == "update")
+                    && let Some(existing) = model.retentions.iter_mut().find(|r| {
+                        r.name == strategy.name
+                            && (strategy.domain.is_empty() || r.domain == strategy.domain)
+                    })
+                {
+                    existing.elements.append(&mut strategy.elements);
+                    existing.exclude_elements.append(&mut strategy.exclude_elements);
+                } else {
+                    model.retentions.push(strategy);
+                }
             }
             "set_retention_control" => {}
             "set_level_shifter" => {
                 model.level_shifters.push((
-                    name.clone(),
-                    a.opts.get("domain").cloned().unwrap_or_default(),
+                    model.scoped(&name),
+                    a.opts.get("domain").map(|d| model.scoped(d)).unwrap_or_default(),
                 ));
             }
             "add_port_state" => {
@@ -740,13 +850,13 @@ fn parse_upf_file(
             }
             "create_pst" => {
                 model.psts.push(Pst {
-                    name: name.clone(),
+                    name: model.scoped(&name),
                     supplies: lst("supplies").iter().map(|s| model.scoped(s)).collect(),
                     states: Vec::new(),
                 });
             }
             "add_pst_state" => {
-                let pst = a.opts.get("pst").cloned().unwrap_or_default();
+                let pst = a.opts.get("pst").map(|p| model.scoped(p)).unwrap_or_default();
                 let st = lst("state");
                 match model.psts.iter_mut().find(|p| p.name == pst) {
                     Some(p) => p.states.push((name.clone(), st)),
@@ -770,6 +880,111 @@ fn parse_upf_file(
 // ---------------------------------------------------------------------------
 // Design resolution
 // ---------------------------------------------------------------------------
+
+/// Expand a declaration's unpacked dimensions into element names:
+/// `arr[0]`, `arr[1]`, or `arr[0][0]` for a 2-D array. `None` when a
+/// dimension is not statically bounded (queue, associative, dynamic array)
+/// or the expansion would be unreasonably large.
+fn unpacked_elem_names(name: &str, dims: &[UnpackedDimension]) -> Option<Vec<String>> {
+    const MAX_ELEMS: usize = 4096;
+    let mut names = vec![name.to_string()];
+    for d in dims {
+        let (lo, hi) = match d {
+            UnpackedDimension::Range { left, right, .. } => {
+                let l = crate::elaborate::const_eval_i64_with_params(left, None)?;
+                let r = crate::elaborate::const_eval_i64_with_params(right, None)?;
+                (l.min(r), l.max(r))
+            }
+            UnpackedDimension::Expression { expr, .. } => {
+                let n = crate::elaborate::const_eval_i64_with_params(expr, None)?;
+                if n <= 0 {
+                    return None;
+                }
+                (0, n - 1)
+            }
+            _ => return None,
+        };
+        let span = hi.checked_sub(lo)?.checked_add(1)?;
+        if span <= 0 || (span as usize).saturating_mul(names.len()) > MAX_ELEMS {
+            return None;
+        }
+        let mut next = Vec::with_capacity(span as usize * names.len());
+        for nm in &names {
+            for i in lo..=hi {
+                next.push(format!("{}[{}]", nm, i));
+            }
+        }
+        names = next;
+    }
+    Some(names)
+}
+
+struct CorruptSignal {
+    path: String,
+    value: &'static str,
+}
+
+/// IEEE 1801 §4.4: corrupt each storage element using the HDL default for
+/// its type. Unpacked arrays and structs have independent element storage.
+fn corrupt_decl(
+    m: &ModuleDeclaration,
+    path: &str,
+    dims: &[UnpackedDimension],
+    dt: Option<&DataType>,
+    skip: &[String],
+    out: &mut Vec<CorruptSignal>,
+    depth: usize,
+) {
+    if depth > 32 || skip.iter().any(|element| within_element(path, element)) {
+        return;
+    }
+    if !dims.is_empty() {
+        if let Some(elements) = unpacked_elem_names(path, dims) {
+            for element in elements {
+                corrupt_decl(m, &element, &[], dt, skip, out, depth + 1);
+            }
+        }
+        return;
+    }
+    let value = match dt {
+        Some(DataType::TypeReference { name, .. }) => {
+            if let Some(td) = m.items.iter().find_map(|item| match item {
+                ModuleItem::TypedefDeclaration(td) if name.scopes.is_empty()
+                    && td.name.name == name.name.name => Some(td),
+                _ => None,
+            }) {
+                corrupt_decl(m, path, &td.dimensions, Some(&td.data_type), skip, out, depth + 1);
+                return;
+            }
+            "'x"
+        }
+        Some(DataType::Struct(su)) => {
+            if !su.packed {
+                for member in &su.members {
+                    for decl in &member.declarators {
+                        let field = format!("{path}.{}", decl.name.name);
+                        corrupt_decl(m, &field, &decl.dimensions, Some(&member.data_type), skip, out, depth + 1);
+                    }
+                }
+                return;
+            }
+            "'x"
+        }
+        Some(DataType::Real { .. }) => "0.0",
+        Some(DataType::Simple { kind: SimpleType::String, .. }) => "\"\"",
+        Some(DataType::Simple { kind: SimpleType::Event | SimpleType::Chandle, .. }) => return,
+        _ => "'x",
+    };
+    if !out.iter().any(|signal| signal.path == path) {
+        out.push(CorruptSignal { path: path.to_string(), value });
+    }
+}
+
+fn within_element(signal: &str, element: &str) -> bool {
+    element.is_empty()
+        || signal == element
+        || signal.strip_prefix(element).is_some_and(|tail| tail.starts_with(['.', '[']))
+}
 
 struct Design<'a> {
     modules: HashMap<String, &'a ModuleDeclaration>,
@@ -912,78 +1127,51 @@ impl<'a> Design<'a> {
         }
     }
 
-    /// Hierarchical names (relative to `prefix`) of everything in `m` that a
-    /// power-down corrupts: scalar/vector variables, nets and outputs, and
-    /// the same inside sub-instances. Inputs are the parent's nets and are
-    /// left alone; arrays and non-integral types are skipped.
+    /// Storage in this instance and its descendants. An input remains
+    /// driven by the enclosing power domain.
     fn corruptible(
         &self,
         m: &'a ModuleDeclaration,
         prefix: &str,
         skip: &[String],
-        out: &mut Vec<String>,
+        out: &mut Vec<CorruptSignal>,
         depth: usize,
     ) {
-        if depth > 32 || skip.iter().any(|s| s == prefix) {
+        if depth > 32 || skip.iter().any(|element| within_element(prefix, element)) {
             return;
         }
         let inputs = Self::input_ports(m);
-        let ok_type = |dt: &DataType| {
-            !matches!(
-                dt,
-                DataType::Real { .. }
-                    | DataType::Simple {
-                        kind: SimpleType::String,
-                        ..
-                    }
-                    | DataType::Simple {
-                        kind: SimpleType::Event,
-                        ..
-                    }
-                    | DataType::Simple {
-                        kind: SimpleType::Chandle,
-                        ..
-                    }
-            )
-        };
-        let push = |name: &str, out: &mut Vec<String>| {
+        let push_decl = |name: &str, dims: &[UnpackedDimension], dt: Option<&DataType>, out: &mut Vec<CorruptSignal>| {
             if !inputs.iter().any(|i| i == name) {
-                let full = Self::child_path(prefix, name);
-                // IEEE 1801 §6.48: skip individual retained variables/signals as
-                // well as whole excluded instances.
-                if !skip.iter().any(|s| s == &full) && !out.contains(&full) {
-                    out.push(full);
-                }
+                corrupt_decl(m, &Self::child_path(prefix, name), dims, dt, skip, out, 0);
             }
         };
-        for p in Self::output_ports(m) {
-            push(&p, out);
+        if let PortList::Ansi(ps) = &m.ports {
+            let mut last = None;
+            for p in ps {
+                if p.direction.is_some() {
+                    last = p.direction;
+                }
+                if matches!(last, Some(PortDirection::Output)) {
+                    push_decl(&p.name.name, &p.dimensions, p.data_type.as_ref(), out);
+                }
+            }
         }
         for it in &m.items {
             match it {
                 ModuleItem::NetDeclaration(nd) => {
-                    if ok_type(&nd.data_type) {
-                        for d in &nd.declarators {
-                            if d.dimensions.is_empty() {
-                                push(&d.name.name, out);
-                            }
-                        }
+                    for d in &nd.declarators {
+                        push_decl(&d.name.name, &d.dimensions, Some(&nd.data_type), out);
                     }
                 }
                 ModuleItem::DataDeclaration(dd) => {
-                    if ok_type(&dd.data_type) {
-                        for d in &dd.declarators {
-                            if d.dimensions.is_empty() {
-                                push(&d.name.name, out);
-                            }
-                        }
+                    for d in &dd.declarators {
+                        push_decl(&d.name.name, &d.dimensions, Some(&dd.data_type), out);
                     }
                 }
                 ModuleItem::PortDeclaration(pd) if pd.direction == PortDirection::Output => {
                     for d in &pd.declarators {
-                        if d.dimensions.is_empty() {
-                            push(&d.name.name, out);
-                        }
+                        push_decl(&d.name.name, &d.dimensions, Some(&pd.data_type), out);
                     }
                 }
                 _ => {}
@@ -999,9 +1187,8 @@ impl<'a> Design<'a> {
         }
     }
 
-    /// Parent-side net an instance's output port drives, when the actual is
-    /// a plain identifier.
-    fn output_actual(
+    /// Parent-side net connected to an instance port.
+    fn port_actual(
         m: &ModuleDeclaration,
         hi: &crate::ast::decl::HierarchicalInstance,
         sub: &ModuleDeclaration,
@@ -1247,6 +1434,24 @@ fn generate(
         } else {
             conds.join(" || ")
         };
+        // IEEE 1801-2018 §6.22: when an off_state is explicitly declared it
+        // shall be an error for it to evaluate True while any on_state is
+        // also True. Evaluate the off_state expressions with the same control
+        // map as the on_states, and emit a run-time $error on the conflict.
+        // (Without an explicit off_state the output is OFF whenever no
+        // on_state holds, which the assignment below already models.)
+        let off_conds: Vec<String> = sw
+            .off_states
+            .iter()
+            .map(|(_, b)| format!("({})", bool_expr(b, &ctrl, &mut warnings)))
+            .collect();
+        if !off_conds.is_empty() {
+            let off = off_conds.join(" || ");
+            items.push_str(&format!(
+                "  always @* begin\n    if (({on}) === 1'b1 && ({off}) === 1'b1) $error(\"[UPF] Time: %0t, power switch '{n}': off_state is True while an on_state is also True (IEEE 1801-2018 6.22)\", $time);\n  end\n",
+                on = cond, off = off, n = sw.name
+            ));
+        }
         let (i, o) = (sup(&sw.input.1), sup(&sw.output.1));
         items.push_str(&format!(
             "  assign {o} = ({c}) ? {i} : (({c}) === 1'b0 ? 1'b0 : 1'bx);\n  always @* {o}_v = ({c}) ? {i}_v : 0.0;\n",
@@ -1274,16 +1479,12 @@ fn generate(
         ));
     }
 
-    // Retention: elements exempt from corruption.
-    let retained: Vec<String> = model
-        .retentions
-        .iter()
-        .flat_map(|r| {
-            r.elements
-                .iter()
-                .map(|e| format!("{}{}", scope_dot, e.replace('/', ".")))
-        })
-        .collect();
+    // Each strategy subtracts its own exclusions from its selected storage.
+    let retention: Vec<_> = model.retentions.iter().map(|r| {
+        let includes: Vec<_> = r.elements.iter().map(|e| hier(e)).collect();
+        let excludes: Vec<_> = r.exclude_elements.iter().map(|e| hier(e)).collect();
+        (&r.domain, includes, excludes)
+    }).collect();
 
     // Isolation: resolve ports to parent nets.
     struct IsoPort {
@@ -1332,46 +1533,38 @@ fn generate(
             ));
             continue;
         };
-        // (element instance path, port) pairs
-        let mut targets: Vec<(String, String)> = Vec::new();
-        if !iso.elements.is_empty() {
-            for e in &iso.elements {
-                match e.rsplit_once('/') {
-                    Some((inst, port)) => targets.push((inst.to_string(), port.to_string())),
-                    None => {
-                        // whole element: all its outputs
-                        let segs: Vec<String> = e
-                            .split('/')
-                            .filter(|s| !s.is_empty())
-                            .map(String::from)
-                            .collect();
-                        if let Some(m) = design.module_at(scope_mod, &segs) {
-                            for p in Design::output_ports(m) {
-                                targets.push((e.clone(), p));
-                            }
-                        }
-                    }
-                }
+        let applies = iso.applies_to.as_deref().unwrap_or("outputs");
+        if !matches!(applies, "inputs" | "outputs" | "both") {
+            warnings.push(format!(
+                "isolation strategy '{}': -applies_to {} not simulated",
+                iso.name, applies
+            ));
+            continue;
+        }
+        let selected_ports = |m: &ModuleDeclaration| {
+            let mut ports = Vec::new();
+            if applies != "outputs" {
+                ports.extend(Design::input_ports(m));
             }
-        } else {
-            let applies = iso.applies_to.clone().unwrap_or_else(|| "outputs".into());
-            if applies != "outputs" && applies != "both" {
-                warnings.push(format!(
-                    "isolation strategy '{}': -applies_to {} not simulated (outputs only)",
-                    iso.name, applies
-                ));
-                continue;
+            if applies != "inputs" {
+                ports.extend(Design::output_ports(m));
             }
-            for e in &dom.elements {
-                let segs: Vec<String> = e
-                    .split('/')
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect();
-                if let Some(m) = design.module_at(scope_mod, &segs) {
-                    for p in Design::output_ports(m) {
-                        targets.push((e.clone(), p));
-                    }
+            ports
+        };
+        let path = |name: &str| -> Vec<String> {
+            name.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect()
+        };
+        let mut targets = Vec::new();
+        let elements = if iso.elements.is_empty() { &dom.elements } else { &iso.elements };
+        for element in elements {
+            if let Some(m) = design.module_at(scope_mod, &path(element)) {
+                targets.extend(selected_ports(m).into_iter().map(|port| (element.clone(), port)));
+            } else if !iso.elements.is_empty() {
+                let (instance, port) = element.rsplit_once('/').unwrap_or(("", element));
+                if let Some(m) = design.module_at(scope_mod, &path(instance))
+                    && selected_ports(m).iter().any(|name| name == port)
+                {
+                    targets.push((instance.to_owned(), port.to_owned()));
                 }
             }
         }
@@ -1409,7 +1602,7 @@ fn generate(
             else {
                 continue;
             };
-            let Some(actual) = Design::output_actual(parent_mod, hi, sub_mod, &port) else {
+            let Some(actual) = Design::port_actual(parent_mod, hi, sub_mod, &port) else {
                 warnings.push(format!("isolation strategy '{}': port '{}' actual is not a plain net; not simulated", iso.name, key));
                 continue;
             };
@@ -1445,25 +1638,37 @@ fn generate(
         }
     }
     for (sig, active, ports) in &by_signal {
-        items.push_str(&format!(
-            "  always @({sig}) begin\n    if ({sig} === {active}) begin\n"
-        ));
+        // Build the clamp/corrupt/release body once and use it in both the
+        // initial block and the always block. Two IEEE 1801 rules:
+        //  - `always @(sig)` does not fire for a variable's time-0 initializer,
+        //    so a signal already active at time 0 must be handled by `initial`.
+        //  - §9.8: an unknown isolation_signal produces the corrupted value
+        //    (x), not the driver value. Only a known inactive level releases.
+        let inactive = if *active == "1'b1" { "1'b0" } else { "1'b1" };
+        let mut body = format!("    if ({sig} === {active}) begin\n");
         for p in ports {
-            items.push_str(&format!("      force {} = {};\n", p.parent, p.clamp));
-            items.push_str(&format!(
+            body.push_str(&format!("      force {} = {};\n", p.parent, p.clamp));
+            body.push_str(&format!(
                 "      $display(\"[UPF] Time: %0t, Isolation enabled (strategy {}) on port '{}', clamp {}\", $time);\n",
                 p.strategy, p.port_path, p.clamp.trim_start_matches('\'')
             ));
         }
-        items.push_str("    end else begin\n");
+        body.push_str(&format!("    end else if ({sig} === {inactive}) begin\n"));
         for p in ports {
-            items.push_str(&format!("      release {};\n", p.parent));
-            items.push_str(&format!(
+            body.push_str(&format!("      release {};\n", p.parent));
+            body.push_str(&format!(
                 "      $display(\"[UPF] Time: %0t, Isolation disabled (strategy {}) on port '{}'\", $time);\n",
                 p.strategy, p.port_path
             ));
         }
-        items.push_str("    end\n  end\n");
+        // x/z control: corrupt the isolated net to x (IEEE 1801 §9.8).
+        body.push_str("    end else begin\n");
+        for p in ports {
+            body.push_str(&format!("      force {} = 'x;\n", p.parent));
+        }
+        body.push_str("    end\n");
+        items.push_str(&format!("  initial begin\n{body}  end\n"));
+        items.push_str(&format!("  always @({sig}) begin\n{body}  end\n"));
     }
 
     // Power domains: state, corruption, messages.
@@ -1484,31 +1689,14 @@ fn generate(
             continue;
         };
         let pd = format!("upf_pd__{}", mangle(&dom.name));
-        items.push_str(&format!("  wire {} = {} & {};\n", pd, sup(pw), sup(gd)));
-        let mut dom_skip = retained.clone();
-        let mut dom_exclude = Vec::new();
-        for ex in &dom.exclude_elements {
-            let ex_h = hier(ex);
-            if !dom_skip.contains(&ex_h) {
-                dom_skip.push(ex_h.clone());
-            }
-            if !dom_exclude.contains(&ex_h) {
-                dom_exclude.push(ex_h);
-            }
-        }
-        // Only this domain's retention strategies.
-        let mine: Vec<String> = model
-            .retentions
-            .iter()
-            .filter(|r| r.domain == dom.name)
-            .flat_map(|r| {
-                r.elements
-                    .iter()
-                    .map(|e| format!("{}{}", scope_dot, e.replace('/', ".")))
-            })
-            .collect();
-        let mut targets: Vec<String> = Vec::new();
-        let mut ret_targets: Vec<String> = Vec::new();
+        items.push_str(&format!(
+            "  wire {pd} = {} & {};\n  bit {pd}__startup_done = 0;\n",
+            sup(pw),
+            sup(gd)
+        ));
+        let domain_exclusions: Vec<_> = dom.exclude_elements.iter().map(|e| hier(e)).collect();
+        let mut targets = Vec::new();
+        let mut ret_targets = Vec::new();
         for e in &dom.elements {
             let segs: Vec<String> = e
                 .split('/')
@@ -1519,27 +1707,7 @@ fn generate(
             match design.module_at(scope_mod, &segs) {
                 Some(m) => {
                     let prefix = hier(e);
-                    design.corruptible(m, &prefix, &dom_skip, &mut targets, 0);
-                    // IEEE 1801 §6.49 (core#337): retained elements in this
-                    // domain keep their power-down value and must not accept
-                    // writes while the domain is powered down.
-                    if !mine.is_empty() {
-                        let mut all_in_dom = Vec::new();
-                        design.corruptible(m, &prefix, &dom_exclude, &mut all_in_dom, 0);
-                        for sig in all_in_dom {
-                            if !targets.contains(&sig)
-                                && mine.iter().any(|r| {
-                                    sig == *r
-                                        || (sig.len() > r.len()
-                                            && sig.starts_with(r.as_str())
-                                            && sig.as_bytes()[r.len()] == b'.')
-                                })
-                                && !ret_targets.contains(&sig)
-                            {
-                                ret_targets.push(sig);
-                            }
-                        }
-                    }
+                    design.corruptible(m, &prefix, &domain_exclusions, &mut targets, 0);
                 }
                 None => warnings.push(format!(
                     "power domain '{}': element '{}' not found",
@@ -1547,6 +1715,24 @@ fn generate(
                 )),
             }
         }
+        // §6.49: freeze storage retained by this domain and corrupt
+        // only storage outside the union of the retention strategies.
+        targets.retain(|signal| {
+            let mut kept = false;
+            let mut owned = false;
+            for (domain, includes, excludes) in &retention {
+                if includes.iter().any(|e| within_element(&signal.path, e))
+                    && !excludes.iter().any(|e| within_element(&signal.path, e))
+                {
+                    kept = true;
+                    owned |= *domain == &dom.name;
+                }
+            }
+            if owned {
+                ret_targets.push(signal.path.clone());
+            }
+            !kept
+        });
         let iso_checks: Vec<String> = iso_ports
             .iter()
             .filter(|p| model.isolations.iter().any(|s| s.name == p.strategy && s.domain == dom.name))
@@ -1561,16 +1747,18 @@ fn generate(
         let mut forces = String::new();
         let mut holds = String::new();
         let mut releases = String::new();
-        for t in &targets {
-            forces.push_str(&format!("      force {} = 'x;\n", t));
-            releases.push_str(&format!("      release {};\n", t));
+        for target in &targets {
+            forces.push_str(&format!("      force {} = {};\n", target.path, target.value));
+            releases.push_str(&format!("      release {};\n", target.path));
         }
         for r in &ret_targets {
             holds.push_str(&format!("        force {r} = {r};\n"));
             releases.push_str(&format!("      release {r};\n"));
         }
+        // Wait for active-region supply calls before corrupting a domain
+        // that may already power up in the first simulation slot.
         items.push_str(&format!(
-            "  always @({pd}) begin\n    if ({pd} === 1'b1) begin\n{rel}      $display(\"[UPF] Time: %0t, Power domain '{d}' is powered up\", $time);\n    end else begin\n      if ($time != 0) begin\n{iso}{hold}      end\n{frc}      if ($time != 0) $display(\"[UPF] Time: %0t, Power domain '{d}' is powered down\", $time);\n    end\n  end\n  initial begin\n    if ({pd} !== 1'b1) begin\n{frc}    end\n  end\n",
+            "  always @({pd}) begin\n    if ({pd} === 1'b1) begin\n{rel}      $display(\"[UPF] Time: %0t, Power domain '{d}' is powered up\", $time);\n    end else if ({pd}__startup_done) begin\n      if ($time != 0) begin\n{iso}{hold}      end\n{frc}      if ($time != 0) $display(\"[UPF] Time: %0t, Power domain '{d}' is powered down\", $time);\n    end\n  end\n  initial begin\n    #0;\n    {pd}__startup_done = 1;\n    if ({pd} !== 1'b1) begin\n{frc}    end\n  end\n",
             pd = pd, d = dom.name, rel = releases, frc = forces, iso = iso_checks.concat(), hold = holds
         ));
         report.push(format!(
@@ -1580,10 +1768,10 @@ fn generate(
             pw,
             gd,
             targets.len(),
-            if mine.is_empty() {
+            if ret_targets.is_empty() {
                 String::new()
             } else {
-                format!(", retention exempt: {}", mine.join(","))
+                format!(", retention exempt: {}", ret_targets.join(","))
             }
         ));
     }
@@ -1606,24 +1794,36 @@ fn generate(
         report.push(format!("warning: {}", w));
     }
 
-    // UPF package: supply functions write the top module's state hierarchically.
-    let known_supplies = if nets.is_empty() {
+    // A supply port connected to a net names the same supply state.
+    let mut supply_paths: Vec<(&str, &str)> = nets
+        .iter()
+        .map(|net| (net.as_str(), net.as_str()))
+        .collect();
+    for (port, _) in &model.ports {
+        if let Some(net) = model.net_of_port.get(port)
+            && !nets.contains(port)
+            && !supply_paths.iter().any(|(name, _)| *name == port)
+        {
+            supply_paths.push((port, net));
+        }
+    }
+    let known_supplies = if supply_paths.is_empty() {
         "none".to_string()
     } else {
-        nets.join(", ")
+        supply_paths.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ")
     };
     let mut pkg = String::new();
     pkg.push_str("package UPF;\n");
     pkg.push_str(
         "  function automatic int upf_apply(string fn_name, string path, bit on, real v);\n    case (path)\n",
     );
-    for n in &nets {
-        let s = sup(n);
+    for &(path, net) in &supply_paths {
+        let s = sup(net);
         pkg.push_str(&format!(
             "      \"{}\", \"{}\", \"{}\": begin\n        {t}.{s}_v = on ? v : 0.0;\n        {t}.{s} = on ? 1'b1 : 1'b0;\n      end\n",
-            sv_str(&slash_path(n)),
-            sv_str(&slash_path(n).trim_start_matches('/').replace('/', ".")),
-            sv_str(n),
+            sv_str(&slash_path(path)),
+            sv_str(&slash_path(path).trim_start_matches('/').replace('/', ".")),
+            sv_str(path),
             t = top_name,
             s = s
         ));
@@ -1636,26 +1836,26 @@ fn generate(
     pkg.push_str("  function automatic int supply_partial_on(string path, real value = 1.0);\n    if (!upf_apply(\"supply_partial_on\", path, 1'b1, value)) return 0;\n    $display(\"[UPF] Time: %0t, Supply PARTIAL_ON applied on '%s', Voltage = %0f\", $time, path, value);\n    return 1;\n  endfunction\n");
     pkg.push_str("  function automatic int supply_off(string path);\n    if (!upf_apply(\"supply_off\", path, 1'b0, 0.0)) return 0;\n    $display(\"[UPF] Time: %0t, Supply OFF applied on '%s'\", $time, path);\n    return 1;\n  endfunction\n");
     pkg.push_str("  function automatic int get_supply_on_state(string path);\n    case (path)\n");
-    for n in &nets {
+    for &(path, net) in &supply_paths {
         pkg.push_str(&format!(
             "      \"{}\", \"{}\", \"{}\": return ({t}.{s} === 1'b1) ? 1 : 0;\n",
-            sv_str(&slash_path(n)),
-            sv_str(&slash_path(n).trim_start_matches('/').replace('/', ".")),
-            sv_str(n),
+            sv_str(&slash_path(path)),
+            sv_str(&slash_path(path).trim_start_matches('/').replace('/', ".")),
+            sv_str(path),
             t = top_name,
-            s = sup(n)
+            s = sup(net)
         ));
     }
     pkg.push_str("      default: return 0;\n    endcase\n  endfunction\n");
     pkg.push_str("  function automatic real get_supply_voltage(string path);\n    case (path)\n");
-    for n in &nets {
+    for &(path, net) in &supply_paths {
         pkg.push_str(&format!(
             "      \"{}\", \"{}\", \"{}\": return {t}.{s}_v;\n",
-            sv_str(&slash_path(n)),
-            sv_str(&slash_path(n).trim_start_matches('/').replace('/', ".")),
-            sv_str(n),
+            sv_str(&slash_path(path)),
+            sv_str(&slash_path(path).trim_start_matches('/').replace('/', ".")),
+            sv_str(path),
             t = top_name,
-            s = sup(n)
+            s = sup(net)
         ));
     }
     pkg.push_str("      default: return 0.0;\n    endcase\n  endfunction\n");
@@ -1812,6 +2012,72 @@ create_supply_net VDD -domain PD_TOP
 create_supply_net VSS -domain PD_TOP
 set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
 ";
+
+    /// IEEE 1801 §8.1: UPF commands take effect immediately when executed by
+    /// a Tcl interpreter, so a `set` must be visible to `$var` in the commands
+    /// that follow in the same file. Regression: the whole file used to be
+    /// tokenized before any command ran, leaving `$var` literal.
+    #[test]
+    fn set_expands_variable_for_later_commands_in_same_file() {
+        let upf = "
+set_design_top top
+set PWR VDD
+set GND VSS
+create_power_domain PD_TOP -elements {.}
+create_supply_net $PWR -domain PD_TOP
+create_supply_net $GND -domain PD_TOP
+set_domain_supply_net PD_TOP -primary_power_net $PWR -primary_ground_net $GND
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            glue.package.contains("\"/top/VDD\""),
+            "$PWR must expand to VDD in the generated supply package:\n{}",
+            glue.package
+        );
+        assert!(
+            !glue.package.contains("$PWR"),
+            "literal $PWR must not leak into the generated package:\n{}",
+            glue.package
+        );
+    }
+
+    /// IEEE 1801 §6.22: multiple -control_port options declare multiple
+    /// control ports, and an -on_state Boolean may reference any of them.
+    /// Regression: only the last -control_port survived option parsing, so
+    /// the first on_state's control became 1'bx and the switch never turned on.
+    #[test]
+    fn all_power_switch_control_ports_are_collected() {
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_power_switch SW1 -input_supply_port {vin VDD} -output_supply_port {vout VDD_SW} -control_port {a clk} -control_port {b d} -on_state {s1 vin {a}} -on_state {s2 vin {b}}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            !glue
+                .report
+                .iter()
+                .any(|r| r.contains("unknown control port")),
+            "both controls should resolve; report:\n{:#?}",
+            glue.report
+        );
+        assert!(
+            glue.items.contains("((clk) || (d))"),
+            "on_state condition must OR both controls (clk, d), not 1'bx:\n{}",
+            glue.items
+        );
+        let sw_report = glue
+            .report
+            .iter()
+            .find(|r| r.starts_with("power switch SW1:"))
+            .expect("power switch report");
+        assert!(
+            sw_report.contains("a=clk,b=d"),
+            "report must list both control ports: {sw_report}"
+        );
+    }
 
     /// IEEE 1801 §6.11: `-elements {.}` names the scope instance. When the
     /// scope is the root module the glue sits in that module, so its signals
@@ -2014,6 +2280,86 @@ set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_sign
         }
     }
 
+    /// IEEE 1801 §6.41: isolation must clamp whenever the control matches its
+    /// sense, including at time 0. `always @(sig)` does not fire for a
+    /// variable's time-0 initializer, so an initial block is also required.
+    #[test]
+    fn isolation_active_at_time_zero_is_clamped() {
+        let design = "
+module core(input logic iso, output logic q);
+  assign q = 1'b1;
+endmodule
+module tb;
+  logic iso = 1'b1;
+  logic q;
+  core dut(.iso(iso), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top core
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_signal iso -isolation_sense high
+";
+        let glue = glue_for(design, "tb", upf, Some("/tb/dut"));
+        // The initial block must apply the same clamps as the always block.
+        let init = glue
+            .items
+            .split("  initial begin\n")
+            .find(|seg| seg.contains("force q = '0;"))
+            .expect("isolation force must appear inside an initial block");
+        assert!(
+            init.contains("iso === 1'b1"),
+            "initial block must test the isolation signal:\n{}",
+            init
+        );
+        assert!(
+            glue.items.contains("always @(dut.iso) begin"),
+            "the always block must remain for later changes:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §9.8: an unknown isolation_signal corrupts the isolated
+    /// output (x), rather than passing through the driver value.
+    #[test]
+    fn unknown_isolation_signal_corrupts_output() {
+        let design = "
+module core(input logic iso, output logic q);
+  assign q = 1'b1;
+endmodule
+module tb;
+  logic iso = 1'bx;
+  logic q;
+  core dut(.iso(iso), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top core
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_signal iso -isolation_sense high
+";
+        let glue = glue_for(design, "tb", upf, Some("/tb/dut"));
+        assert!(
+            glue.items.contains("dut.iso === 1'b0"),
+            "a known-inactive level must release:\n{}",
+            glue.items
+        );
+        // The x branch must force the isolated parent net to x (the domain
+        // block also forces dut.q, so match the plain `force q` from the
+        // isolation body specifically).
+        assert!(
+            glue.items.contains("force q = 'x;"),
+            "unknown isolation signal must corrupt the output to x:\n{}",
+            glue.items
+        );
+    }
+
     /// IEEE 1801 §6.48 (core#329): a leaf variable named by `set_retention
     /// -elements {u_ret/r}` is excluded from corruption while siblings are not.
     #[test]
@@ -2114,5 +2460,319 @@ set_retention ret0 -domain PD_SW -elements {u_ret}
             "retained r must be released on power-up:\n{}",
             glue.items
         );
+    }
+    /// IEEE 1801-2018 §6.22: an explicitly declared off_state shall be an
+    /// error if it evaluates True while an on_state is also True. The
+    /// off_state expression must be parsed against the control map (so its
+    /// controls resolve) and guarded with a run-time $error.
+    #[test]
+    fn explicit_off_state_conflict_is_reported() {
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_power_switch SW1 -input_supply_port {vin VDD} -output_supply_port {vout VDD_SW} -control_port {a clk} -on_state {s1 vin {a}} -off_state {s0 {a}}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            !glue.report.iter().any(|r| r.contains("unknown control port")),
+            "off_state control must resolve; report:\n{:#?}",
+            glue.report
+        );
+        assert!(
+            glue.items.contains("off_state is True while an on_state is also True"),
+            "an off_state/on_state overlap must emit $error:\n{}",
+            glue.items
+        );
+        // The conflict guard must test both the on and off conditions.
+        assert!(
+            glue.items.contains("=== 1'b1 &&") && glue.items.contains("&& ((clk)) === 1'b1"),
+            "conflict guard must AND the on/off conditions:\n{}",
+            glue.items
+        );
+    }
+    /// IEEE 1801 §4.4: the corrupt value of a state element or net is the
+    /// HDL's default initial value for its type. For an unpacked array (or a
+    /// typedef'd array type) that is an array of X — every element must be
+    /// corrupted, not skipped.
+    #[test]
+    fn unpacked_array_elements_are_corrupted() {
+        let design = "
+module blk(input logic clk, output logic [3:0] q);
+  logic [3:0] arr [0:1];
+  logic [3:0] two_d [0:1][0:1];
+  typedef logic [3:0] arr_t [0:2];
+  arr_t td;
+  assign q = arr[0];
+endmodule
+module top;
+  logic clk = 0; logic [3:0] q;
+  blk u_b(.clk(clk), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u_b}
+create_supply_net VDD -domain PD
+create_supply_net VSS -domain PD
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+";
+        let glue = glue_for(design, "top", upf, None);
+        for want in [
+            "force u_b.arr[0] = 'x;",
+            "force u_b.arr[1] = 'x;",
+            "force u_b.two_d[0][0] = 'x;",
+            "force u_b.two_d[1][1] = 'x;",
+            "force u_b.td[0] = 'x;",
+            "force u_b.td[2] = 'x;",
+        ] {
+            assert!(glue.items.contains(want), "missing `{want}`:\n{}", glue.items);
+        }
+    }
+
+    /// IEEE 1801 §5.8 scoping: inside `set_scope` / `load_upf -scope`,
+    /// object names are relative to the current scope. An isolation signal
+    /// and a power switch control signal are HDL signals and must be
+    /// resolved below the scope instance, like elements and supply nets.
+    #[test]
+    fn scoped_isolation_signal_and_switch_control_resolve_below_scope() {
+        let design = "
+module sub(input logic iso_n, input logic sw_en, output logic q);
+  assign q = 1'b1;
+endmodule
+module top;
+  logic iso_n = 0; logic sw_en = 0; logic q;
+  sub u_sub(.iso_n(iso_n), .sw_en(sw_en), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top top
+set_scope u_sub
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_supply_port VDD
+create_supply_port VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD -elements {.}
+set_domain_supply_net PD -primary_power_net VDD_SW -primary_ground_net VSS
+set_isolation iso0 -domain PD -clamp_value 0 -isolation_signal iso_n -isolation_sense high
+create_power_switch SW -input_supply_port {vin VDD} -output_supply_port {vout VDD_SW} -control_port {en sw_en} -on_state {on vin {en}}
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            glue.items.contains("always @(u_sub.iso_n)"),
+            "isolation signal must be resolved under the scope:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("u_sub.sw_en"),
+            "switch control signal must be resolved under the scope:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §5.3.3.3: a name starting with `/` is design-relative and
+    /// rooted in the design top instance, independent of the current scope.
+    #[test]
+    fn design_relative_names_are_rooted_at_the_design_top() {
+        let design = "
+module sub(input logic iso_n, input logic sw_en, output logic q);
+  assign q = 1'b1;
+endmodule
+module top;
+  logic iso_n = 0; logic sw_en = 0; logic q;
+  sub u_sub(.iso_n(iso_n), .sw_en(sw_en), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_supply_port VDD
+create_supply_port VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD -elements {/u_sub}
+set_domain_supply_net PD -primary_power_net VDD_SW -primary_ground_net VSS
+set_isolation iso0 -domain PD -clamp_value 0 -isolation_signal /u_sub/iso_n -isolation_sense high
+create_power_switch SW -input_supply_port {vin VDD} -output_supply_port {vout VDD_SW} -control_port {en /u_sub/sw_en} -on_state {on vin {en}}
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            glue.items.contains("always @(u_sub.iso_n)"),
+            "design-relative isolation signal not resolved:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("u_sub.sw_en"),
+            "design-relative switch control not resolved:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.52: `set_scope .` leaves the current scope unchanged,
+    /// so names in the commands that follow stay below the scoped instance.
+    #[test]
+    fn set_scope_dot_leaves_current_scope_unchanged() {
+        let design = "
+module sub(input logic iso_n, output logic q);
+  assign q = 1'b1;
+endmodule
+module top;
+  logic iso_n = 0; logic q;
+  sub u_sub(.iso_n(iso_n), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_port VDD
+create_supply_port VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+set_scope u_sub
+set_scope .
+create_power_domain PD -elements {.}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -clamp_value 0 -isolation_signal iso_n -isolation_sense high
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            glue.items.contains("always @(u_sub.iso_n)"),
+            "set_scope . must keep u_sub as current scope:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("force u_sub.q = 'x;"),
+            "domain element must remain u_sub:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.17 / §6.41: a power domain or strategy name is a simple
+    /// name rooted in the current scope, so two scoped UPF fragments can
+    /// each declare `PD` / `iso0` without colliding.
+    #[test]
+    fn named_upf_objects_are_scoped() {
+        let design = "
+module sub(input logic iso_n, output logic q);
+  assign q = 1'b1;
+endmodule
+module top;
+  logic iso_n = 0; logic q1, q2;
+  sub u1(.iso_n(iso_n), .q(q1));
+  sub u2(.iso_n(iso_n), .q(q2));
+endmodule
+";
+        let upf = "
+set_design_top top
+set_scope u1
+create_supply_net VDD
+create_supply_net VSS
+create_supply_port VDD
+create_supply_port VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD -elements {.}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -elements {.} -clamp_value 0
+set_isolation_control iso0 -domain PD -isolation_signal iso_n -isolation_sense high
+set_scope ..
+set_scope u2
+create_supply_net VDD
+create_supply_net VSS
+create_supply_port VDD
+create_supply_port VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD -elements {.}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -elements {.} -clamp_value 0
+set_isolation_control iso0 -domain PD -isolation_signal iso_n -isolation_sense high
+";
+        let glue = glue_for(design, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("power domain u1/PD: elements [u1], power u1/VDD, ground u1/VSS"),
+            "domain u1/PD report wrong:\n{report}"
+        );
+        assert!(
+            report.contains("power domain u2/PD: elements [u2], power u2/VDD, ground u2/VSS"),
+            "domain u2/PD report wrong:\n{report}"
+        );
+        assert!(
+            report.contains("isolation u1/iso0 on u1/PD:") && report.contains("isolation u2/iso0 on u2/PD:"),
+            "scoped isolation strategies missing:\n{report}"
+        );
+        assert!(
+            glue.items.contains("upf_pd__u1_PD = upf__u1_VDD & upf__u1_VSS")
+                && glue.items.contains("upf_pd__u2_PD = upf__u2_VDD & upf__u2_VSS"),
+            "domain supplies mixed across scopes:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("always @(u1.iso_n)") && glue.items.contains("always @(u2.iso_n)"),
+            "isolation controls mixed across scopes:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.17: `create_power_domain PD -update -elements {...}` adds
+    /// to the domain defined in the same scope instead of creating a second
+    /// domain with the same name (which would silently be always-on).
+    #[test]
+    fn create_power_domain_update_adds_elements() {
+        let design = "
+module dut(output logic q);
+  assign q = 1'b1;
+endmodule
+module top;
+  logic q1, q2;
+  dut u1(.q(q1));
+  dut u2(.q(q2));
+endmodule
+";
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_port VDD
+create_supply_port VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD -elements {u1}
+create_power_domain PD -update -elements {u2}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+";
+        let glue = glue_for(design, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("power domain PD: elements [u1, u2]"),
+            "-update must merge elements into PD:\n{report}"
+        );
+        assert!(
+            glue.items.contains("force u1.q = 'x;") && glue.items.contains("force u2.q = 'x;"),
+            "both updated elements must be corrupted:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.28: while a `load_upf -scope <inst>` file is parsed the
+    /// design top instance is that instance, so design-relative names there
+    /// are rooted at it rather than at the outermost design top.
+    #[test]
+    fn design_relative_names_follow_the_load_upf_scope_top() {
+        let mut m = Model::default();
+        assert_eq!(m.scoped("/u_sub/iso"), "u_sub/iso");
+        m.scope = "u_sub".to_string();
+        m.design_top_prefix = "u_sub".to_string();
+        assert_eq!(m.scoped("/iso"), "u_sub/iso");
+        assert_eq!(m.scoped("iso"), "u_sub/iso");
+        assert_eq!(m.scoped("leaf/iso"), "u_sub/leaf/iso");
     }
 }

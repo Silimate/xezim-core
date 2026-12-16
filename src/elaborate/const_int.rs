@@ -216,6 +216,7 @@ pub(super) fn const_eval_user_call(
         }
         _ => return None,
     };
+    let scoped_key = scoped_key.or_else(|| const_fn_lexical_key(&fname));
     let funcs = FUNCS_TLS.with(|cell| {
         cell.borrow()
             .as_ref()
@@ -224,20 +225,11 @@ pub(super) fn const_eval_user_call(
             })
             .cloned()
     })?;
-    // silimate: a bare call in a package function's body is that package's function,
-    // never the calling instance's (§26.3)
-    let pkg = CONST_FN_PACKAGE.with(|c| c.borrow().clone());
-    let scoped_key = scoped_key.or_else(|| {
-        let k = format!("{}::{fname}", pkg.as_deref()?);
-        funcs.contains_key(&k).then_some(k)
-    });
-    // /silimate
     // The instance's OWN declaration of a name it declares at its own scope
     // wins over whichever same-named function registered first design-wide
     // (`calcBaseAddrs` exists in both verilog-axi's `axi_interconnect` and
     // `axi_apb_bridge`; the bare-name table kept the wrong body).
-    // silimate: see above
-    let local_fd = if scoped_key.is_none() && pkg.is_none() {
+    let local_fd = if scoped_key.is_none() {
         CONST_FN_LOCAL_BODIES.with(|c| {
             c.borrow()
                 .as_ref()

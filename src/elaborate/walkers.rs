@@ -5,6 +5,15 @@ use super::*;
 /// Visit every expression reachable from a statement, in evaluation-agnostic
 /// order. Statement kinds with no expression payload are skipped.
 pub fn for_each_stmt_expr(stmt: &Statement, f: &mut dyn FnMut(&Expression)) {
+    for_each_stmt_expr_with_children(stmt, f, &mut |child, f| for_each_stmt_expr(child, f));
+}
+
+/// Visit this statement's expressions and let the caller handle each nested statement.
+pub(super) fn for_each_stmt_expr_with_children(
+    stmt: &Statement,
+    f: &mut dyn FnMut(&Expression),
+    child: &mut dyn FnMut(&Statement, &mut dyn FnMut(&Expression)),
+) {
     use crate::ast::stmt::StatementKind as K;
     match &stmt.kind {
         K::Expr(e) => f(e),
@@ -30,9 +39,9 @@ pub fn for_each_stmt_expr(stmt: &Statement, f: &mut dyn FnMut(&Expression)) {
             ..
         } => {
             f(condition);
-            for_each_stmt_expr(then_stmt, f);
+            child(then_stmt, f);
             if let Some(e) = else_stmt {
-                for_each_stmt_expr(e, f);
+                child(e, f);
             }
         }
         K::Case { expr, items, .. } => {
@@ -44,7 +53,7 @@ pub fn for_each_stmt_expr(stmt: &Statement, f: &mut dyn FnMut(&Expression)) {
                 if let Some(g) = &it.guard {
                     f(g);
                 }
-                for_each_stmt_expr(&it.stmt, f);
+                child(&it.stmt, f);
             }
         }
         K::For {
@@ -68,27 +77,27 @@ pub fn for_each_stmt_expr(stmt: &Statement, f: &mut dyn FnMut(&Expression)) {
             for st in step {
                 f(st);
             }
-            for_each_stmt_expr(body, f);
+            child(body, f);
         }
         K::Foreach { array, body, .. } => {
             f(array);
-            for_each_stmt_expr(body, f);
+            child(body, f);
         }
-        K::ForeachTail(ft) => for_each_stmt_expr(&ft.body, f),
+        K::ForeachTail(ft) => child(&ft.body, f),
         K::Forever { body }
         | K::ForeverTail { body }
-        | K::RsAction { body } => for_each_stmt_expr(body, f),
+        | K::RsAction { body } => child(body, f),
         K::While { condition, body } | K::DoWhile { body, condition } => {
             f(condition);
-            for_each_stmt_expr(body, f);
+            child(body, f);
         }
         K::Repeat { count, body } => {
             f(count);
-            for_each_stmt_expr(body, f);
+            child(body, f);
         }
         K::SeqBlock { stmts, .. } | K::ParBlock { stmts, .. } => {
             for st in stmts {
-                for_each_stmt_expr(st, f);
+                child(st, f);
             }
         }
         K::TimingControl { control, stmt } => {
@@ -107,16 +116,16 @@ pub fn for_each_stmt_expr(stmt: &Statement, f: &mut dyn FnMut(&Expression)) {
                 }
                 _ => {}
             }
-            for_each_stmt_expr(stmt, f);
+            child(stmt, f);
         }
         K::Wait { condition, stmt } => {
             f(condition);
-            for_each_stmt_expr(stmt, f);
+            child(stmt, f);
         }
         K::Assertion(a) => {
             f(&a.expr);
             for action in [&a.action, &a.else_action].into_iter().flatten() {
-                for_each_stmt_expr(action, f);
+                child(action, f);
             }
         }
         K::ProceduralContinuous(p) => {
@@ -140,7 +149,7 @@ pub fn for_each_stmt_expr(stmt: &Statement, f: &mut dyn FnMut(&Expression)) {
         }
         K::WaitOrder { pass, fail, .. } => {
             for action in [pass, fail].into_iter().flatten() {
-                for_each_stmt_expr(action, f);
+                child(action, f);
             }
         }
         K::Return(Some(e)) => f(e),
@@ -154,7 +163,7 @@ pub fn for_each_stmt_expr(stmt: &Statement, f: &mut dyn FnMut(&Expression)) {
         K::RandCase { items } => {
             for (w, st) in items {
                 f(w);
-                for_each_stmt_expr(st, f);
+                child(st, f);
             }
         }
         _ => {}

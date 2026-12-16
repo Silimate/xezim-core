@@ -23,6 +23,63 @@ use super::*;
 /// target, a UDP, a vector net) the drivers are moved onto a hidden
 /// driver-side net `<net>$netdrv` of the same kind, and the net follows it
 /// through delayed continuous assignments — one, or one per bit of a
+/// §10.3.3, §32.4.4: keep each explicitly delayed vector input connection
+/// ahead of potential per-bit SDF interconnect delays. The simulator can
+/// annotate the receiver at run time, after its combinational plan is built.
+pub fn stage_delayed_sdf_inputs(elab: &mut ElaboratedModule) {
+    let is_receiver = |elab: &ElaboratedModule, name: &str| {
+        elab.signals.get(name).is_some_and(|signal| {
+            signal.width > 1
+                && matches!(signal.direction, Some(PortDirection::Input | PortDirection::Inout))
+        })
+    };
+    let pending = std::mem::take(&mut elab.pending_cont_assign);
+    for recipe in pending {
+        if recipe.extras.as_deref().is_some_and(|extra| {
+            extra.delay_source.is_some() || extra.delay_fall_source.is_some() || extra.delay_off_source.is_some()
+        }) && ident_flat_name(&recipe.materialize_lhs())
+                .is_some_and(|name| is_receiver(elab, &name))
+        {
+            elab.continuous_assigns.push(recipe.materialize(&elab.parameters));
+        } else {
+            elab.pending_cont_assign.push(recipe);
+        }
+    }
+    let mut stages = Vec::new();
+    for (index, ca) in elab.continuous_assigns.iter_mut().enumerate() {
+        if !cont_assign_has_own_delay(ca) && ca.delay_exprs().is_none() {
+            continue;
+        }
+        let Some(receiver) = ca.lhs_ident_name().map(|name| name.into_owned()) else {
+            continue;
+        };
+        let Some(signal) = elab.signals.get(&receiver).filter(|signal| {
+            signal.width > 1
+                && matches!(signal.direction, Some(PortDirection::Input | PortDirection::Inout))
+        }) else {
+            continue;
+        };
+        // Distinct from names used by elaboration's net-delay and driver stages.
+        let driver = format!("{receiver}$sdf_driver{index}");
+        let mut new_signal = signal.clone();
+        new_signal.name = driver.clone().into();
+        new_signal.direction = None;
+        let lhs = &mut ca.make_full_mut().lhs;
+        let span = lhs.span;
+        *lhs = make_ident_expr(&driver);
+        lhs.span = span;
+        stages.push((receiver, driver, new_signal));
+    }
+    for (receiver, driver, signal) in stages {
+        elab.signals.insert(driver.clone(), signal);
+        elab.nets.insert(driver.clone());
+        elab.continuous_assigns.push(ContinuousAssignment::plain(
+            make_ident_expr(&receiver),
+            make_ident_expr(&driver),
+        ));
+    }
+}
+
 /// §10.11 bit-overlay (constant_select / concatenation) net aliases.
 ///
 /// Each alias statement overlays a flat W-bit integer across every operand's
@@ -38,6 +95,21 @@ pub fn apply_alias_overlays(elab: &mut ElaboratedModule) {
         return;
     }
     let groups = std::mem::take(&mut elab.alias_slice_groups);
+    // Child drivers normally remain recipes until simulator initialization.
+    // Only the drivers that touch participating nets need to be expanded.
+    let alias_nets: HashSet<&str> = groups.iter()
+        .flat_map(|group| group.operands.iter().flatten().map(|(name, _, _)| name.as_str()))
+        .collect();
+    for pending in std::mem::take(&mut elab.pending_cont_assign) {
+        let lhs = pending.materialize_lhs();
+        let mut targets = Vec::new();
+        lvalue_nets(&lhs, &|name| alias_nets.contains(name), &mut targets);
+        if targets.is_empty() {
+            elab.pending_cont_assign.push(pending);
+        } else {
+            elab.continuous_assigns.push(pending.materialize(&elab.parameters));
+        }
+    }
 
     // Union-find over concrete (net, bit) slots. Within a statement, every
     // slot at overlay bit k (0 = overlay LSB) is the same wire. Across
@@ -111,11 +183,10 @@ pub fn apply_alias_overlays(elab: &mut ElaboratedModule) {
 
     // Canonical cell name per component representative, and (net, bit) ->
     // (cell, 0) for every aliased bit.
-    let mut canon_of: std::collections::HashMap<(String, i64), String> =
-        std::collections::HashMap::new();
+    let mut canon_of: HashMap<(String, i64), String> = HashMap::default();
     let mut bit_alias: std::collections::HashMap<(String, i64), (String, i64)> =
         std::collections::HashMap::new();
-    let mut participating: std::collections::HashSet<String> = Default::default();
+    let mut participating: HashSet<String> = HashSet::default();
     let mut next_canon = 0usize;
     for group in &groups {
         for op in &group.operands {
@@ -142,6 +213,9 @@ pub fn apply_alias_overlays(elab: &mut ElaboratedModule) {
                             },
                         );
                         elab.nets.insert(c.clone());
+                        if let Some(kind) = elab.resolved_net_kinds.get(base).cloned() {
+                            elab.resolved_net_kinds.insert(c.clone(), kind);
+                        }
                         canon_of.insert(r, c.clone());
                         c
                     };
@@ -160,7 +234,7 @@ pub fn apply_alias_overlays(elab: &mut ElaboratedModule) {
 /// continuous-assignment driver of a participating net bit to its cell.
 fn apply_alias_overlay_to_nets(
     elab: &mut ElaboratedModule,
-    participating: &std::collections::HashSet<String>,
+    participating: &HashSet<String>,
     bit_alias: &std::collections::HashMap<(String, i64), (String, i64)>,
 ) {
     // Non-aliased net bit k -> its own 1-bit cell `{net}$al${k}`.
@@ -189,6 +263,9 @@ fn apply_alias_overlay_to_nets(
                 },
             );
             elab.nets.insert(cell.clone());
+            if let Some(kind) = elab.resolved_net_kinds.get(net).cloned() {
+                elab.resolved_net_kinds.insert(cell.clone(), kind);
+            }
             own_bit.insert((net.clone(), key), cell);
         }
     }
@@ -218,7 +295,10 @@ fn apply_alias_overlay_to_nets(
     let reassembly_cas = elab.continuous_assigns[orig_len..].to_vec();
     let mut new_cas: Vec<ContinuousAssignment> = Vec::new();
     for i in 0..orig_len {
-        let ca = elab.continuous_assigns[i].clone();
+        let mut ca = elab.continuous_assigns[i].clone();
+        if ca.lhs_ident_name().is_some_and(|name| participating.contains(name.as_ref())) {
+            ca.make_full_mut();
+        }
         if let ContinuousAssignment::Full(f) = &ca {
             let Some(parts) =
                 split_lvalue_bits(elab, &f.lhs, participating, bit_alias, &own_bit)
@@ -229,7 +309,7 @@ fn apply_alias_overlay_to_nets(
             for part in parts {
                 let rhs = bit_of_expr(&f.rhs, part.bit_idx, part.total);
                 new_cas.push(ContinuousAssignment::with_same_metadata(
-                    make_bit_sel_lvalue(&part.cell, part.cell_bit),
+                    part.lhs,
                     rhs,
                     &ca,
                 ));
@@ -270,9 +350,14 @@ fn bit_of_expr(e: &Expression, j: u32, total: u32) -> Expression {
     if total == 1 && j == 0 {
         return e.clone();
     }
+    let sized = make_syscall(
+        "$__xz_size_cast",
+        vec![make_udp_int_expr(total as i64), e.clone()],
+        e.span,
+    );
     Expression::new(
         ExprKind::Index {
-            expr: Box::new(e.clone()),
+            expr: Box::new(sized),
             index: Box::new(make_udp_int_expr(j as i64)),
         },
         e.span,
@@ -281,8 +366,7 @@ fn bit_of_expr(e: &Expression, j: u32, total: u32) -> Expression {
 
 /// One per-bit write of a contact assignment lvalue.
 struct WriteBit {
-    cell: String,
-    cell_bit: i64,
+    lhs: Expression,
     bit_idx: u32,
     total: u32,
 }
@@ -290,7 +374,7 @@ struct WriteBit {
 fn split_lvalue_bits(
     elab: &ElaboratedModule,
     lhs: &Expression,
-    participating: &std::collections::HashSet<String>,
+    participating: &HashSet<String>,
     bit_alias: &std::collections::HashMap<(String, i64), (String, i64)>,
     own_bit: &std::collections::HashMap<(String, i64), String>,
 ) -> Option<Vec<WriteBit>> {
@@ -302,22 +386,16 @@ fn split_lvalue_bits(
     }
     let mut out = Vec::with_capacity(total as usize);
     for (p, (net, k)) in bits.into_iter().enumerate() {
-        let src_bit = (total - 1 - p as u32) as u64;
-        if let Some((c, b)) = bit_alias.get(&(net.clone(), k)) {
-            out.push(WriteBit {
-                cell: c.clone(),
-                cell_bit: *b,
-                bit_idx: src_bit as u32,
-                total,
-            });
-        } else if let Some(cell) = own_bit.get(&(net, k)) {
-            out.push(WriteBit {
-                cell: cell.clone(),
-                cell_bit: 0,
-                bit_idx: src_bit as u32,
-                total,
-            });
-        }
+        let src_bit = total - 1 - p as u32;
+        let lhs = if let Some((cell, bit)) = bit_alias.get(&(net.clone(), k)) {
+            make_bit_sel_lvalue(cell, *bit)
+        } else if let Some(cell) = own_bit.get(&(net.clone(), k)) {
+            make_ident_expr(cell)
+        } else {
+            let label = alias_packed_label(elab, &net, k);
+            make_bit_sel_lvalue(&net, label)
+        };
+        out.push(WriteBit { lhs, bit_idx: src_bit, total });
     }
     (!out.is_empty()).then_some(out)
 }
@@ -357,7 +435,8 @@ fn collect_lvalue_bits(
         ExprKind::Index { expr: base, index } => {
             let k = const_eval_i64_with_params(index, Some(&elab.parameters))?;
             let (name, _w) = packed_select_base(elab, base)?;
-            out.push((name, k));
+            let bit = alias_packed_offset(elab, &name, k);
+            out.push((name, bit));
             Some(())
         }
         ExprKind::RangeSelect {
@@ -375,8 +454,10 @@ fn collect_lvalue_bits(
                 _ => return None,
             };
             let (name, _w) = packed_select_base(elab, base)?;
-            for k in (lo..=hi).rev() {
-                out.push((name.clone(), k));
+            let a = alias_packed_offset(elab, &name, lo);
+            let b = alias_packed_offset(elab, &name, hi);
+            for bit in (a.min(b)..=a.max(b)).rev() {
+                out.push((name.clone(), bit));
             }
             Some(())
         }
@@ -597,7 +678,14 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
         // instead and let the runtime's element path apply it (the same path
         // a `#d` on `assign w[i] = e` already takes). A driver that targets
         // the whole array (`assign w = {…}`) is also delayed here.
-        if elab.unpacked_decl_dims.get_shared(&net).is_some() {
+        let unpacked = elab.unpacked_decl_dims.get_shared(&net).is_some();
+        let array_stage = unpacked
+            && elab.arrays.contains_key(&net)
+            && drivers[&net]
+                .iter()
+                .any(|&i| cont_assign_has_own_delay(&elab.continuous_assigns[i])
+                    || elab.continuous_assigns[i].delay_exprs().is_some());
+        if unpacked && !array_stage {
             if gate_staged.contains(&net) || drivers.get(&net).is_some_and(|v| !v.is_empty()) {
                 for &i in drivers.get(&net).map(Vec::as_slice).unwrap_or(&[]) {
                     let ca = &mut elab.continuous_assigns[i];
@@ -653,6 +741,9 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
         if let Some(dims) = elab.unpacked_decl_dims.get_shared(&net).cloned() {
             elab.unpacked_decl_dims.insert(drv.clone(), dims);
         }
+        if array_stage {
+            elab.arrays.insert(drv.clone(), elab.arrays[&net]);
+        }
         if elab.descending_arrays.contains(&net) {
             elab.descending_arrays.insert(drv.clone());
         }
@@ -693,6 +784,24 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
         }
         for u in elab.udp_instances.iter_mut() {
             retarget_lvalue_net(&mut u.output, &net, &drv);
+        }
+        if array_stage {
+            let (lo, hi, elem_width) = elab.arrays[&net];
+            for i in lo.min(hi)..=lo.max(hi) {
+                elab.continuous_assigns.push(ContinuousAssignment::with_extras(
+                    make_bit_sel_lvalue(&net, i),
+                    make_bit_sel_idx(&drv, i),
+                    rise,
+                    false,
+                    fall,
+                    off,
+                    None,
+                    delay_exprs.clone(),
+                    Some((0, elem_width, false)),
+                    None,
+                ));
+            }
+            continue;
         }
         if !per_bit {
             elab.continuous_assigns.push(ContinuousAssignment::with_extras(
@@ -1581,9 +1690,10 @@ fn normalize_net_cell_drivers(elab: &mut ElaboratedModule) -> HashMap<String, u3
     let mut seen = HashSet::default();
     let mut resolve = HashMap::default();
     let merged: HashSet<&str> = elab.net_port_merges.values().map(String::as_str).collect();
-    let mut count = |lhs: &Expression| {
+    let mut count = |lhs: &Expression, has_strength: bool| {
         if let Some((cell, base)) = fixed_net_cell(elab, lhs) {
             if !seen.insert(cell.clone())
+                || has_strength
                 || elab.resolved_net_kinds.contains_key(base.as_str())
                 || merged.contains(cell.as_str())
             {
@@ -1593,11 +1703,12 @@ fn normalize_net_cell_drivers(elab: &mut ElaboratedModule) -> HashMap<String, u3
     };
     for ca in &elab.continuous_assigns {
         if let ContinuousAssignment::Full(f) = ca {
-            count(&f.lhs);
+            count(&f.lhs, has_strength_marker(&f.rhs));
         }
     }
     for p in &elab.pending_cont_assign {
-        count(&p.materialize_lhs());
+        let has_strength = p.strength().is_some() || has_strength_marker(&p.rhs_source);
+        count(&p.materialize_lhs(), has_strength);
     }
     if resolve.is_empty() {
         return HashMap::default();
@@ -1625,7 +1736,190 @@ fn normalize_net_cell_drivers(elab: &mut ElaboratedModule) -> HashMap<String, u3
 mod selected_port_drivers;
 use selected_port_drivers::project_selected_port_drivers;
 
+fn has_strength_marker(e: &Expression) -> bool {
+    matches!(
+        &e.kind,
+        ExprKind::SystemCall { name, .. }
+            if matches!(name.as_str(), "$__supply" | "$__drive" | "$__pull" | "$__weak")
+    )
+}
+
+fn lvalue_part_width(elab: &ElaboratedModule, part: &Expression) -> Option<u32> {
+    if let Some((_, base)) = fixed_net_cell(elab, part) {
+        return Some(elab.arrays.get(&base)?.2.max(1));
+    }
+    let mut bits = Vec::new();
+    collect_lvalue_bits(elab, part, &mut bits)?;
+    (!bits.is_empty()).then_some(bits.len() as u32)
+}
+
+/// §28.12: split a continuous assign with an explicit drive strength whose LHS
+/// is a concatenation (`assign (highz1, strong0) {a, b} = rhs;`) into per-part
+/// strength-marked assigns so each target enters `$__sres` resolution.
+fn split_strength_concat_drivers(elab: &mut ElaboratedModule) {
+    let has_any = elab.continuous_assigns.iter().any(|ca| {
+        matches!(ca, ContinuousAssignment::Full(f)
+            if matches!(f.lhs.kind, ExprKind::Concatenation(_))
+                && has_strength_marker(&f.rhs))
+    });
+    if !has_any {
+        return;
+    }
+    let old = std::mem::take(&mut elab.continuous_assigns);
+    elab.continuous_assigns.reserve(old.len());
+    for ca in old {
+        let Some(f) = ca.as_full() else {
+            elab.continuous_assigns.push(ca);
+            continue;
+        };
+        let ExprKind::Concatenation(parts) = &f.lhs.kind else {
+            elab.continuous_assigns.push(ca);
+            continue;
+        };
+        let ExprKind::SystemCall { name, args } = &f.rhs.kind else {
+            elab.continuous_assigns.push(ca);
+            continue;
+        };
+        if !matches!(
+            name.as_str(),
+            "$__supply" | "$__drive" | "$__pull" | "$__weak"
+        ) || args.is_empty()
+        {
+            elab.continuous_assigns.push(ca);
+            continue;
+        }
+        let widths: Option<Vec<u32>> = parts.iter().map(|p| lvalue_part_width(elab, p)).collect();
+        let Some(widths) = widths else {
+            elab.continuous_assigns.push(ca);
+            continue;
+        };
+        let inner = &args[0];
+        let rest_args = &args[1..];
+        let span = f.rhs.span;
+        let mut lo = 0u32;
+        for (part, w) in parts.iter().zip(widths.iter()).rev() {
+            let shifted = if lo == 0 {
+                inner.clone()
+            } else {
+                Expression::new(
+                    ExprKind::Binary {
+                        op: crate::ast::expr::BinaryOp::ShiftRight,
+                        left: Box::new(inner.clone()),
+                        right: Box::new(
+                            const_value_literal(&Value::from_u64(u64::from(lo), 32), span)
+                                .expect("shift literal"),
+                        ),
+                    },
+                    span,
+                )
+            };
+            let sliced = make_syscall(
+                "$__xz_size_cast",
+                vec![
+                    const_value_literal(&Value::from_u64(u64::from(*w), 32), span)
+                        .expect("width literal"),
+                    shifted,
+                ],
+                span,
+            );
+            let mut margs = Vec::with_capacity(1 + rest_args.len());
+            margs.push(sliced);
+            margs.extend(rest_args.iter().cloned());
+            let rhs = make_syscall(name, margs, span);
+            elab.continuous_assigns.push(ContinuousAssignment::with_extras(
+                part.clone(),
+                rhs,
+                f.delay,
+                f.rhs_parent_scoped,
+                f.delay_fall(),
+                f.delay_off(),
+                None,
+                None,
+                None,
+                None,
+            ));
+            lo += *w;
+        }
+    }
+}
+
+/// §10.3.1, §23.3.3: every net named by a concatenated output actual
+/// receives its own contribution to resolution. Stage the complete RHS at
+/// the concatenation width so that it is evaluated and delayed only once.
+fn split_net_concat_drivers(elab: &mut ElaboratedModule) {
+    if !elab.continuous_assigns.iter().any(|ca| {
+        ca.as_full().is_some_and(|f| matches!(f.lhs.kind, ExprKind::Concatenation(_)))
+    }) {
+        return;
+    }
+    let assignments = std::mem::take(&mut elab.continuous_assigns);
+    elab.continuous_assigns.reserve(assignments.len());
+    for (index, ca) in assignments.into_iter().enumerate() {
+        let Some(f) = ca.as_full() else {
+            elab.continuous_assigns.push(ca);
+            continue;
+        };
+        let ExprKind::Concatenation(parts) = &f.lhs.kind else {
+            elab.continuous_assigns.push(ca);
+            continue;
+        };
+        let mut leaves = Vec::new();
+        let mut pending: Vec<_> = parts.iter().rev().collect();
+        while let Some(part) = pending.pop() {
+            if let ExprKind::Concatenation(members) = &part.kind {
+                pending.extend(members.iter().rev());
+            } else {
+                leaves.push(part);
+            }
+        }
+        let widths: Option<Vec<_>> = leaves.iter().map(|part| {
+            let (_, lo, hi) = cont_assign_driver_span(part, elab)?;
+            Some(hi - lo + 1)
+        }).collect();
+        let Some(widths) = widths.filter(|w| !w.is_empty()) else {
+            elab.continuous_assigns.push(ca);
+            continue;
+        };
+        let width = widths.iter().sum();
+        let mut name = format!("$__concat_driver_{index}");
+        while elab.signals.contains_key(&name) {
+            name.push('_');
+        }
+        elab.signals.insert(name.clone(), Signal {
+            name: name.clone().into(),
+            width,
+            is_signed: false,
+            is_real: false,
+            is_const: false,
+            direction: None,
+            type_name: None,
+            value: Value::all_x(width).into(),
+        });
+        let staged = make_ident_expr(&name);
+        let mut offset = width;
+        for (part, width) in leaves.into_iter().zip(widths) {
+            let upper = offset - 1;
+            offset -= width;
+            let rhs = Expression::new(
+                ExprKind::RangeSelect {
+                    expr: Box::new(staged.clone()),
+                    left: Box::new(make_udp_int_expr(i64::from(upper))),
+                    right: Box::new(make_udp_int_expr(i64::from(offset))),
+                    kind: crate::ast::expr::RangeKind::Constant,
+                },
+                part.span,
+            );
+            elab.continuous_assigns.push(ContinuousAssignment::plain(part.clone(), rhs));
+        }
+        let mut ca = ca;
+        ca.make_full_mut().lhs = staged;
+        elab.continuous_assigns.push(ca);
+    }
+}
+
 pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
+    split_strength_concat_drivers(elab);
+    split_net_concat_drivers(elab);
     let resolved_cells = normalize_net_cell_drivers(elab);
     // A selected port carries even a terminal's only driver onto the other net.
     let selected: HashSet<String> = elab
