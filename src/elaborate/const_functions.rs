@@ -2440,16 +2440,7 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
             // first design-wide (`calcBaseAddrs` in verilog-axi's
             // `axi_interconnect` and in `axi_apb_bridge` are different
             // functions with different parameters).
-            // silimate: a bare call in a package function's body is that package's function,
-            // never the calling instance's (§26.3)
-            let pkg = CONST_FN_PACKAGE.with(|c| c.borrow().clone());
-            let scoped_key = scoped_key.or_else(|| {
-                let k = format!("{}::{fname}", pkg.as_deref()?);
-                elab.functions.contains_key(&k).then_some(k)
-            });
-            // /silimate
-            // silimate: see above
-            let local_fd = if scoped_key.is_none() && pkg.is_none() {
+            let local_fd = if scoped_key.is_none() {
                 CONST_FN_LOCAL_BODIES.with(|c| {
                     c.borrow()
                         .as_ref()
