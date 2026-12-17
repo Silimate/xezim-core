@@ -1904,6 +1904,14 @@ impl Rw<'_> {
             if f.values.contains(n) || inherited {
                 return Ok(None);
             }
+            // silimate: drop when upstream takes its fix for aionhw/xezim#2077
+            // §26.6: a name no two packages declare stays bare in a module
+            // and in a package's own scope, so it keeps its import binding
+            // (`export *::*` re-exports only the names a package imports).
+            if !colliding && (f.pkg.is_none() || depth == 0) {
+                continue;
+            }
+            // /silimate
             if let Some(q) = f.explicit.get(n).or(f.bound.borrow().get(n)) {
                 return Ok(owner(q));
             }
