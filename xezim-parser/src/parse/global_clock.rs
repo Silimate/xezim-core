@@ -35,22 +35,35 @@ pub(crate) struct GlobalClockScan {
 }
 
 impl<'a> Parser<'a> {
-    /// Scan ahead from the current token to the first `end` keyword for a
-    /// `global clocking` declaration. A nested design element ends the scan
-    /// early at its own end keyword, which can miss a declaration that comes
-    /// after it: the cost of not tracking nesting.
+    /// Scan for a global clocking declaration belonging to this element.
     pub(super) fn scan_global_clocking(&self, end: TokenKind) -> GlobalClockScan {
         let mut found: Option<GlobalClock> = None;
         let mut duplicate = false;
+        let mut nested_ends = Vec::new();
         let mut i = 0usize;
         loop {
             let Some(tok) = self.tokens.get(self.pos + i) else {
                 break;
             };
-            if tok.kind == TokenKind::Eof || tok.kind == end {
+            if tok.kind == TokenKind::Eof
+                || (tok.kind == end && nested_ends.is_empty())
+            {
                 break;
             }
-            if tok.kind == TokenKind::KwGlobal && self.kind_ahead(i + 1) == TokenKind::KwClocking {
+            match tok.kind {
+                TokenKind::KwModule | TokenKind::KwMacromodule => {
+                    nested_ends.push(TokenKind::KwEndmodule);
+                }
+                TokenKind::KwProgram => nested_ends.push(TokenKind::KwEndprogram),
+                kind if nested_ends.last() == Some(&kind) => {
+                    nested_ends.pop();
+                }
+                _ => {}
+            }
+            if nested_ends.is_empty()
+                && tok.kind == TokenKind::KwGlobal
+                && self.kind_ahead(i + 1) == TokenKind::KwClocking
+            {
                 let clock = self.read_clocking_event(i + 2);
                 if found.is_some() {
                     duplicate = true;
@@ -154,6 +167,7 @@ impl<'a> Parser<'a> {
                 *expr = Expression::new(
                     ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
                         root: None,
+                        module_scoped: false,
                         path: vec![crate::ast::expr::HierPathSegment {
                             name: crate::ast::Identifier { name, span },
                             selects: Vec::new(),
@@ -178,5 +192,75 @@ impl<'a> Parser<'a> {
                 span,
             )),
         }
+    }
+
+    /// §16.9.4: a global clocking past sampled value function is defined as
+    /// the sampled value function clocked by the global clock:
+    /// `$past_gclk(v)` is `$past(v,,, @$global_clock)` and `$rose_gclk(v)`
+    /// is `$rose(v, @$global_clock)`, as are `$fell_gclk`, `$stable_gclk` and
+    /// `$changed_gclk`. The call is rewritten to that form when the global
+    /// clock resolves; otherwise it is left as it is, with the warning
+    /// `resolve_global_clock_term` gives.
+    pub(super) fn desugar_past_gclk(
+        &mut self,
+        name: &mut String,
+        args: &mut Vec<Expression>,
+        span: crate::ast::Span,
+    ) {
+        let base = match name.as_str() {
+            "$past_gclk" => "$past",
+            "$rose_gclk" => "$rose",
+            "$fell_gclk" => "$fell",
+            "$stable_gclk" => "$stable",
+            "$changed_gclk" => "$changed",
+            _ => return,
+        };
+        if args.len() != 1 {
+            return;
+        }
+        let mut edge = None;
+        let mut clk = Expression::new(
+            ExprKind::SystemCall {
+                name: "$global_clock".to_string(),
+                args: Vec::new(),
+            },
+            span,
+        );
+        self.resolve_global_clock_term(&mut edge, &mut clk);
+        if Self::is_global_clock_call(&clk) {
+            return;
+        }
+        let code = match edge {
+            Some(Edge::Posedge) => 1,
+            Some(Edge::Negedge) => 2,
+            Some(Edge::Edge) => 3,
+            _ => 0,
+        };
+        let clocking = Expression::new(
+            ExprKind::SystemCall {
+                name: "$__xz_clocking_arg".to_string(),
+                args: vec![
+                    Expression::new(
+                        ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                            size: None,
+                            signed: false,
+                            base: crate::ast::expr::NumberBase::Decimal,
+                            value: code.to_string(),
+                            cached_val: crate::ast::cache::LiteralCache::new(None),
+                        }),
+                        span,
+                    ),
+                    clk,
+                ],
+            },
+            span,
+        );
+        if base == "$past" {
+            let empty = || Expression::new(ExprKind::Empty, span);
+            args.extend([empty(), empty(), clocking]);
+        } else {
+            args.push(clocking);
+        }
+        *name = base.to_string();
     }
 }

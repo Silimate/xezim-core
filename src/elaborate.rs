@@ -71,6 +71,7 @@ mod driver_conflicts;
 pub(crate) use driver_conflicts::validate_inlined_procedural_drivers;
 mod enums;
 mod expr_rewrite;
+mod expr_typing;
 mod fork_checks;
 pub use fork_checks::validate_class_fork_rules;
 mod gates;
@@ -129,6 +130,7 @@ pub(crate) use const_functions::*;
 pub use const_int::*;
 pub use const_tls::*;
 pub use const_values::*;
+pub use expr_typing::*;
 pub use decl_shapes::*;
 pub(crate) use declaration_order::*;
 use declared_names::*;
@@ -4599,6 +4601,9 @@ struct PreparedModuleItems {
 /// instance.
 #[derive(Default)]
 struct InlineCache {
+    /// IEEE 1801 §6.41: the UPF isolation boundary must retain distinct
+    /// storage on either side of the port connection.
+    isolated_ports: HashSet<String>,
     /// Portless compilation-unit binds keyed by target definition (§23.11).
     unit_module_binds: HashMap<String, Vec<crate::ast::decl::BindDirective>>,
     /// Prepared bodies (`prepare_module_items`).

@@ -5946,6 +5946,7 @@ pub(super) fn inline_instantiation_items(
                         continue;
                     }
                     let sub_sig_name = cat2(&inst_prefix, &port_name);
+                    let isolated = cache.isolated_ports.contains(sub_sig_name.as_str());
                     // §6.6.8: a declared `interconnect` net is TYPELESS — it
                     // adopts the type of the port it connects. The declaration
                     // registered a 1-bit z placeholder; the first
@@ -6243,7 +6244,7 @@ pub(super) fn inline_instantiation_items(
                     // separate object and gets no alias. A net reached through
                     // an indexed SCOPE (`g[1].w`, §27.6) names a whole net, so
                     // it does get one.
-                    if let Some(actual) = whole_net_ident_name_scoped(parent_expr, elab).or_else(|| {
+                    if !isolated && let Some(actual) = whole_net_ident_name_scoped(parent_expr, elab).or_else(|| {
                         if prepared_sub.port_directions.get(port_name) != Some(&PortDirection::Inout) {
                             return None;
                         }
@@ -6327,7 +6328,7 @@ pub(super) fn inline_instantiation_items(
                                 }
                             }
                         }
-                    } else if let Some(pull) =
+                    } else if !isolated && let Some(pull) =
                         tri_port_select_pull(parent_expr, &sub_sig_name, elab)
                     {
                         elab.continuous_assigns.push(pull);
@@ -6339,7 +6340,8 @@ pub(super) fn inline_instantiation_items(
                     // delay (`output o; wire #4 o;` on `.o(w)` follows `w`).
                     // A port on a variable or an expression, or left open,
                     // stays a net of its own and keeps its delay.
-                    if elab.net_delays.contains_key(&sub_sig_name)
+                    if !isolated
+                        && elab.net_delays.contains_key(&sub_sig_name)
                         && elab.nets.contains(&sub_sig_name)
                         && is_net_lvalue(parent_expr, &|n| elab.nets.contains(n))
                     {
@@ -6474,7 +6476,8 @@ pub(super) fn inline_instantiation_items(
                 for (pname, actual) in port_map.iter() {
                     // §23.3.3: an unpacked formal keeps its own index range.
                     let array_formal = cat2(&inst_prefix, pname);
-                    if elab.arrays.contains_key(&array_formal)
+                    if cache.isolated_ports.contains(array_formal.as_str())
+                        || elab.arrays.contains_key(&array_formal)
                         || elab.arrays_2d.contains_key(&array_formal)
                         || elab.arrays_nd.contains_key(&array_formal)
                     {
