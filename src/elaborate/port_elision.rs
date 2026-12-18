@@ -726,6 +726,8 @@ fn actual_raw_packed_dims(
             let w = n * elem_w;
             (w > 0).then(|| vec![(w - 1, 0)])
         }
+        // silimate: a concatenation has one packed dimension (§11.4.12)
+        ExprKind::Concatenation(_) | ExprKind::Replication { .. } => Some(vec![(0, 0)]),
         _ => None,
     }
 }
