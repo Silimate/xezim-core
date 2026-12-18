@@ -4958,14 +4958,48 @@ pub fn elaborate_module_with_defs(
             // AssertionStatement handler then registers it (for
             // is_property: true → SvaClocked, the executor adds a
             // clocked-site that fires every clock cycle).
+            // §16.4.3 (#1997): a static deferred assertion instead
+            // re-evaluates whenever its expression changes — lower it to
+            // an always_comb-kinded block, whose implicit sensitivity
+            // (expression reads, function bodies included) is the
+            // "implicit always-like process" the clause requires.
             ModuleItem::AssertionItem(a) => {
-                elab.initial_blocks.push(InitialBlock {
-                    stmt: crate::ast::stmt::Statement::new(
-                        crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
-                        a.span,
-                    ),
-                    scope: String::new(),
-                });
+                let mut stmt = crate::ast::stmt::Statement::new(
+                    crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
+                    a.span,
+                );
+                if a.deferred.is_some() && !a.is_property {
+                    // §21.2.1.7 (#1997): a LABELLED module-scope deferred
+                    // assertion is wrapped in a named block, so the label
+                    // becomes the leaf of the %m hierarchy — the reference
+                    // simulator's hierarchical assertion name (tb.p5,
+                    // tb.u_l8.g0.l8). A labelled PROCEDURAL assertion gets
+                    // this from the parser's §9.3.1 named-block wrap; a
+                    // module item has none, so lower it here. The default
+                    // $error a failure with no else clause reports (§16.3)
+                    // then prints the label as its scope leaf, and the
+                    // SeqBlock arm's assert_wrap_label lends the same site
+                    // label the item's own would give.
+                    if let Some(label) = &a.label {
+                        stmt = crate::ast::stmt::Statement::new(
+                            crate::ast::stmt::StatementKind::SeqBlock {
+                                name: Some(label.clone()),
+                                stmts: vec![stmt].into(),
+                            },
+                            a.span,
+                        );
+                    }
+                    elab.always_blocks.push(AlwaysBlock {
+                        kind: crate::ast::decl::AlwaysKind::AlwaysComb,
+                        stmt,
+                        scope: String::new(),
+                    });
+                } else {
+                    elab.initial_blocks.push(InitialBlock {
+                        stmt,
+                        scope: String::new(),
+                    });
+                }
             }
             ModuleItem::FinalConstruct(fc) => {
                 // LRM §9.2.3 — `final` executes once after the event loop
@@ -5713,6 +5747,14 @@ fn preseed_param_fixpoint(
     for _ in 0..8 {
         let mut changed = false;
         for (name, data_type, init) in decls {
+            // §6.20.2, §23.10: a range sized by a name not yet known here
+            // (`localparam logic [SW-1:0] V` with `SW = p::W`, a package
+            // parameter the walk binds later) cannot be sized yet; seeding V
+            // at the 1-bit fallback width kept only bit 0, and an override
+            // `.S(V)` handed that to the child. The walk sizes it.
+            if !packed_dims_known(data_type, &elab.parameters) {
+                continue;
+            }
             let base_width =
                 resolve_type_width(data_type, Some(&elab.parameters), Some(&elab.typedefs));
             let base_is_real = is_type_real_resolved(data_type, &elab.typedef_types);
@@ -5804,4 +5846,22 @@ fn names_any(e: &Expression) -> bool {
         ExprKind::SystemCall { args, .. } => args.iter().any(names_any),
         _ => true,
     }
+}
+
+/// Whether every name in the packed ranges `dt` itself carries already has a
+/// value.
+fn packed_dims_known(dt: &DataType, params: &HashMap<String, Value>) -> bool {
+    let dims = match dt {
+        DataType::IntegerVector { dimensions, .. }
+        | DataType::Implicit { dimensions, .. }
+        | DataType::TypeReference { dimensions, .. } => dimensions,
+        _ => return true,
+    };
+    dims.iter().all(|d| match d {
+        crate::ast::types::PackedDimension::Range { left, right, .. } => {
+            super::implicit_nets::expr_idents_all_known(left, params)
+                && super::implicit_nets::expr_idents_all_known(right, params)
+        }
+        crate::ast::types::PackedDimension::Unsized(_) => true,
+    })
 }

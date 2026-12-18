@@ -140,7 +140,9 @@ pub(super) fn visit_renamed_decls(
             ModuleItem::FunctionDeclaration(fd) if fd.name.scopes.is_empty() => {
                 visit(&fd.name.name.name, fd.decl, DeclKind::Function);
             }
-            ModuleItem::TaskDeclaration(td) if td.name.scopes.is_empty() => {
+            ModuleItem::TaskDeclaration(td)
+                if td.name.scopes.is_empty() && td.interface_port.is_none() =>
+            {
                 visit(&td.name.name.name, td.decl, DeclKind::Task);
             }
             // §16.12, §16.8.
@@ -622,7 +624,9 @@ fn rename_item_decls(item: &ModuleItem) -> ModuleItem {
         }
         ModuleItem::TaskDeclaration(td) => {
             let mut new_td = td.clone();
-            gen_rename(td.decl, &mut new_td.name.name.name);
+            if td.interface_port.is_none() {
+                gen_rename(td.decl, &mut new_td.name.name.name);
+            }
             rename_subroutine_ports(&mut new_td.ports);
             new_td.items = rename_subroutine_body(&td.items, &td.ports);
             ModuleItem::TaskDeclaration(new_td)
@@ -1374,19 +1378,47 @@ fn prefix_defparam_target(target: &mut Expression, scope: &str, instances: &[Str
 /// `%m` names the block, and a `default disable iff` of the block (§16.15)
 /// applies. Hoisted here as an `initial` of the block, the form the
 /// elaborator gives every module-level assertion item.
+/// §16.4.3 (#1997): a static deferred assertion instead re-evaluates
+/// whenever its expression changes, so it is hoisted as an
+/// `always_comb`-kinded construct of the block — the comb machinery's
+/// implicit sensitivity (expression reads, function bodies included) is
+/// the "implicit always-like process" the clause requires.
 pub(super) fn assertion_item_in_gen_scope(item: &mut ModuleItem, scope: &str) {
     if let ModuleItem::AssertionItem(a) = item {
         let span = a.span;
-        let stmt = crate::ast::stmt::Statement::new(
+        let mut stmt = crate::ast::stmt::Statement::new(
             crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
             span,
         );
-        *item = ModuleItem::InitialConstruct(Box::new(crate::ast::decl::InitialConstruct {
-            stmt,
-            span,
-            gen_scope: scope.to_string(),
-            label_decls: Vec::new(),
-        }));
+        if a.deferred.is_some() && !a.is_property {
+            // §21.2.1.7 (#1997): wrap a LABELLED one in a named block so the
+            // label is the %m leaf under the generate scope (the reference
+            // simulator's hierarchical name, tb.u_l8.g0.l8) — mirrors the
+            // fix in elaborate_module_with_defs; see there for details.
+            if let Some(label) = &a.label {
+                stmt = crate::ast::stmt::Statement::new(
+                    crate::ast::stmt::StatementKind::SeqBlock {
+                        name: Some(label.clone()),
+                        stmts: vec![stmt].into(),
+                    },
+                    span,
+                );
+            }
+            *item = ModuleItem::AlwaysConstruct(Box::new(crate::ast::decl::AlwaysConstruct {
+                kind: crate::ast::decl::AlwaysKind::AlwaysComb,
+                stmt,
+                span,
+                gen_scope: scope.to_string(),
+                label_decls: Vec::new(),
+            }));
+        } else {
+            *item = ModuleItem::InitialConstruct(Box::new(crate::ast::decl::InitialConstruct {
+                stmt,
+                span,
+                gen_scope: scope.to_string(),
+                label_decls: Vec::new(),
+            }));
+        }
     }
 }
 
