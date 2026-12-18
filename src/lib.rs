@@ -425,10 +425,17 @@ pub use value::Value;
 ///         v0x91: retain structural timing options for user-written artifacts.
 ///         v0x92: sequences and properties declared in a clocking block are kept as
 ///         `cb::name`, clocked by the block's event (§14.3, §16.14.6).
-///         v0x93: downstream wildcard-import relaxation and unconnected-interface-port checks
-///         (downstream's earlier `\x7c`, `\x87`, `\x88`, `\x8b` and `\x8e`) with upstream through
-///         `\x92` (§25.3, §26.3).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x93";
+///         v0x93: a free checker variable (`rand` in a checker) starts with a
+///         random value unless initialized (§17.7, §17.7.2).
+///         v0x94: sampled value functions retain global clocking and edge kind.
+///         v0x95: hierarchical identifiers retain design-scope let bindings.
+///         v0x96: dist default weights (§18.5.3).
+///         v0x97: resistive MOS pull strength and generated UPF targets.
+///         v0x98: stage strength-marked concatenation drivers once.
+///         v0x99: downstream wildcard-import relaxation and unconnected-interface-port checks
+///         (downstream's earlier `\x7c`, `\x87`, `\x88`, `\x8b`, `\x8e` and `\x93`) with upstream
+///         through `\x98` (§25.3, §26.3).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x99";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -506,6 +513,21 @@ fn compression_stats_enabled() -> bool {
 pub fn xez_bincode_config() -> impl bincode::config::Config + Copy {
     bincode::config::standard()
 }
+
+/// Maximum decoded artifact/checkpoint size, independent of compressed size.
+pub const XEZIM_DECODE_LIMIT: usize = if usize::BITS >= 64 {
+    (8_u64 << 30) as usize
+} else {
+    1_usize << 30
+};
+
+/// Bound decoders while retaining the encoding used by `xez_bincode_config`.
+pub fn xez_bincode_decode_config() -> impl bincode::config::Config + Copy {
+    bincode::config::standard().with_limit::<XEZIM_DECODE_LIMIT>()
+}
+
+/// Above the largest window written by the supported compression levels.
+pub const XEZIM_ZSTD_WINDOW_LOG_MAX: u32 = 28;
 
 fn artifact_version_error(file_magic: &[u8; 8]) -> Option<String> {
     if file_magic[..7] == XEZIM_BYTECODE_MAGIC[..7] && file_magic[7] != XEZIM_BYTECODE_MAGIC[7] {
@@ -658,16 +680,22 @@ pub fn read_compiled(path: &str) -> Result<Option<elaborate::ElaboratedModule>, 
     // bincode pulls every field through `read_exact`; buffer the decoder's
     // output so those are memory copies, not one decompression call each.
     let elab = if got == 4 && head == [0x28, 0xB5, 0x2F, 0xFD] {
-        let dec = zstd::stream::Decoder::new(chained).map_err(|e| format!("zstd init: {}", e))?;
+        let mut dec =
+            zstd::stream::Decoder::new(chained).map_err(|e| format!("zstd init: {}", e))?;
+        dec.window_log_max(XEZIM_ZSTD_WINDOW_LOG_MAX)
+            .map_err(|e| format!("zstd window: {e}"))?;
         bincode::serde::decode_from_std_read(
-            &mut std::io::BufReader::with_capacity(1 << 20, dec),
-            xez_bincode_config(),
+            &mut std::io::BufReader::with_capacity(1 << 20, dec.take(XEZIM_DECODE_LIMIT as u64)),
+            xez_bincode_decode_config(),
         )
         .map_err(|e| format!("deserialize: {}", e))?
     } else {
         bincode::serde::decode_from_std_read(
-            &mut std::io::BufReader::with_capacity(1 << 16, chained),
-            xez_bincode_config(),
+            &mut std::io::BufReader::with_capacity(
+                1 << 16,
+                chained.take(XEZIM_DECODE_LIMIT as u64),
+            ),
+            xez_bincode_decode_config(),
         )
         .map_err(|e| format!("deserialize: {}", e))?
     };
@@ -692,14 +720,17 @@ pub fn read_compiled_bytes(bytes: &[u8]) -> Result<elaborate::ElaboratedModule, 
     }
     // Same compressed/uncompressed sniff as `read_compiled`.
     if body.len() >= 4 && body[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
-        let dec = zstd::stream::Decoder::new(body).map_err(|e| format!("zstd init: {}", e))?;
+        use std::io::Read as _;
+        let mut dec = zstd::stream::Decoder::new(body).map_err(|e| format!("zstd init: {}", e))?;
+        dec.window_log_max(XEZIM_ZSTD_WINDOW_LOG_MAX)
+            .map_err(|e| format!("zstd window: {e}"))?;
         bincode::serde::decode_from_std_read(
-            &mut std::io::BufReader::with_capacity(1 << 20, dec),
-            xez_bincode_config(),
+            &mut std::io::BufReader::with_capacity(1 << 20, dec.take(XEZIM_DECODE_LIMIT as u64)),
+            xez_bincode_decode_config(),
         )
         .map_err(|e| format!("deserialize: {}", e))
     } else {
-        bincode::serde::decode_from_slice(body, xez_bincode_config())
+        bincode::serde::decode_from_slice(body, xez_bincode_decode_config())
             .map(|(elab, _)| elab)
             .map_err(|e| format!("deserialize: {}", e))
     }
@@ -1946,9 +1977,6 @@ fn parse_and_elaborate_multi_traced(
         line_maps.push(line_map);
     }
 
-    // IEEE 1801 power intent: splice the generated UPF package and glue
-    // processes into the parsed design before elaboration.
-    upf::inject(&mut all_descriptions, top_module_name)?;
     let (source_macros, module_timescales, module_ts_own_file) = match pre {
         Some(p) => (p.macro_defines, p.module_timescales, p.module_ts_own_file),
         None => (
@@ -2382,6 +2410,9 @@ fn parse_and_elaborate(
     ),
     String,
 > {
+    // Generate the power intent after the source and relaxed library
+    // packages are available, so their types participate in corruption.
+    let isolated_ports = upf::inject_with_isolation(&mut all_descriptions, top_module_name)?;
     let _oom_prepare = oom_trace::scope("prepare definitions", "", "", "");
     // Generated text and token batches have been dropped at this boundary.
     // Return their unused pages before allocating the definition indexes.
@@ -4021,6 +4052,7 @@ fn parse_and_elaborate(
                     let span = x.span;
                     let pkg = ast::expr::HierarchicalIdentifier {
                         root: None,
+                        module_scoped: false,
                         path: vec![ast::expr::HierPathSegment {
                             name: ast::Identifier {
                                 name: scope.name.to_string(),
@@ -4575,6 +4607,7 @@ fn parse_and_elaborate(
     let rebuild = elaborate::inline_instantiations_with_binds(
         &mut elab,
         &def_refs,
+        &isolated_ports,
         &top_level_binds,
         &mut |elab| bind_resolver.resolve_step(elab),
     )?;
@@ -4616,7 +4649,7 @@ fn parse_and_elaborate(
             elab.modules_without_timescale = without_timescale;
             elab.timeunit_exp = unit;
             elab.timeprecision_exp = precision;
-            elaborate::inline_instantiations(&mut elab, &def_refs)?;
+            elaborate::inline_instantiations_with_isolation(&mut elab, &def_refs, &isolated_ports)?;
             if !resolve_instance_binds(&mut elab, &top_level_binds, &unit_bind_params)? {
                 break;
             }

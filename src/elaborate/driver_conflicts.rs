@@ -130,10 +130,12 @@ fn lvalue_write_spans(
                 if let Some(i) = const_eval_i64_with_params(index, Some(&elab.parameters)) {
                     out.push((n, Some((i, i))));
                 } else {
-                    // A variable-indexed write `v[i]` (runtime `i`) touches a
-                    // bit we cannot pin down statically, so it may conflict
-                    // with ANY other write to `v` (matches the reference
-                    // simulator, which rejects `v[i]` beside `v[0]`).
+                    // #2028 #5: a DYNAMIC bit-select `v[sel]` can address any
+                    // bit at runtime, so it conservatively writes the WHOLE
+                    // variable — a write of `v[2]` and `v[sel]` (sel==2) must
+                    // conflict. The non-constant select otherwise fell through
+                    // and was silently dropped (the reference simulator flags
+                    // both).
                     out.push((n, None));
                 }
             }
@@ -152,6 +154,10 @@ fn lvalue_write_spans(
                         let off = (ordinal as u64).saturating_mul(width as u64) as i64;
                         out.push((n, Some((off, off + width as i64 - 1))));
                     }
+                } else if elab.arrays.contains_key(&n) {
+                    // #2028 #5: a DYNAMIC array element `arr[sel]` can be any
+                    // element, so it conservatively writes the whole `arr`.
+                    out.push((n, None));
                 }
             }
         }
@@ -173,7 +179,16 @@ fn lvalue_write_spans(
                     };
                     if let Some(span) = span {
                         out.push((n, Some(span)));
+                    } else {
+                        // #2028 #5: a part-select whose span can't be pinned to a
+                        // constant range (variable base or an IndexedUp/Down width
+                        // that isn't a positive constant) conservatively writes the
+                        // whole variable.
+                        out.push((n, None));
                     }
+                } else {
+                    // #2028 #5: dynamic bound(s) => whole variable.
+                    out.push((n, None));
                 }
             }
         }
@@ -641,10 +656,13 @@ pub(super) fn validate_child_port_init_conflicts(sub: Definition) -> Result<(), 
     let mut init_vars: HashSet<&str> = HashSet::default();
     for p in ports {
         if p.default.is_some()
+            // An input default applies only when the port is unconnected (§23.2.2.4).
+            && p.direction == Some(crate::ast::types::PortDirection::Output)
             && p.net_type.is_none()
-            && p.data_type
-                .as_ref()
-                .is_some_and(|dt| !matches!(dt, DataType::Implicit { .. }))
+            && (p.var_kw
+                || p.data_type
+                    .as_ref()
+                    .is_some_and(|dt| !matches!(dt, DataType::Implicit { .. })))
         {
             init_vars.insert(p.name.name.as_str());
         }
