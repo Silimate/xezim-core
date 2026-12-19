@@ -39,6 +39,7 @@ impl<'a> Parser<'a> {
     pub(in crate::parse) fn parse_module_item(&mut self) -> Option<ModuleItem> {
         let start = self.current_span().start;
         let mut is_extern = false;
+        let mut is_forkjoin = false;
         let mut is_virtual = false;
         let mut _is_static = false;
         loop {
@@ -46,6 +47,11 @@ impl<'a> Parser<'a> {
                 TokenKind::KwExtern => {
                     self.bump();
                     is_extern = true;
+                    // §25.7.4: `extern forkjoin task_prototype ;`
+                    if self.at(TokenKind::KwForkjoin) && self.peek_kind() == TokenKind::KwTask {
+                        self.bump();
+                        is_forkjoin = true;
+                    }
                 }
                 TokenKind::KwVirtual
                     if self.peek_kind() == TokenKind::KwFunction
@@ -314,6 +320,32 @@ impl<'a> Parser<'a> {
             TokenKind::KwInterconnect => {
                 Some(ModuleItem::NetDeclaration(self.parse_net_declaration()))
             }
+            // A.1.4: an interface declared inside a module. It is carried as
+            // a nested definition and hoisted like a nested module (§23.4).
+            TokenKind::KwInterface if self.peek_kind() != TokenKind::KwClass => {
+                if self.generate_depth > 0 && crate::strict_checks() {
+                    self.error(
+                        "an interface declaration is not allowed inside a generate block \
+                         (IEEE 1800-2017 §23.4, §27)",
+                    );
+                }
+                let i = self.parse_interface_declaration();
+                Some(ModuleItem::NestedModule(Box::new(
+                    crate::ast::module::ModuleDeclaration {
+                        default_net_type: i.default_net_type,
+                        lexical_parent: None,
+                        attrs: i.attrs,
+                        kind: crate::ast::module::ModuleKind::Interface,
+                        lifetime: i.lifetime,
+                        name: i.name,
+                        params: i.params,
+                        ports: i.ports,
+                        items: i.items,
+                        endlabel: i.endlabel,
+                        span: i.span,
+                    },
+                )))
+            }
             TokenKind::KwInterface if self.peek_kind() == TokenKind::KwClass => {
                 // `interface class Name; ... endclass` — treat as a class decl.
                 self.bump();
@@ -511,9 +543,9 @@ impl<'a> Parser<'a> {
             }
             TokenKind::KwTask => {
                 if is_extern {
-                    Some(ModuleItem::TaskDeclaration(Box::new(
-                        self.parse_task_prototype(),
-                    )))
+                    let mut proto = self.parse_task_prototype();
+                    proto.forkjoin = is_forkjoin;
+                    Some(ModuleItem::TaskDeclaration(Box::new(proto)))
                 } else {
                     Some(ModuleItem::TaskDeclaration(Box::new(
                         self.parse_task_declaration(),
@@ -830,7 +862,20 @@ impl<'a> Parser<'a> {
                             clock_edge = Some(crate::ast::stmt::Edge::Edge);
                         }
                         if self.at(TokenKind::Identifier) {
-                            clock_signal_id = Some(self.parse_identifier());
+                            let mut id = self.parse_identifier();
+                            // §14.3, §25.3: the clocking event may name a
+                            // member of an interface or instance
+                            // (`@(posedge tif.clk)`); keep the dotted name,
+                            // not its first component alone.
+                            while self.at(TokenKind::Dot)
+                                && self.peek_kind() == TokenKind::Identifier
+                            {
+                                self.bump();
+                                let seg = self.parse_identifier();
+                                id.name.push('.');
+                                id.name.push_str(&seg.name);
+                            }
+                            clock_signal_id = Some(id);
                         }
                         // Skip to matching close-paren (handles
                         // `(posedge clk iff cond)` etc.).
@@ -1609,7 +1654,36 @@ impl<'a> Parser<'a> {
             }
             TokenKind::KwBegin => {
                 let s = self.current_span().start;
-                let items = self.parse_generate_branch_items();
+                let (items, label, _) = self.parse_generate_branch_items_named();
+                // IEEE 1364-2001 §12.1.3: a named block written directly in a
+                // generate region (`generate begin : g ... end endgenerate`)
+                // is a generate scope named `g`: `g.u` names its instance
+                // `u`. Kept as an always-true conditional generate with that
+                // label; dropping the label renamed `g.u` to `u`, and a
+                // `defparam g.u.P` then matched nothing.
+                if let Some(label) = label {
+                    let span = self.span_from(s);
+                    let always = crate::ast::expr::Expression::new(
+                        crate::ast::expr::ExprKind::Number(
+                            crate::ast::expr::NumberLiteral::Integer {
+                                size: None,
+                                signed: false,
+                                base: crate::ast::expr::NumberBase::Decimal,
+                                value: "1".to_string(),
+                                cached_val: crate::ast::cache::LiteralCache::new(None),
+                            },
+                        ),
+                        span,
+                    );
+                    return Some(ModuleItem::GenerateIf(Box::new(GenerateIf {
+                        branches: vec![(Some(always), items)],
+                        branch_labels: vec![Some(label)],
+                        branch_label_decls: Vec::new(),
+                        branch_direct: vec![false],
+                        implicit_name: String::new(),
+                        span,
+                    })));
+                }
                 Some(ModuleItem::GenerateRegion(GenerateRegion {
                     items,
                     span: self.span_from(s),
@@ -1688,10 +1762,13 @@ impl<'a> Parser<'a> {
     /// without assume statements (an empty assume set) never draws again.
     fn randomize_free_variables(d: &mut crate::ast::decl::DataDeclaration) {
         use crate::ast::types::DataType;
-        if !matches!(
-            d.data_type,
-            DataType::IntegerVector { .. } | DataType::IntegerAtom { .. }
-        ) {
+        let integral_or_named = matches!(
+            &d.data_type,
+            DataType::IntegerVector { .. }
+                | DataType::IntegerAtom { .. }
+                | DataType::TypeReference { .. }
+        ) || matches!(&d.data_type, DataType::Struct(su) if su.packed);
+        if !integral_or_named {
             return;
         }
         for v in d.declarators.iter_mut() {
