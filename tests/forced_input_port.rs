@@ -1,6 +1,7 @@
 //! §10.6.2, §23.3.3: an input port that a `force` or `release` names keeps
-//! its own storage, fed from its actual, so the force reaches the instance
-//! alone and not the signal connected to it.
+//! its own storage, fed from its actual, when a variable is on either side,
+//! so the force reaches the instance alone and not the signal connected to
+//! it. A port that joins two nets stays merged (§23.3.3.7).
 use xezim_core::elaborate::ElaboratedModule;
 
 fn elaborate(source: String) -> ElaboratedModule {
@@ -105,4 +106,20 @@ endmodule"
     );
     assert!(!merged(&d, "u.c[0]"));
     assert!(merged(&d, "u.d[1]"));
+}
+
+#[test]
+fn a_forced_input_port_on_a_net_stays_merged() {
+    let d = elaborate(
+        "module child(input logic c, input logic d);
+endmodule
+module top; logic clk; wire w, en;
+  assign w = clk;
+  child u(.c(w), .d(en));
+  initial force u.c = 0;
+endmodule"
+            .to_string(),
+    );
+    assert!(merged(&d, "u.c"));
+    assert!(merged(&d, "u.d"));
 }
