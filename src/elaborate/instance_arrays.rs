@@ -1224,7 +1224,12 @@ pub(super) fn ai_packed_full_dims(
     types: &HashMap<String, DataType>,
 ) -> Option<Vec<(i64, i64)>> {
     packed_full_dims_of(dt, params)
-        .or_else(|| packed_full_dims_chained(dt, params, types))
+        // Unlike `packed_full_dims_chained`, with a lone dimension that is not
+        // `[N:0]`: `typedef logic [0:3] row_t;` counts its bits from the left.
+        .or_else(|| {
+            decl_shapes::packed_vector_dims_chained(dt, params, types)
+                .filter(|dims| !port_elision::normalized_packed_shape(Some(dims)).is_empty())
+        })
         .or_else(|| packed_struct_array_info(dt, params, types).map(|(dims, _)| dims))
 }
 

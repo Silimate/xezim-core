@@ -231,10 +231,12 @@ fn with_param_values(e: &Expression, port_map: &HashMap<String, Expression>) -> 
     Expression::new(kind, e.span)
 }
 
-/// The nets a constant select `[left:right]` of the port `h` names, from the
-/// table of `inout_concat_bits`.
+/// The nets a constant select of the port `h` (`[left:right]`, `[left +:
+/// right]` or `[left -: right]`) names, from the table of
+/// `inout_concat_bits`.
 fn select_inout_concat_bits(
     h: &HierarchicalIdentifier,
+    kind: RangeKind,
     left: &Expression,
     right: &Expression,
     port_map: &HashMap<String, Expression>,
@@ -273,7 +275,21 @@ fn select_inout_concat_bits(
             .contains(&label)
             .then(|| label.abs_diff(pl) as usize)
     };
-    let (first, last) = (pos(konst(left)?)?, pos(konst(right)?)?);
+    let (left, right) = (konst(left)?, konst(right)?);
+    // §11.5.1: an indexed select runs towards the larger (`+:`) or the
+    // smaller (`-:`) labels; its leftmost bit follows the port's direction.
+    let (lo, hi) = match kind {
+        RangeKind::Constant => (left, right),
+        RangeKind::IndexedUp => (left, left.checked_add(right)?.checked_sub(1)?),
+        RangeKind::IndexedDown => (left.checked_sub(right)?.checked_add(1)?, left),
+    };
+    let (left, right) = match kind {
+        RangeKind::Constant => (left, right),
+        _ if lo > hi => return None,
+        _ if pl >= pr => (hi, lo),
+        _ => (lo, hi),
+    };
+    let (first, last) = (pos(left)?, pos(right)?);
     if first > last {
         return None;
     }
@@ -600,7 +616,7 @@ pub(super) fn rewrite_expr_impl(
                         ExprKind::Range(l, r) => (&**l, &**r),
                         _ => (&sel, &sel),
                     };
-                    if let Some(e) = select_inout_concat_bits(hier, l, r, port_map, expr.span) {
+                    if let Some(e) = select_inout_concat_bits(hier, RangeKind::Constant, l, r, port_map, expr.span) {
                         return e;
                     }
                 }
@@ -789,7 +805,14 @@ pub(super) fn rewrite_expr_impl(
             if let ExprKind::Ident(h) = &base.kind
                 && h.path.len() == 1
                 && h.path[0].selects.is_empty()
-                && let Some(e) = select_inout_concat_bits(h, &ni, &ni, port_map, expr.span)
+                && let Some(e) = select_inout_concat_bits(
+                    h,
+                    RangeKind::Constant,
+                    &ni,
+                    &ni,
+                    port_map,
+                    expr.span,
+                )
             {
                 return e;
             }
@@ -855,11 +878,10 @@ pub(super) fn rewrite_expr_impl(
             let nb = rewrite_expr_impl(base, prefix, port_map, local_names, interface_map);
             let nl = rewrite_expr_impl(left, prefix, port_map, local_names, interface_map);
             let nr = rewrite_expr_impl(right, prefix, port_map, local_names, interface_map);
-            if *kind == RangeKind::Constant
-                && let ExprKind::Ident(h) = &base.kind
+            if let ExprKind::Ident(h) = &base.kind
                 && h.path.len() == 1
                 && h.path[0].selects.is_empty()
-                && let Some(e) = select_inout_concat_bits(h, &nl, &nr, port_map, expr.span)
+                && let Some(e) = select_inout_concat_bits(h, *kind, &nl, &nr, port_map, expr.span)
             {
                 return e;
             }
