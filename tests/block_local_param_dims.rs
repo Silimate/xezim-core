@@ -233,6 +233,7 @@ fn body_parameter_keeps_its_type_and_casts() {
     let m = elaborate(
         "package p;
   localparam int W = 9;
+  typedef bit [2:0] small_t;
   function automatic int vbits(int v); return v <= 1 ? 1 : $clog2(v); endfunction
   function automatic void pf();
     localparam bit [3:0] T = 17;
@@ -241,12 +242,20 @@ fn body_parameter_keeps_its_type_and_casts() {
     localparam int C = vbits(W);
     localparam int N = 3;
     localparam int M = N'(9);
+    localparam int L = 64'h100000003;
+    localparam small_t R = 10;
     bit [T:0] of_vector;
     bit [I:0] of_implicit;
     bit [B-1:0] of_byte;
     bit [C-1:0] of_call;
     bit [M:0] of_cast;
     bit [N'(9):0] in_cast;
+    bit [$clog2(L)-1:0] of_int;
+    bit [R:0] of_typedef;
+    bit [{N}-1:0] in_concat;
+    bit [{2{N[1:0]}}-1:0] in_replication;
+    bit [B[3:2]:0] in_range;
+    bit [B[2]+1:0] in_bit;
   endfunction
 endpackage
 module topc; import p::*; initial pf(); endmodule",
@@ -260,6 +269,12 @@ module topc; import p::*; initial pf(); endmodule",
         ("of_call", 4),
         ("of_cast", 2),
         ("in_cast", 2),
+        ("of_int", 2),
+        ("of_typedef", 3),
+        ("in_concat", 3),
+        ("in_replication", 15),
+        ("in_range", 4),
+        ("in_bit", 3),
     ] {
         assert_eq!(local_width(&pf.items, name, &m), Some(width), "{name}");
     }
