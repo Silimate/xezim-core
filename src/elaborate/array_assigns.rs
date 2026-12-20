@@ -828,6 +828,10 @@ impl ElaboratedModule {
     /// slice of one) selects element by element. Each branch is expanded like
     /// an assignment of its own, so it may be anything a plain assignment
     /// takes: an array, a slice, a row, a pattern or another conditional.
+    ///
+    /// With an x or z `sel`, an element whose two sources differ keeps the bits
+    /// they share, where §11.4.11 makes all of it x. The exact form has to name
+    /// each source two or three times, at every level of a nested conditional.
     fn conditional_array_assign_parts(
         &self,
         lhs: &Expression,
