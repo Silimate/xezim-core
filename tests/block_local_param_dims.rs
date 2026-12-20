@@ -279,3 +279,50 @@ module topc; import p::*; initial pf(); endmodule",
         assert_eq!(local_width(&pf.items, name, &m), Some(width), "{name}");
     }
 }
+
+/// §7.4.1, §11.5.1: a select of a body parameter follows the bounds and the
+/// element widths the parameter was declared with. Widths as in Verilator.
+#[test]
+fn select_of_a_body_parameter_keeps_its_declared_layout() {
+    let m = elaborate(
+        "package p;
+  typedef logic [0:3] up_t;
+  function automatic void pf();
+    localparam logic [0:3] A = 4'b1000;
+    localparam logic [7:4] H = 4'b0110;
+    localparam logic [0:1][3:0] E = 8'h52;
+    localparam logic [1:0][0:3] D = 8'h86;
+    localparam up_t T = 4'b1000;
+    bit [A[0]+1:0] ascending;
+    bit [A[0:1]+1:0] ascending_range;
+    bit [A[0+:2]+1:0] indexed_range;
+    bit [H[6]+1:0] offset;
+    bit [H[6:5]+1:0] offset_range;
+    bit [E[0]:0] element;
+    bit [E[1]:0] second_element;
+    bit [E[0][2]+1:0] element_bit;
+    bit [D[1][0]+1:0] inner_ascending;
+    bit [D[0][1:2]+1:0] inner_range;
+    bit [T[0]+1:0] of_typedef;
+  endfunction
+endpackage
+module topl; import p::*; initial pf(); endmodule",
+        "topl",
+    );
+    let pf = m.functions.get("pf").expect("function pf");
+    for (name, width) in [
+        ("ascending", 3),
+        ("ascending_range", 4),
+        ("indexed_range", 4),
+        ("offset", 3),
+        ("offset_range", 5),
+        ("element", 6),
+        ("second_element", 3),
+        ("element_bit", 3),
+        ("inner_ascending", 3),
+        ("inner_range", 5),
+        ("of_typedef", 3),
+    ] {
+        assert_eq!(local_width(&pf.items, name, &m), Some(width), "{name}");
+    }
+}
