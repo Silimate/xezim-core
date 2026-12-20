@@ -1649,7 +1649,11 @@ fn selects_constant<P: ParamLookup>(e: &Expression, params: Option<&P>) -> bool 
     else {
         return false;
     };
-    matches!(base.kind, ExprKind::Paren(_)) && !expr_has_unbound_ident(e, params)
+    let mut root = base;
+    while let ExprKind::Index { expr, .. } = &root.kind {
+        root = expr;
+    }
+    matches!(root.kind, ExprKind::Paren(_)) && !expr_has_unbound_ident(e, params)
 }
 
 /// Is `e` a cast of a constant to a size or to a type that is written out?
