@@ -168,3 +168,99 @@ bind topb chk u_chk ();",
     );
     assert_eq!(initial_local_width(&m, "b"), 3);
 }
+
+/// §26.2, §3.12.1: the same in a package and in the compilation unit, whose
+/// bodies no instance's parameters are folded into.
+#[test]
+fn body_parameter_sizes_a_local_of_a_package_or_unit_body() {
+    let m = elaborate(
+        "package k; parameter int W = 64; endpackage
+package p;
+  localparam int BASE = 8;
+  function automatic void pf(logic [63:0] v);
+    localparam int N = k::W;
+    localparam int HALF = N / 2;
+    typedef bit [HALF-1:0] half_t;
+    bit [N-1:0] whole;
+    half_t part;
+    for (int i = 0; i < N; i += HALF) begin
+      localparam int N = BASE + 1;
+      bit [N-1:0] inner;
+    end
+  endfunction
+  class c;
+    function void m();
+      localparam int N = k::W;
+      bit [N-1:0] held;
+    endfunction
+  endclass
+endpackage
+task automatic ut;
+  localparam int N = 12;
+  bit [N-1:0] unit_local;
+endtask
+module topp; import p::*; c o; initial begin pf(0); ut; end endmodule",
+        "topp",
+    );
+    let pf = m.functions.get("pf").expect("function pf");
+    assert_eq!(local_width(&pf.items, "whole", &m), Some(64));
+    let body = pf.items.iter().find_map(|s| match &s.kind {
+        StatementKind::For { body, .. } => Some(std::slice::from_ref(&**body)),
+        _ => None,
+    });
+    assert_eq!(local_width(body.expect("the loop"), "inner", &m), Some(9));
+    let half = pf.items.iter().find_map(|s| match &s.kind {
+        StatementKind::Typedef(td) => Some(&td.data_type),
+        _ => None,
+    });
+    let width =
+        |dt| xezim_core::elaborate::resolve_type_width(dt, Some(&m.parameters), Some(&m.typedefs));
+    assert_eq!(half.map(width), Some(32));
+    let ut = m.tasks.get("ut").expect("task ut");
+    assert_eq!(local_width(&ut.items, "unit_local", &m), Some(12));
+    let method = &m.classes["c"].methods["m"];
+    let items = match &method.kind {
+        xezim_core::ast::decl::ClassMethodKind::Function(f) => &f.items,
+        _ => panic!("m is a function"),
+    };
+    assert_eq!(local_width(items, "held", &m), Some(64));
+}
+
+/// §6.20.2, §6.24.1: the parameter's declared type and a cast to its size
+/// still apply to the value that sizes the local. Widths as in Verilator.
+#[test]
+fn body_parameter_keeps_its_type_and_casts() {
+    let m = elaborate(
+        "package p;
+  localparam int W = 9;
+  function automatic int vbits(int v); return v <= 1 ? 1 : $clog2(v); endfunction
+  function automatic void pf();
+    localparam bit [3:0] T = 17;
+    localparam [3:0] I = 18;
+    localparam byte B = 8'd12;
+    localparam int C = vbits(W);
+    localparam int N = 3;
+    localparam int M = N'(9);
+    bit [T:0] of_vector;
+    bit [I:0] of_implicit;
+    bit [B-1:0] of_byte;
+    bit [C-1:0] of_call;
+    bit [M:0] of_cast;
+    bit [N'(9):0] in_cast;
+  endfunction
+endpackage
+module topc; import p::*; initial pf(); endmodule",
+        "topc",
+    );
+    let pf = m.functions.get("pf").expect("function pf");
+    for (name, width) in [
+        ("of_vector", 2),
+        ("of_implicit", 3),
+        ("of_byte", 12),
+        ("of_call", 4),
+        ("of_cast", 2),
+        ("in_cast", 2),
+    ] {
+        assert_eq!(local_width(&pf.items, name, &m), Some(width), "{name}");
+    }
+}
