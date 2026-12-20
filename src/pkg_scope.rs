@@ -3284,7 +3284,17 @@ impl Rw<'_> {
         }
         name.scopes.clear();
         let written = name.name.name.clone();
-        if matches!(self.class_chain_type(&class, &written), ClassLookup::Missing) {
+        // A type parameter or a class alias, which comes first, stays as written.
+        let bases = self.class_bases(&class);
+        let declared = std::iter::once(&class).chain(&bases).find_map(|k| {
+            let ci = self.info.classes.get(k)?;
+            let renamed = ci.types.contains(&written) || ci.inline.contains_key(&written);
+            (renamed
+                || ci.typedefs.contains(&written)
+                || ci.params.iter().any(|p| p.name == written))
+            .then_some(renamed)
+        });
+        if declared != Some(true) {
             return None;
         }
         let errors = self.errors.len();

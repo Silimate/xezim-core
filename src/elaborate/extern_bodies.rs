@@ -151,7 +151,7 @@ fn attach_bodies(
     outer: &SignatureTypes,
 ) -> Result<(), String> {
     let is_nested = |items: &[ClassItem], name: &str| {
-        items.iter().any(|i| matches!(i, ClassItem::Class(c) if same_class(&c.name.name, name)))
+        items.iter().any(|i| matches!(i, ClassItem::Class(c) if names_class(name, &c.name.name)))
     };
     // §8.24 (#842): the class body is the scope of its nested classes' bodies.
     let mut written_here = Vec::new();
@@ -165,7 +165,7 @@ fn attach_bodies(
     for body in &mut written_here {
         // The body may repeat the enclosing class (`Outer::Inner::f`).
         if body.path.len() > 1
-            && same_class(&body.path[0], &class.name.name)
+            && names_class(&body.path[0], &class.name.name)
             && !is_nested(&class.items, &body.path[0])
         {
             body.path.pop_front();
@@ -199,7 +199,7 @@ fn attach_bodies(
             continue;
         };
         let (mut own, rest): (Vec<_>, Vec<_>) =
-            nested.into_iter().partition(|b| same_class(&b.path[0], &inner.name.name));
+            nested.into_iter().partition(|b| names_class(&b.path[0], &inner.name.name));
         nested = rest;
         if own.is_empty() && !holds_nested_bodies(inner) {
             continue;
@@ -222,15 +222,11 @@ fn attach_bodies(
     }
 }
 
-/// Whether two names in one scope are one class. A nested class whose name
-/// another class also nests is renamed `Outer::Inner`, but not in every path
-/// that names it.
-fn same_class(a: &str, b: &str) -> bool {
-    class_leaf(a) == class_leaf(b)
-}
-
-fn class_leaf(name: &str) -> &str {
-    name.rsplit("::").next().unwrap_or(name)
+/// Whether a path's `written` names `class`. A class whose name another scope
+/// also declares is renamed (`Outer::Inner`, `child::C`), but not in every
+/// path that names it.
+fn names_class(written: &str, class: &str) -> bool {
+    written == class || class.rsplit_once("::").is_some_and(|(_, own)| own == written)
 }
 
 /// The types a class of the items sees, by the names written there: its own
@@ -277,7 +273,7 @@ impl SignatureTypes<'_> {
                 break;
             };
             while let Some(scope) = name.scopes.first()
-                && self.classes.iter().any(|(class, _)| same_class(class, &scope.name.name))
+                && self.classes.iter().any(|(class, _)| names_class(&scope.name.name, class))
             {
                 name.scopes.remove(0);
             }

@@ -420,3 +420,31 @@ fn return_types_named_through_their_class() {
         body(&elab, &format!("{inst}.D"), "g");
     }
 }
+
+/// §8.24, §23.9: the scope of a return type is the class it names, not one of
+/// the same name elsewhere, and a class's type parameter comes before a
+/// package's type.
+#[test]
+fn return_types_of_same_named_scopes() {
+    let elab = elaborate(
+        "package pkg; class C; typedef int key_t; endclass endpackage\n\
+         module child;\n\
+           class C; extern function int f(); endclass\n\
+           function pkg::C::key_t C::f(); return 1; endfunction\n\
+         endmodule\n\
+         module top; child a(); child b(); endmodule",
+    );
+    for class in ["a.C", "b.C"] {
+        body(&elab, class, "f");
+    }
+    let elab = elaborate(
+        "package p; typedef byte T; endpackage\n\
+         package q; typedef int T;\n\
+           class C #(type T = int); extern function T f(); endclass\n\
+           function C::T C::f(); return 1; endfunction\n\
+         endpackage\n\
+         module child; q::C #(byte) c; endmodule\n\
+         module top; child a(); endmodule",
+    );
+    body(&elab, "C", "f");
+}
