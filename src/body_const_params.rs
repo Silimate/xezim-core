@@ -6,8 +6,9 @@ use crate::ast::{
     decl::*,
     expr::{ExprKind, Expression},
     stmt::{Statement, StatementKind},
-    types::{DataType, IntegerAtomType, IntegerVectorType},
+    types::{DataType, IntegerVectorType},
 };
+use crate::elaborate::for_each_sub_expr;
 use crate::hasher::HashMap;
 use crate::pkg_scope::{subst_expr, subst_type};
 
@@ -96,14 +97,20 @@ fn scope(stmts: &mut [Statement], params: &mut Params) {
 }
 
 /// `value` as a parameter declared `dt` holds it (§6.20.2): `bit [3:0] N = 17`
-/// is 1.
+/// is 1. The result of a call stays as it is: the function's type has
+/// sized it, and a size is not evaluated through a cast of a call.
 fn converted(value: Expression, dt: &DataType) -> Expression {
+    let mut calls = false;
+    for_each_sub_expr(&value, &mut |e| {
+        calls |= matches!(e.kind, ExprKind::Call { .. })
+    });
+    if calls {
+        return value;
+    }
     let dt = match dt {
         DataType::IntegerVector { .. }
-        | DataType::IntegerAtom {
-            kind: IntegerAtomType::Byte | IntegerAtomType::ShortInt,
-            ..
-        } => dt.clone(),
+        | DataType::IntegerAtom { .. }
+        | DataType::TypeReference { .. } => dt.clone(),
         DataType::Implicit {
             signing,
             dimensions,

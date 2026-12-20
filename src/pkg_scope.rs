@@ -525,6 +525,22 @@ pub(crate) fn subst_expr(e: &mut Expression, vmap: &HashMap<String, Expression>)
         ExprKind::SystemCall { args, .. } | ExprKind::Call { args, .. } => {
             args.iter_mut().for_each(|a| subst_expr(a, vmap))
         }
+        ExprKind::Concatenation(parts) => parts.iter_mut().for_each(|p| subst_expr(p, vmap)),
+        ExprKind::Replication { count, exprs } => {
+            subst_expr(count, vmap);
+            exprs.iter_mut().for_each(|p| subst_expr(p, vmap))
+        }
+        ExprKind::Index { expr, index } => {
+            subst_expr(expr, vmap);
+            subst_expr(index, vmap);
+        }
+        ExprKind::RangeSelect {
+            expr, left, right, ..
+        } => {
+            subst_expr(expr, vmap);
+            subst_expr(left, vmap);
+            subst_expr(right, vmap);
+        }
         _ => {}
     }
 }
