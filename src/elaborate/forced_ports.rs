@@ -114,7 +114,11 @@ impl ForcedPorts {
             return parts.iter().for_each(|p| self.target(definition, p));
         }
         match dotted_name(e) {
-            Some(name) if name.contains('.') => self.dotted.push(name),
+            // Compared with a flat name that has its selects left out, so an
+            // escaped segment's brackets (`u.\c[0] `) go too.
+            Some(name) if name.contains('.') => {
+                self.dotted.push(without_selects(&name).into_owned())
+            }
             Some(name) => {
                 let ports = self.local.entry(definition.to_string()).or_default();
                 ports.insert(name);
@@ -166,8 +170,8 @@ fn dotted_name(e: &Expression) -> Option<String> {
     }
 }
 
-/// A flat name with its bracketed selects left out (`g[1].u.c` is `g.u.c`),
-/// to compare with `dotted_name`.
+/// A name with its brackets left out (`g[1].u.c` is `g.u.c`). Both sides of
+/// a comparison go through it, so an escaped name's brackets drop out alike.
 fn without_selects(name: &str) -> std::borrow::Cow<'_, str> {
     if !name.contains('[') {
         return std::borrow::Cow::Borrowed(name);
