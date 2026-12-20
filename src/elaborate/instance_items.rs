@@ -1868,20 +1868,14 @@ pub(super) fn inline_instantiation_items(
                             // the FIRST instance's value in. Recomputed each
                             // round like the localparams above, so a member
                             // depending on a later-resolved name converges.
-                            // A variable's anonymous enum declares its
-                            // members here as well. Those are read from the
-                            // body itself: a generate block's belong to the
-                            // block.
-                            let enum_types = effective_items
-                                .iter()
-                                .filter_map(|c| match &**c {
-                                    ModuleItem::TypedefDeclaration(td) => Some(&td.data_type),
-                                    _ => None,
-                                })
-                                .chain(items.iter().filter_map(|it| match it {
-                                    ModuleItem::DataDeclaration(dd) => Some(&dd.data_type),
-                                    _ => None,
-                                }));
+                            // The anonymous enums of the module's scope
+                            // declare their members here as well.
+                            let mut enum_types = enums::module_scope_anonymous_enums(items);
+                            for item in effective_items.iter() {
+                                if let ModuleItem::TypedefDeclaration(td) = &**item {
+                                    enums::enums_of_type(&td.data_type, &mut enum_types);
+                                }
+                            }
                             for dt in enum_types {
                                 let DataType::Enum(et) = dt else {
                                     continue;
@@ -2604,16 +2598,13 @@ pub(super) fn inline_instantiation_items(
                 }
                 // The fixpoint only reads body parameter, localparam and
                 // typedef declarations, and the anonymous enums of the body's
-                // variables. A body with none (at any generate depth) leaves
+                // scope. A body with none (at any generate depth) leaves
                 // `sub_local_params` as it is after one round, so skip
                 // expanding its generate constructs, twice per instance, just
                 // to find that out; the round's typedef-width scope is still
                 // installed below.
                 let body_declares = items_declare_params_or_typedefs(sub_mod.items())
-                    || sub_mod.items().iter().any(|it| {
-                        matches!(it, ModuleItem::DataDeclaration(dd)
-                            if matches!(dd.data_type, DataType::Enum(_)))
-                    });
+                    || !enums::module_scope_anonymous_enums(sub_mod.items()).is_empty();
                 // §6.20.2: the instance's LOCAL types — type-parameter
                 // defaults and body typedefs — so a body localparam declared
                 // with one (`typedef logic signed [1:0] T; localparam T C = …`)
@@ -2828,12 +2819,13 @@ pub(super) fn inline_instantiation_items(
                     // constants too and hide a package's of the same name.
                     // Dropped here, a child's parameter override or packed
                     // range read the package's member, imported or not.
+                    let mut own_enums = enums::module_scope_anonymous_enums(sub_mod.items());
                     for item in prepared_sub.effective_items.iter() {
-                        let data_type = match item {
-                            ModuleItem::TypedefDeclaration(td) => &td.data_type,
-                            ModuleItem::DataDeclaration(dd) => &dd.data_type,
-                            _ => continue,
-                        };
+                        if let ModuleItem::TypedefDeclaration(td) = item {
+                            enums::enums_of_type(&td.data_type, &mut own_enums);
+                        }
+                    }
+                    for data_type in own_enums {
                         if let Some(members) =
                             anon_enum_members_ordered(data_type, &sub_local_params)
                         {
