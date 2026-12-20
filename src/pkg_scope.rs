@@ -4041,10 +4041,11 @@ fn module_item_names(items: &[ModuleItem], f: &mut Frame) {
             ModuleItem::GenvarDeclaration(g) => {
                 f.values.extend(g.names.iter().map(|n| n.name.clone()))
             }
-            ModuleItem::FunctionDeclaration(fd) => {
+            // §8.24: an out-of-block body (`function C::f`) declares no name here.
+            ModuleItem::FunctionDeclaration(fd) if fd.name.scopes.is_empty() => {
                 f.values.insert(fd.name.name.name.clone());
             }
-            ModuleItem::TaskDeclaration(td) => {
+            ModuleItem::TaskDeclaration(td) if td.name.scopes.is_empty() => {
                 f.values.insert(td.name.name.name.clone());
             }
             ModuleItem::DPIImport(di) => {
