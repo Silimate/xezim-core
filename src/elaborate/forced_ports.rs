@@ -1,9 +1,11 @@
 //! §10.6.2, §23.3.3: an input port that a `force` or `release` names keeps
-//! its own storage. A port connection is a continuous assignment from the
-//! actual to the formal, so a force on the formal overrides that assignment
+//! its own storage when a variable is on either side of the connection.
+//! Such a connection is a continuous assignment from the actual to the
+//! formal (§23.3.3.2), so a force on the formal overrides that assignment
 //! alone. Merging the formal into the actual's storage, or reading the
 //! actual in its place inside the instance, let the force freeze the actual
-//! too.
+//! too. A port that joins two nets may collapse into one net (§23.3.3.7), so
+//! it stays merged and a force on it reaches the actual.
 
 use super::*;
 
@@ -190,18 +192,28 @@ fn without_selects(name: &str) -> std::borrow::Cow<'_, str> {
 }
 
 impl InlineCache {
-    /// Whether the formal `formal` of `port` on an instance of `definition`
-    /// keeps its own storage instead of taking its actual's: across a UPF
-    /// isolation boundary, or as an input port that a force may name.
+    /// Whether the formal `formal` of `port` on an instance of `definition`,
+    /// connected to `actual`, keeps its own storage instead of taking its
+    /// actual's: across a UPF isolation boundary, or as an input port that a
+    /// force may name, with a variable on either side.
     pub(super) fn own_storage(
         &self,
+        elab: &ElaboratedModule,
         definition: &str,
         formal: &str,
         port: &str,
         direction: Option<&PortDirection>,
+        actual: &Expression,
     ) -> bool {
         self.isolated_ports.contains(formal)
             || (direction == Some(&PortDirection::Input)
-                && self.forced_ports.names(definition, formal, port))
+                && self.forced_ports.names(definition, formal, port)
+                && !joins_nets(elab, formal, actual))
     }
+}
+
+/// §23.3.3.7: whether a port joins two nets: the formal a net, and the
+/// actual a net, a select of one or a concatenation of those.
+fn joins_nets(elab: &ElaboratedModule, formal: &str, actual: &Expression) -> bool {
+    is_net_name(elab, formal) && is_net_lvalue(actual, &|n| is_net_name(elab, n))
 }
