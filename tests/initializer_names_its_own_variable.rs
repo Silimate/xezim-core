@@ -15,6 +15,8 @@ fn elaborate(body: &str) -> Result<(), String> {
 fn a_variable_may_name_itself() {
     elaborate("for (Colors c = c.first(); c != green; c = c.next()) ;").expect("for loop");
     elaborate("automatic Colors c = c.first;").expect("block variable");
+    elaborate("for (int x = x; x < 1; x++) ;").expect("plain loop variable");
+    elaborate("automatic int x = x + 1;").expect("plain block variable");
 }
 
 #[test]
