@@ -187,3 +187,33 @@ module t; m u(); endmodule
         assert!(d.parameters.contains_key("u.neg.n.P"), "typedef: {typedef}");
     }
 }
+
+/// A generate region adds no scope (§27.3), and an enum inside a struct
+/// declares its members around the struct (§6.19). A generate block is a
+/// scope, so its enum leaves the module's constants alone.
+#[test]
+fn nested_module_scope_enums_hide_a_packages_member() {
+    const ENUM: &str = "enum logic [7:0] {ResetSt = 8'h9c}";
+    for (decl, want) in [
+        (format!("generate {ENUM} st; endgenerate"), 0x9c),
+        (format!("struct packed {{{ENUM} e; logic x;}} s;"), 0x9c),
+        (format!("typedef struct packed {{{ENUM} e;}} s_t;"), 0x9c),
+        (
+            format!("generate struct packed {{struct packed {{{ENUM} e;}} i;}} s; endgenerate"),
+            0x9c,
+        ),
+        (format!("if (1) begin : g {ENUM} st; end"), 0xbc),
+    ] {
+        let d = elaborate(&format!(
+            "{PACKAGE}
+module m(output logic [7:0] o);
+  import p::*;
+  {decl}
+  leaf #(.R(ResetSt)) l(.o);
+endmodule
+module t; wire [7:0] o; m u(.o); endmodule
+"
+        ));
+        assert_eq!(int(&d, "u.l.R"), Some(want), "{decl}");
+    }
+}
