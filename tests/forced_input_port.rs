@@ -91,3 +91,18 @@ endmodule"
     assert!(!merged(&d, "u.c"));
     assert!(merged(&d, "u.d"));
 }
+
+#[test]
+fn a_forced_escaped_input_port_keeps_its_own_storage() {
+    let d = elaborate(
+        "module child(input logic \\c[0] , input logic \\d[1] );
+endmodule
+module top; logic clk, en;
+  child u(.\\c[0] (clk), .\\d[1] (en));
+  initial force u.\\c[0] = 0;
+endmodule"
+            .to_string(),
+    );
+    assert!(!merged(&d, "u.c[0]"));
+    assert!(merged(&d, "u.d[1]"));
+}
