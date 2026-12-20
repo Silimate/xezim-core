@@ -448,3 +448,27 @@ fn return_types_of_same_named_scopes() {
     );
     body(&elab, "C", "f");
 }
+
+/// §8.15, §18.6.2: `super.m` stays a member of `super` in an instance's copy.
+/// Folded into one path, a hook no base declares was called through `this`,
+/// without end.
+#[test]
+fn super_calls_stay_on_super() {
+    let elab = elaborate(
+        "module child;\n\
+           class B; endclass\n\
+           class D extends B;\n\
+             extern function void pre_randomize();\n\
+             function void post_randomize(); super.post_randomize(); endfunction\n\
+           endclass\n\
+           function void D::pre_randomize(); super.pre_randomize(); endfunction\n\
+         endmodule\n\
+         module top; child a(); child b(); endmodule",
+    );
+    for class in ["a.D", "b.D"] {
+        for method in ["pre_randomize", "post_randomize"] {
+            let body = body(&elab, class, method);
+            assert!(body.contains("MemberAccess"), "{class}::{method}: {body}");
+        }
+    }
+}
