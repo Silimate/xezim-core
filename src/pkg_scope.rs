@@ -2056,23 +2056,18 @@ impl Rw<'_> {
         Some(cur)
     }
 
-    /// `C::name` (`Outer::Inner::name`) naming a type of class C, its own or
-    /// inherited (§8.13), that this pass renamed: the new spelling.
+    /// `C::name` (`Outer::Inner::name`) naming a type of class C that this
+    /// pass renamed: the new spelling.
     fn class_scoped_type(&self, segs: &[String], name: &str) -> Option<String> {
         if !self.info.class_colliding.contains(name) {
             return None;
         }
         let c = self.class_path(segs)?;
-        let bases = self.class_bases(&c);
-        std::iter::once(&c)
-            .chain(&bases)
-            .find(|k| {
-                self.info
-                    .classes
-                    .get(*k)
-                    .is_some_and(|ci| ci.types.contains(name))
-            })
-            .map(|k| mangle(k, name))
+        self.info
+            .classes
+            .get(&c)
+            .is_some_and(|ci| ci.types.contains(name))
+            .then(|| mangle(&c, name))
     }
 
     /// §8.25/§6.18: the type a bare type name `n` stands for when it is a
@@ -3248,7 +3243,10 @@ impl Rw<'_> {
         // they need a frame nested in the package's for `resolve_value` to
         // qualify a package parameter in them (its `depth > 0` check).
         self.frames.push(Frame::default());
-        self.dtype(&mut f.return_type);
+        match self.own_class_return(f) {
+            Some(own) => f.return_type = own,
+            None => self.dtype(&mut f.return_type),
+        }
         let pushed = self.push_method_class(&f.name);
         self.subroutine_body(&mut f.ports, &mut f.items);
         if pushed {
@@ -3267,6 +3265,39 @@ impl Rw<'_> {
             self.frames.pop();
         }
         self.frames.pop();
+    }
+
+    /// §8.24: `function D::t D::f()` returns the `t` a name inside `D` finds,
+    /// also one `D` inherits (§8.13) or takes from its base's arguments. The
+    /// type, when this pass spells that `t` another way.
+    fn own_class_return(&mut self, f: &FunctionDeclaration) -> Option<DataType> {
+        let mut own = f.return_type.clone();
+        let DataType::TypeReference { name, .. } = &mut own else {
+            return None;
+        };
+        let path = |scopes: &[TypeScope]| -> Option<Vec<String>> {
+            scopes.iter().map(|s| s.type_args.is_empty().then(|| s.name.name.clone())).collect()
+        };
+        let class = self.class_path(&path(&name.scopes)?)?;
+        if self.class_path(&path(&f.name.scopes)?)? != class {
+            return None;
+        }
+        name.scopes.clear();
+        let written = name.name.name.clone();
+        if matches!(self.class_chain_type(&class, &written), ClassLookup::Missing) {
+            return None;
+        }
+        let errors = self.errors.len();
+        self.push_method_class(&f.name);
+        self.dtype(&mut own);
+        self.frames.pop();
+        if self.errors.len() > errors {
+            self.errors.truncate(errors);
+            return None;
+        }
+        let kept = matches!(&own, DataType::TypeReference { name, .. }
+            if name.scopes.is_empty() && name.name.name == written);
+        (!kept).then_some(own)
     }
 
     /// §8.24: the formals and body of an out-of-block method `C::f` are in

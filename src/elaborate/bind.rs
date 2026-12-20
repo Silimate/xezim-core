@@ -203,10 +203,7 @@ impl DesignNames {
             members.insert(n.to_string());
         });
         self.any_member.extend(members.iter().cloned());
-        let base = c
-            .extends
-            .as_ref()
-            .and_then(|e| e.name.name.rsplit("::").next().map(str::to_string));
+        let base = c.extends.as_ref().map(|e| e.name.name.clone());
         self.classes
             .insert(c.name.name.clone(), ClassNames { base, members });
         for item in &c.items {
@@ -225,15 +222,22 @@ impl DesignNames {
     fn classes_of_path<'p>(&self, names: impl IntoIterator<Item = &'p str>) -> Vec<String> {
         let mut path: Vec<String> = Vec::new();
         for name in names {
-            let leaf = name.rsplit("::").next().unwrap_or(name);
-            let nested = path.last().map(|outer| format!("{outer}::{leaf}"));
+            let nested = path.last().map(|outer| format!("{outer}::{name}"));
             path.push(
                 nested
                     .filter(|n| self.classes.contains_key(n))
-                    .unwrap_or_else(|| leaf.to_string()),
+                    .unwrap_or_else(|| name.to_string()),
             );
         }
         path
+    }
+
+    /// The class `name`, or `C` for a renamed `child::C` that is declared
+    /// under its own name.
+    fn class_names(&self, name: &str) -> Option<&ClassNames> {
+        self.classes
+            .get(name)
+            .or_else(|| self.classes.get(name.rsplit("::").next()?))
     }
 
     /// §8.13, §23.9: every member name a method of the class `path` names
@@ -242,7 +246,7 @@ impl DesignNames {
         for class in self.classes_of_path(scope_names(path)) {
             let mut at = Some(class);
             for _ in 0..64 {
-                let Some(c) = at.and_then(|name| self.classes.get(&name)) else {
+                let Some(c) = at.and_then(|name| self.class_names(&name)) else {
                     break;
                 };
                 c.members.iter().for_each(|m| f(m));
@@ -1415,7 +1419,7 @@ impl<'a> Binder<'a> {
         while let Some(name) = at {
             depth += 1;
             let names = self.names;
-            let Some(c) = names.classes.get(&name).filter(|_| depth < 64) else {
+            let Some(c) = names.class_names(&name).filter(|_| depth < 64) else {
                 self.unknown_members += 1;
                 return;
             };

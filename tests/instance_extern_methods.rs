@@ -396,3 +396,27 @@ fn inherited_return_types() {
         body(&elab, class, "f");
     }
 }
+
+/// §8.24: a return type named through a nested class whose name another class
+/// also nests, and one inherited from a base that takes arguments (§8.25).
+#[test]
+fn return_types_named_through_their_class() {
+    let elab = elaborate(
+        "module child;\n\
+           class A; class node; int x; endclass endclass\n\
+           class B;\n\
+             class node; typedef int key_t; extern function key_t f(); endclass\n\
+           endclass\n\
+           function B::node::key_t B::node::f(); return 5; endfunction\n\
+           class G #(type T = int); typedef T arg_t; endclass\n\
+           class E; typedef bit arg_t; endclass\n\
+           class D extends G #(byte); extern function arg_t g(); endclass\n\
+           function D::arg_t D::g(); return 1; endfunction\n\
+         endmodule\n\
+         module top; child a(); child b(); endmodule",
+    );
+    for inst in ["a", "b"] {
+        body(&elab, &format!("{inst}.B::B::node"), "f");
+        body(&elab, &format!("{inst}.D"), "g");
+    }
+}

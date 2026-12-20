@@ -277,7 +277,7 @@ impl SignatureTypes<'_> {
                 break;
             };
             while let Some(scope) = name.scopes.first()
-                && self.classes.iter().any(|(class, _)| *class == scope.name.name)
+                && self.classes.iter().any(|(class, _)| same_class(class, &scope.name.name))
             {
                 name.scopes.remove(0);
             }

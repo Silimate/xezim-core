@@ -188,15 +188,32 @@ impl<'a> LsddNames<'a> {
         classes: &Option<bind::DesignNames>,
         path: &[crate::ast::types::TypeScope],
     ) -> Self {
+        let mut hidden = Vec::new();
         if let Some(classes) = classes {
             classes.members_seen(path, &mut |name| {
-                if self.params.contains_key(name) {
-                    self.params.to_mut().remove(name);
-                }
-                if self.tds.contains_key(name) {
-                    self.tds.to_mut().remove(name);
+                if self.params.contains_key(name) || self.tds.contains_key(name) {
+                    hidden.push(name.to_string());
                 }
             });
+        }
+        // The module's other typedefs still mean the hidden ones they name.
+        if hidden.iter().any(|name| self.tds.contains_key(name)) {
+            let all = self.tds.clone();
+            for dt in self.tds.to_mut().values_mut() {
+                if let Some(resolved) = lsdd_resolve_local_typedef(dt, &all) {
+                    *dt = resolved;
+                } else if let DataType::Struct(su) = dt {
+                    lsdd_subst_struct_members(su, &all);
+                }
+            }
+        }
+        for name in &hidden {
+            if self.params.contains_key(name) {
+                self.params.to_mut().remove(name);
+            }
+            if self.tds.contains_key(name) {
+                self.tds.to_mut().remove(name);
+            }
         }
         self
     }
