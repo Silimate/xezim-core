@@ -10,9 +10,9 @@ use super::*;
 /// The names that `force` and `release` statements give, as written.
 #[derive(Default)]
 pub(super) struct ForcedPorts {
-    /// Hierarchical names (`u.c`, `top.u.c`). A flat name leaves out the
-    /// top module, so a name matches a formal when either ends with the
-    /// other. It may match ports of several instances; keeping a port's
+    /// Hierarchical names (`u.c`, `top.u.c`), with selects left out. A flat
+    /// name leaves out the top module, so a name matches a formal when either
+    /// ends with the other. It may match ports of several instances; keeping a port's
     /// storage that no force reaches only costs a copy.
     dotted: Vec<String>,
     /// Plain names, by the definition that forces them: there they may name
@@ -24,14 +24,47 @@ impl ForcedPorts {
     pub(super) fn collect(definitions: &HashMap<String, Definition>) -> Self {
         let mut out = Self::default();
         for (name, def) in definitions {
-            if matches!(
-                def,
-                Definition::Module(_) | Definition::Interface(_) | Definition::Program(_)
-            ) {
-                out.items(name, def.items());
+            match def {
+                Definition::Module(_) | Definition::Interface(_) | Definition::Program(_) => {
+                    out.items(name, def.items())
+                }
+                Definition::Class(c) => out.class(name, c),
+                Definition::Package(p) => {
+                    for it in &p.items {
+                        match it {
+                            PackageItem::Function(f) => {
+                                f.items.iter().for_each(|s| out.stmt(name, s))
+                            }
+                            PackageItem::Task(t) => t.items.iter().for_each(|s| out.stmt(name, s)),
+                            PackageItem::Class(c) => out.class(name, c),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         out
+    }
+
+    /// The methods of a class, and of the classes nested in it, declared in
+    /// `definition`.
+    fn class(&mut self, definition: &str, class: &ClassDeclaration) {
+        for it in &class.items {
+            match it {
+                ClassItem::Method(m) => match &m.kind {
+                    ClassMethodKind::Function(f) => {
+                        f.items.iter().for_each(|s| self.stmt(definition, s))
+                    }
+                    ClassMethodKind::Task(t) => {
+                        t.items.iter().for_each(|s| self.stmt(definition, s))
+                    }
+                    ClassMethodKind::PureVirtual(_) | ClassMethodKind::Extern(_) => {}
+                },
+                ClassItem::Class(c) => self.class(definition, c),
+                _ => {}
+            }
+        }
     }
 
     fn items(&mut self, definition: &str, items: &[ModuleItem]) {
@@ -46,6 +79,7 @@ impl ForcedPorts {
                 ModuleItem::TaskDeclaration(t) => {
                     t.items.iter().for_each(|s| self.stmt(definition, s))
                 }
+                ModuleItem::ClassDeclaration(c) => self.class(definition, c),
                 ModuleItem::GenerateRegion(g) => self.items(definition, &g.items),
                 ModuleItem::GenerateIf(g) => {
                     for (_, items) in &g.branches {
@@ -76,19 +110,16 @@ impl ForcedPorts {
     }
 
     fn target(&mut self, definition: &str, e: &Expression) {
-        match &e.kind {
-            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
-                self.target(definition, expr)
+        if let ExprKind::Concatenation(parts) = &e.kind {
+            return parts.iter().for_each(|p| self.target(definition, p));
+        }
+        match dotted_name(e) {
+            Some(name) if name.contains('.') => self.dotted.push(name),
+            Some(name) => {
+                let ports = self.local.entry(definition.to_string()).or_default();
+                ports.insert(name);
             }
-            ExprKind::Concatenation(parts) => parts.iter().for_each(|p| self.target(definition, p)),
-            _ => match dotted_name(e) {
-                Some(name) if name.contains('.') => self.dotted.push(name),
-                Some(name) => {
-                    let ports = self.local.entry(definition.to_string()).or_default();
-                    ports.insert(name);
-                }
-                None => {}
-            },
+            None => {}
         }
     }
 
@@ -102,6 +133,8 @@ impl ForcedPorts {
             name.strip_suffix(tail)
                 .is_some_and(|head| head.is_empty() || head.ends_with('.'))
         };
+        let formal = without_selects(formal);
+        let formal = formal.as_ref();
         self.local
             .get(definition)
             .is_some_and(|ports| ports.contains(port))
@@ -112,10 +145,13 @@ impl ForcedPorts {
     }
 }
 
-/// `a.b.c` for an identifier or member chain without selects.
+/// `a.b.c` for an identifier or member chain, with its selects left out:
+/// a force through a generate block or an instance array (`g[i].u.c`) may
+/// name the port of any of its elements, and one on a select of a port
+/// (`u.v[1]`) names the port.
 fn dotted_name(e: &Expression) -> Option<String> {
     match &e.kind {
-        ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => Some(
+        ExprKind::Ident(h) => Some(
             h.path
                 .iter()
                 .map(|s| s.name.name.as_str())
@@ -125,8 +161,28 @@ fn dotted_name(e: &Expression) -> Option<String> {
         ExprKind::MemberAccess { expr, member } => {
             Some(format!("{}.{}", dotted_name(expr)?, member.name))
         }
+        ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => dotted_name(expr),
         _ => None,
     }
+}
+
+/// A flat name with its bracketed selects left out (`g[1].u.c` is `g.u.c`),
+/// to compare with `dotted_name`.
+fn without_selects(name: &str) -> std::borrow::Cow<'_, str> {
+    if !name.contains('[') {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    let mut out = String::with_capacity(name.len());
+    let mut depth = 0usize;
+    for ch in name.chars() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 impl InlineCache {
