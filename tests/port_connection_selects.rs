@@ -71,6 +71,27 @@ module top; reg a; reg [1:0] b; {decl} c u(.a(a), .b(b), .p({actual})); endmodul
     }
 }
 
+/// §11.5.1: so does an indexed select of the port, in the port's direction.
+#[test]
+fn indexed_selects_of_an_inout_port_name_the_bits_too() {
+    for (port, select, want) in [
+        ("[3:0]", "p[1 +: 2]", "m[4:3]"),
+        ("[3:0]", "p[2 -: 2]", "m[4:3]"),
+        ("[0:3]", "p[1 +: 2]", "m[4:3]"),
+        ("[0:3]", "p[3 -: 2]", "m[3:2]"),
+        ("[3:0]", "p[2 +: 1]", "m[4]"),
+    ] {
+        let got = assigns(&format!(
+            "module c(input [1:0] b, inout {port} p); assign {select} = b; endmodule
+module top; reg [1:0] b; wire [7:0] m; c u(.b(b), .p(m[5:2])); endmodule"
+        ));
+        assert!(
+            got.iter().any(|(l, _)| l == want),
+            "{port} {select}: no {want} in {got:?}"
+        );
+    }
+}
+
 /// §7.4.5: an element of an unpacked array of plain vectors is split one
 /// slice per instance; a one-bit element goes to every instance whole.
 #[test]
@@ -83,6 +104,26 @@ fn instance_arrays_split_an_unpacked_element() {
             ["q[1][2][0]", "q[1][2][3]"],
         ),
         ("wire q [2];", "q[1]", ["q[1]", "q[1]"]),
+        (
+            "typedef logic [0:3] row_t; row_t q [2];",
+            "q[1]",
+            ["q[1][3]", "q[1][0]"],
+        ),
+        (
+            "typedef logic [7:4] row_t; row_t q [2];",
+            "q[1]",
+            ["q[1][4]", "q[1][7]"],
+        ),
+        (
+            "typedef logic [3:0] row_t; row_t q [2];",
+            "q[1]",
+            ["q[1][0]", "q[1][3]"],
+        ),
+        (
+            "typedef logic [0:3] row_t; row_t q;",
+            "q",
+            ["q[3]", "q[0]"],
+        ),
     ] {
         let got = assigns(&format!(
             "module c(input var logic d); endmodule
