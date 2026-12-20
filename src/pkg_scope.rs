@@ -2056,18 +2056,23 @@ impl Rw<'_> {
         Some(cur)
     }
 
-    /// `C::name` (`Outer::Inner::name`) naming a type of class C that this
-    /// pass renamed: the new spelling.
+    /// `C::name` (`Outer::Inner::name`) naming a type of class C, its own or
+    /// inherited (§8.13), that this pass renamed: the new spelling.
     fn class_scoped_type(&self, segs: &[String], name: &str) -> Option<String> {
         if !self.info.class_colliding.contains(name) {
             return None;
         }
         let c = self.class_path(segs)?;
-        self.info
-            .classes
-            .get(&c)
-            .is_some_and(|ci| ci.types.contains(name))
-            .then(|| mangle(&c, name))
+        let bases = self.class_bases(&c);
+        std::iter::once(&c)
+            .chain(&bases)
+            .find(|k| {
+                self.info
+                    .classes
+                    .get(*k)
+                    .is_some_and(|ci| ci.types.contains(name))
+            })
+            .map(|k| mangle(k, name))
     }
 
     /// §8.25/§6.18: the type a bare type name `n` stands for when it is a

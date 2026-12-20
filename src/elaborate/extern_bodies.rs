@@ -151,7 +151,7 @@ fn attach_bodies(
     outer: &SignatureTypes,
 ) -> Result<(), String> {
     let is_nested = |items: &[ClassItem], name: &str| {
-        items.iter().any(|i| matches!(i, ClassItem::Class(c) if c.name.name == name))
+        items.iter().any(|i| matches!(i, ClassItem::Class(c) if same_class(&c.name.name, name)))
     };
     // §8.24 (#842): the class body is the scope of its nested classes' bodies.
     let mut written_here = Vec::new();
@@ -165,7 +165,7 @@ fn attach_bodies(
     for body in &mut written_here {
         // The body may repeat the enclosing class (`Outer::Inner::f`).
         if body.path.len() > 1
-            && body.path[0] == class.name.name
+            && same_class(&body.path[0], &class.name.name)
             && !is_nested(&class.items, &body.path[0])
         {
             body.path.pop_front();
@@ -199,7 +199,7 @@ fn attach_bodies(
             continue;
         };
         let (mut own, rest): (Vec<_>, Vec<_>) =
-            nested.into_iter().partition(|b| b.path[0] == inner.name.name);
+            nested.into_iter().partition(|b| same_class(&b.path[0], &inner.name.name));
         nested = rest;
         if own.is_empty() && !holds_nested_bodies(inner) {
             continue;
@@ -210,7 +210,27 @@ fn attach_bodies(
         let owner = format!("{owner}::{}", inner.name.name);
         attach_bodies(inner, &owner, own, &types)?;
     }
-    Ok(())
+    match nested.first() {
+        Some(body) => {
+            let path: Vec<&str> = body.path.iter().map(String::as_str).collect();
+            Err(missing_prototype(
+                &format!("{owner}::{}", path.join("::")),
+                &method_type_name(&body.kind).name.name,
+            ))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Whether two names in one scope are one class. A nested class whose name
+/// another class also nests is renamed `Outer::Inner`, but not in every path
+/// that names it.
+fn same_class(a: &str, b: &str) -> bool {
+    class_leaf(a) == class_leaf(b)
+}
+
+fn class_leaf(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
 }
 
 /// The types a class of the items sees, by the names written there: its own
@@ -270,7 +290,8 @@ impl SignatureTypes<'_> {
                     None => self.module.get(bare).copied().or_else(|| self.outer.get(bare)),
                 }
             };
-            let Some(next) = next.cloned() else {
+            // §6.18: a forward typedef holds `void` until the name is declared.
+            let Some(next) = next.filter(|t| !matches!(t, DataType::Void(_))).cloned() else {
                 break;
             };
             current = next;

@@ -291,6 +291,22 @@ fn mismatches_are_rejected() {
         )),
         "Type of argument 'm' for extern method 'C::f' does not match",
     );
+    // §6.18: a forward typedef names no type of its own.
+    rejected(
+        &child(&format!(
+            "typedef class model; typedef class other; {model}\n\
+             class C; extern function void f(model m); endclass\n\
+             function void C::f(other m); endfunction"
+        )),
+        "Type of argument 'm' for extern method 'C::f' does not match",
+    );
+    rejected(
+        &child(
+            "class C; class I; endclass endclass\n\
+             function int C::J::f(); return 1; endfunction",
+        ),
+        "Class 'C::J' does not declare a prototype for out-of-block method 'f'",
+    );
     rejected(
         &child(
             "typedef int T; class C; extern function T f(); endclass\n\
@@ -338,6 +354,45 @@ fn several_tops() {
     .expect("elaborate")
     .1;
     for class in ["t1.C_t1", "t2.C_t2", "C_t1", "C_t2"] {
+        body(&elab, class, "f");
+    }
+}
+
+/// §8.23: classes that nest a class of one name, in bodies written outside
+/// and inside the enclosing class.
+#[test]
+fn nested_classes_of_one_name() {
+    let elab = elaborate(
+        "module child;\n\
+           class A; class node; extern function int f(); endclass endclass\n\
+           class B; class node; extern function int f(); endclass\n\
+             function int B::node::f(); return 2; endfunction\n\
+           endclass\n\
+           function int A::node::f(); return 1; endfunction\n\
+         endmodule\n\
+         module top; child a(); child b(); endmodule",
+    );
+    for inst in ["a", "b"] {
+        // A nested class whose name another class also nests carries both.
+        for class in ["A::A::node", "B::B::node"] {
+            body(&elab, &format!("{inst}.{class}"), "f");
+        }
+    }
+}
+
+/// §8.13: `D::key_t` is the type `D` inherits, also when another class
+/// declares a `key_t`.
+#[test]
+fn inherited_return_types() {
+    let items = "class B; typedef int key_t; endclass class E; typedef byte key_t; endclass\n\
+                 class D extends B; extern function key_t f(); endclass\n\
+                 function D::key_t D::f(); return 1; endfunction";
+    let elab = elaborate(&format!("module top; {items} endmodule"));
+    body(&elab, "D", "f");
+    let elab = elaborate(&format!(
+        "module child; {items} endmodule module top; child a(); child b(); endmodule"
+    ));
+    for class in ["a.D", "b.D"] {
         body(&elab, class, "f");
     }
 }

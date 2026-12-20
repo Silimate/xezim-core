@@ -20,7 +20,7 @@ use crate::ast::expr::{
 };
 use crate::ast::module::PortList;
 use crate::ast::stmt::*;
-use crate::ast::types::{DataType, PackedDimension, UnpackedDimension};
+use crate::ast::types::{DataType, PackedDimension, TypeScope, UnpackedDimension};
 use crate::ast::{Description, Identifier, Span};
 use crate::hasher::{HashMap, HashSet};
 use crate::scope_tree::{
@@ -212,8 +212,50 @@ impl DesignNames {
         for item in &c.items {
             if let ClassItem::Class(inner) = item {
                 self.class(inner);
+                // Another class may nest one of the same name.
+                if let Some(names) = self.classes.get(&inner.name.name).cloned() {
+                    let nested = format!("{}::{}", c.name.name, inner.name.name);
+                    self.classes.insert(nested, names);
+                }
             }
         }
+    }
+
+    /// The classes a path names, outermost first, as `classes` has them.
+    fn classes_of_path<'p>(&self, names: impl IntoIterator<Item = &'p str>) -> Vec<String> {
+        let mut path: Vec<String> = Vec::new();
+        for name in names {
+            let leaf = name.rsplit("::").next().unwrap_or(name);
+            let nested = path.last().map(|outer| format!("{outer}::{leaf}"));
+            path.push(
+                nested
+                    .filter(|n| self.classes.contains_key(n))
+                    .unwrap_or_else(|| leaf.to_string()),
+            );
+        }
+        path
+    }
+
+    /// §8.13, §23.9: every member name a method of the class `path` names
+    /// sees before the names around the class.
+    pub(super) fn members_seen(&self, path: &[TypeScope], f: &mut dyn FnMut(&str)) {
+        for class in self.classes_of_path(scope_names(path)) {
+            let mut at = Some(class);
+            for _ in 0..64 {
+                let Some(c) = at.and_then(|name| self.classes.get(&name)) else {
+                    break;
+                };
+                c.members.iter().for_each(|m| f(m));
+                at = c.base.clone();
+            }
+        }
+    }
+
+    /// The classes of one scope's items.
+    pub(super) fn of_classes(items: &[ModuleItem]) -> Self {
+        let mut names = Self::default();
+        names.classes_in_items(items);
+        names
     }
 
     /// §26.3: `name` is visible through a wildcard import of `package`, its
@@ -315,6 +357,11 @@ fn package_item_names(item: &PackageItem, out: &mut HashSet<String>) {
         | PackageItem::Export(_)
         | PackageItem::TimeunitsDecl(_) => {}
     }
+}
+
+/// The names of a path's scopes.
+fn scope_names(scopes: &[TypeScope]) -> impl Iterator<Item = &str> {
+    scopes.iter().map(|s| s.name.name.as_str())
 }
 
 /// §8.3: the names a class body declares, itself excluded.
@@ -1207,7 +1254,8 @@ impl<'a> Binder<'a> {
                     f.decl = self.own_decl(&f.name.name.name);
                     self.with_pos("subroutine", |b| b.function(f));
                 } else {
-                    self.out_of_block(&f.name.scopes[0].name.name.clone(), |b| b.function(f));
+                    let classes = self.names.classes_of_path(scope_names(&f.name.scopes));
+                    self.out_of_block(classes, |b| b.function(f));
                 }
             }
             ModuleItem::TaskDeclaration(t) => {
@@ -1217,7 +1265,8 @@ impl<'a> Binder<'a> {
                     }
                     self.with_pos("subroutine", |b| b.task(t));
                 } else {
-                    self.out_of_block(&t.name.scopes[0].name.name.clone(), |b| b.task(t));
+                    let classes = self.names.classes_of_path(scope_names(&t.name.scopes));
+                    self.out_of_block(classes, |b| b.task(t));
                 }
             }
             ModuleItem::ClassDeclaration(c) => self.with_pos("class", |b| b.class(c)),
@@ -1277,8 +1326,8 @@ impl<'a> Binder<'a> {
             ModuleItem::OutOfClassConstraint {
                 class_name, items, ..
             } => {
-                let class = class_name.clone();
-                self.out_of_block(&class, |b| {
+                let classes = self.names.classes_of_path(class_name.split("::"));
+                self.out_of_block(classes, |b| {
                     b.with_pos("constraint", |b| b.constraints(items))
                 });
             }
@@ -1346,11 +1395,13 @@ impl<'a> Binder<'a> {
 
     /// §8.24: a class's method or constraint defined outside its body sees
     /// the class's members.
-    fn out_of_block(&mut self, class: &str, f: impl FnOnce(&mut Self)) {
+    fn out_of_block(&mut self, classes: Vec<String>, f: impl FnOnce(&mut Self)) {
         let mark = self.hidden.len();
         let unknown = self.unknown_members;
-        let c = class.rsplit("::").next().unwrap_or(class);
-        self.hide_class_chain(Some(c.to_string()));
+        // §8.23: `Outer::Inner::f` sees `Inner`'s members, then `Outer`'s.
+        for class in classes {
+            self.hide_class_chain(Some(class));
+        }
         self.with_pos("class", f);
         self.unknown_members = unknown;
         self.hidden.truncate(mark);
@@ -1404,8 +1455,14 @@ impl<'a> Binder<'a> {
                 ClassItem::Method(m) => match &mut m.kind {
                     ClassMethodKind::Function(f)
                     | ClassMethodKind::PureVirtual(f)
-                    | ClassMethodKind::Extern(f) => self.function(f),
-                    ClassMethodKind::Task(t) => self.task(t),
+                    | ClassMethodKind::Extern(f) => {
+                        let nested = self.names.classes_of_path(scope_names(&f.name.scopes));
+                        self.out_of_block(nested, |b| b.function(f))
+                    }
+                    ClassMethodKind::Task(t) => {
+                        let nested = self.names.classes_of_path(scope_names(&t.name.scopes));
+                        self.out_of_block(nested, |b| b.task(t))
+                    }
                 },
                 ClassItem::Constraint(k) => {
                     let k = std::sync::Arc::make_mut(k);
