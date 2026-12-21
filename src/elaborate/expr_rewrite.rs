@@ -108,19 +108,7 @@ pub(super) fn inout_concat_bits(
                 let (bl, br) = bounds(&whole_net_ident_name(base)?, elab)?;
                 let l = const_eval_i64_with_params(left, Some(&elab.parameters))?;
                 let r = const_eval_i64_with_params(right, Some(&elab.parameters))?;
-                // §11.5.1: an indexed part-select names `r` bits from the
-                // base `l`, left to right in the net's own direction.
-                let (l, r) = match kind {
-                    RangeKind::Constant => (l, r),
-                    _ if r < 1 => return None,
-                    RangeKind::IndexedUp => (l, l.checked_add(r - 1)?),
-                    RangeKind::IndexedDown => (l.checked_sub(r - 1)?, l),
-                };
-                let (l, r) = match kind {
-                    RangeKind::Constant => (l, r),
-                    _ if bl >= br => (r, l),
-                    _ => (l, r),
-                };
+                let (l, r) = select_labels(*kind, l, r, bl >= br)?;
                 let span = bl.min(br)..=bl.max(br);
                 if !span.contains(&l) || !span.contains(&r) {
                     return None;
@@ -196,10 +184,26 @@ fn with_param_values(e: &Expression, port_map: &HashMap<String, Expression>) -> 
     Expression::new(kind, e.span)
 }
 
-/// The nets a constant select `[left:right]` of the port `h` names, from the
-/// table of `inout_concat_bits`.
+/// §11.5.1: the labels `(left, right)` a select of kind `kind` names in a
+/// vector whose range runs down when `descending`. An indexed part-select
+/// names `right` bits from the base `left`, left to right in the vector's own
+/// direction: `p[0 +: 2]` of a `[3:0] p` is `p[1:0]`, of a `[0:3] p` `p[0:1]`.
+fn select_labels(kind: RangeKind, left: i64, right: i64, descending: bool) -> Option<(i64, i64)> {
+    let (lo, hi) = match kind {
+        RangeKind::Constant => return Some((left, right)),
+        _ if right < 1 => return None,
+        RangeKind::IndexedUp => (left, left.checked_add(right - 1)?),
+        RangeKind::IndexedDown => (left.checked_sub(right - 1)?, left),
+    };
+    Some(if descending { (hi, lo) } else { (lo, hi) })
+}
+
+/// The nets a constant select `[left:right]`, `[left+:right]` or
+/// `[left-:right]` (`kind`) of the port `h` names, from the table of
+/// `inout_concat_bits`.
 fn select_inout_concat_bits(
     h: &HierarchicalIdentifier,
+    kind: RangeKind,
     left: &Expression,
     right: &Expression,
     port_map: &HashMap<String, Expression>,
@@ -235,7 +239,8 @@ fn select_inout_concat_bits(
             .contains(&label)
             .then(|| label.abs_diff(pl) as usize)
     };
-    let (first, last) = (pos(konst(left)?)?, pos(konst(right)?)?);
+    let (left, right) = select_labels(kind, konst(left)?, konst(right)?, pl >= pr)?;
+    let (first, last) = (pos(left)?, pos(right)?);
     if first > last {
         return None;
     }
@@ -567,7 +572,14 @@ pub(super) fn rewrite_expr_impl(
                         ExprKind::Range(l, r) => (&**l, &**r),
                         _ => (&sel, &sel),
                     };
-                    if let Some(e) = select_inout_concat_bits(hier, l, r, port_map, expr.span) {
+                    if let Some(e) = select_inout_concat_bits(
+                        hier,
+                        RangeKind::Constant,
+                        l,
+                        r,
+                        port_map,
+                        expr.span,
+                    ) {
                         return e;
                     }
                 }
@@ -756,7 +768,8 @@ pub(super) fn rewrite_expr_impl(
             if let ExprKind::Ident(h) = &base.kind
                 && h.path.len() == 1
                 && h.path[0].selects.is_empty()
-                && let Some(e) = select_inout_concat_bits(h, &ni, &ni, port_map, expr.span)
+                && let Some(e) =
+                    select_inout_concat_bits(h, RangeKind::Constant, &ni, &ni, port_map, expr.span)
             {
                 return e;
             }
@@ -822,11 +835,10 @@ pub(super) fn rewrite_expr_impl(
             let nb = rewrite_expr_impl(base, prefix, port_map, local_names, interface_map);
             let nl = rewrite_expr_impl(left, prefix, port_map, local_names, interface_map);
             let nr = rewrite_expr_impl(right, prefix, port_map, local_names, interface_map);
-            if *kind == RangeKind::Constant
-                && let ExprKind::Ident(h) = &base.kind
+            if let ExprKind::Ident(h) = &base.kind
                 && h.path.len() == 1
                 && h.path[0].selects.is_empty()
-                && let Some(e) = select_inout_concat_bits(h, &nl, &nr, port_map, expr.span)
+                && let Some(e) = select_inout_concat_bits(h, *kind, &nl, &nr, port_map, expr.span)
             {
                 return e;
             }
