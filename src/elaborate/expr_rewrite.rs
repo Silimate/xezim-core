@@ -239,10 +239,34 @@ fn select_inout_concat_bits(
     if first > last {
         return None;
     }
-    Some(match &bits[first..=last] {
-        [one] => one.clone(),
-        many => Expression::new(ExprKind::Concatenation(many.to_vec()), span),
-    })
+    let part = &bits[first..=last];
+    if let [one] = part {
+        return Some(one.clone());
+    }
+    // §11.5.1: the bits of a part-select actual are contiguous, so a range of
+    // the port is a part-select of the same net. `p[7:0]` over `.p(n[7:0])`
+    // stays `n[7:0]`, the form a deeper part-select connection folds into.
+    if matches!(actual.kind, ExprKind::RangeSelect { .. })
+        && let (
+            Some(ExprKind::Index {
+                expr: base,
+                index: l,
+            }),
+            Some(ExprKind::Index { index: r, .. }),
+        ) = (part.first().map(|e| &e.kind), part.last().map(|e| &e.kind))
+    {
+        let kind = ExprKind::RangeSelect {
+            expr: base.clone(),
+            kind: RangeKind::Constant,
+            left: l.clone(),
+            right: r.clone(),
+        };
+        return Some(Expression::new(kind, span));
+    }
+    Some(Expression::new(
+        ExprKind::Concatenation(part.to_vec()),
+        span,
+    ))
 }
 
 pub(super) fn rewrite_expr_impl(
