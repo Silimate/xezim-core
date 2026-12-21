@@ -28,6 +28,13 @@ pub(super) fn port_bits_key(name: &str) -> String {
 /// The body drives bits of the port (`assign p[0] = v`), and a select of a
 /// concatenation is not an lvalue, so a select of the port must name the net
 /// itself. `None` where a part has no such form; the port keeps its actual.
+///
+/// A part-select actual with constant bounds (`.p(v[2:1])`, `.p(v[1+:2])`,
+/// `.p(iopad[101:0])`) names the same bits as the concatenation of its
+/// bit-selects, and a select of a part-select is no lvalue either:
+/// substituted, `assign p[0] = 1` became a write to `v[2:1][0]`, which drove
+/// nothing, so every driver inside the child was lost and the net and the
+/// port both stayed z.
 pub(super) fn inout_concat_bits(
     actual: &Expression,
     formal: &str,
@@ -94,13 +101,30 @@ pub(super) fn inout_concat_bits(
             }
             ExprKind::RangeSelect {
                 expr: base,
-                kind: RangeKind::Constant,
+                kind,
                 left,
                 right,
             } => {
-                bounds(&whole_net_ident_name(base)?, elab)?;
+                let (bl, br) = bounds(&whole_net_ident_name(base)?, elab)?;
                 let l = const_eval_i64_with_params(left, Some(&elab.parameters))?;
                 let r = const_eval_i64_with_params(right, Some(&elab.parameters))?;
+                // §11.5.1: an indexed part-select names `r` bits from the
+                // base `l`, left to right in the net's own direction.
+                let (l, r) = match kind {
+                    RangeKind::Constant => (l, r),
+                    _ if r < 1 => return None,
+                    RangeKind::IndexedUp => (l, l.checked_add(r - 1)?),
+                    RangeKind::IndexedDown => (l.checked_sub(r - 1)?, l),
+                };
+                let (l, r) = match kind {
+                    RangeKind::Constant => (l, r),
+                    _ if bl >= br => (r, l),
+                    _ => (l, r),
+                };
+                let span = bl.min(br)..=bl.max(br);
+                if !span.contains(&l) || !span.contains(&r) {
+                    return None;
+                }
                 out.extend(labels(l, r).map(|i| bit(base, i)));
             }
             _ => return None,
@@ -111,7 +135,7 @@ pub(super) fn inout_concat_bits(
     while let ExprKind::Paren(e) = &inner.kind {
         inner = e;
     }
-    if !matches!(inner.kind, ExprKind::Concatenation(_)) {
+    if !names_port_bits(inner) {
         return None;
     }
     let (l, r) = bounds(formal, elab)?;
@@ -130,6 +154,15 @@ pub(super) fn inout_concat_bits(
         },
         span,
     ))
+}
+
+/// An inout actual whose selects `inout_concat_bits` may map to its nets: a
+/// concatenation or a part-select.
+fn names_port_bits(actual: &Expression) -> bool {
+    matches!(
+        actual.kind,
+        ExprKind::Concatenation(_) | ExprKind::RangeSelect { .. }
+    )
 }
 
 /// Key of the value of the instance's parameter `name` (`u1.P`), recorded
@@ -180,9 +213,7 @@ fn select_inout_concat_bits(
     while let ExprKind::Paren(e) = &actual.kind {
         actual = e;
     }
-    if !matches!(actual.kind, ExprKind::Concatenation(_))
-        || gen_renamed(h.bound, name, |_| true).is_some()
-    {
+    if !names_port_bits(actual) || gen_renamed(h.bound, name, |_| true).is_some() {
         return None;
     }
     let ExprKind::RangeSelect {
