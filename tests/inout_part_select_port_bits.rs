@@ -24,10 +24,13 @@ module midw(inout wire [7:0] p); deep d(.q(p)); endmodule
 module midl(inout wire [7:0] p); deep4 d(.q(p[3:0])); endmodule
 module full4(inout wire [3:0] p); assign p[3:0] = 4'b1010; endmodule
 module part2(inout wire [3:0] p); assign p[2:1] = 2'b10; endmodule
+module up2(inout wire [3:0] p); assign p[0 +: 2] = 2'b01; endmodule
+module down2(inout wire [3:0] p); assign p[3 -: 2] = 2'b10; endmodule
+module upasc(inout wire [0:3] p); assign p[1 +: 2] = 2'b10; endmodule
 module top;
   wire [1:0] w; wire [3:0] v, a, b; wire [0:3] c; wire [0:5] t; wire [5:0] d; wire [3:0] g;
   wire [7:0] n, nw, nl; wire [3:0] q; wire [7:0] k; wire [9:0] ne; wire [7:0] nf;
-  wire [3:0] ng;
+  wire [3:0] ng; wire [5:0] iu, id, ia;
   bit0 u1(.p(w[1:0]));
   bit0 u2(.p(v[2:1]));
   bit0 u3(.p(a[1+:2]));
@@ -43,6 +46,9 @@ module top;
   full4 u14(.p(nf[5:2]));
   part2 u15(.p(ng[3:0]));
   assign ng[2] = 1'b0;
+  up2   u16(.p(iu[5:2]));
+  down2 u17(.p(id[5:2]));
+  upasc u18(.p(ia[5:2]));
   bit0 u10(.p(q[5:4]));
   genvar j;
   for (j = 0; j < 2; j = j + 1) begin : gg
@@ -125,15 +131,17 @@ fn assigns(m: &xezim_core::ElaboratedModule) -> Vec<(String, String)> {
 /// a driver of those bits of the parent net, for a range, an indexed
 /// part-select and an ascending net, from the child's body, from a
 /// generate-loop connection in the child, from a generate loop in the parent,
-/// and through a whole-range select of a port whose labels differ from the
-/// actual's (`p[3:0]` over `.p(nf[5:2])` drives `nf[5:2]`).
+/// through a whole-range select of a port whose labels differ from the
+/// actual's (`p[3:0]` over `.p(nf[5:2])` drives `nf[5:2]`), and through an
+/// indexed part-select of the port, in the port's own direction (`p[0 +: 2]`
+/// of a `[3:0] p` over `.p(iu[5:2])` drives `iu[3:2]`).
 #[test]
 fn selects_of_the_port_drive_the_bits_of_the_net() {
     let m = elaborate();
     let lhs: Vec<String> = assigns(&m).into_iter().map(|(l, _)| l).collect();
     for want in [
         "w[0]", "v[1]", "a[1]", "b[1]", "c[2]", "t[2]", "d[2:1]", "g[2]", "g[3]", "n[0]", "nw[0]",
-        "nl[0]", "k[0]", "k[2]", "ne[2]", "nf[5:2]",
+        "nl[0]", "k[0]", "k[2]", "ne[2]", "nf[5:2]", "iu[3:2]", "id[5:4]", "ia[4:3]",
     ] {
         assert!(
             lhs.iter().any(|l| l == want),
