@@ -900,12 +900,13 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
 /// synthesized (no `origin`). Returns `(ctl, data)`. A user-written `assign
 /// w = en ? d : 'z` has an origin and keeps the ordinary `?:` semantics.
 /// §10.3.3, §28.16: does this driver delay its own transitions? A primitive
-/// with a zero rise delay and a fall delay (`buf #(0, 5)`) does.
+/// with a zero rise delay and a fall delay (`buf #(0, 5)`) does, and so does
+/// one with an explicit zero delay (`buf #0`, §4.9.1).
 pub(super) fn cont_assign_has_own_delay(ca: &ContinuousAssignment) -> bool {
     ca.delay() != 0
         || ca.delay_fall().is_some()
         || ca.delay_off().is_some()
-        || ca.gate_delay_fall().is_some_and(|f| f != 0)
+        || ca.gate_delay_fall().is_some()
 }
 
 fn gate_tristate_parts(ca: &ContinuousAssignment) -> Option<(&Expression, &Expression)> {

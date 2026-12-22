@@ -1105,7 +1105,9 @@ pub type DelayExpressions = Box<[Option<Expression>; 3]>;
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ContinuousAssignDelays {
     /// §10.3.3 fall delay (transition to 0) when it differs in form from
-    /// `delay`; `None` for the single-delay form.
+    /// `delay`; `None` for the single-delay form, except that an explicit
+    /// zero delay (`#0`) is kept as `#(0, 0)`, `Some(0)`, so it stays
+    /// distinct from no delay (§4.9.1).
     pub delay_fall: Option<u64>,
     /// §10.3.3 turn-off delay (transition to z).
     pub delay_off: Option<u64>,

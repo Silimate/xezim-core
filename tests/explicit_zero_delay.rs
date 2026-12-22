@@ -1,0 +1,108 @@
+//! §10.3.3, §4.9.1: an explicit zero delay on a continuous assignment, a
+//! net declaration assignment or a gate is not the absence of a delay. One
+//! delay applies to every transition, so `#0` reaches the simulator as
+//! `#(0, 0)`: a zero rise delay and a zero fall delay.
+
+use xezim_core::elaborate::{ContinuousAssignment, ElaboratedModule};
+
+fn elab(src: &str) -> ElaboratedModule {
+    let (_, mut m) = xezim_core::parse_and_elaborate_multi(
+        &[src.to_string()],
+        Some("top"),
+        &[],
+        &["top.sv".to_string()],
+        &[],
+    )
+    .expect("elaborate");
+    m.materialize_pending();
+    m
+}
+
+fn assign_to<'a>(m: &'a ElaboratedModule, name: &str) -> &'a ContinuousAssignment {
+    m.continuous_assigns
+        .iter()
+        .find(|ca| ca.lhs_ident_name().as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("no continuous assign drives {name}"))
+}
+
+/// (rise, fall, turn-off, primitive fall) of the assignment driving `name`.
+fn delays(m: &ElaboratedModule, name: &str) -> (u64, Option<u64>, Option<u64>, Option<u64>) {
+    let ca = assign_to(m, name);
+    (
+        ca.delay(),
+        ca.delay_fall(),
+        ca.delay_off(),
+        ca.gate_delay_fall(),
+    )
+}
+
+#[test]
+fn explicit_zero_delay_keeps_a_zero_fall_delay() {
+    let m = elab(
+        r#"
+`timescale 1ns/1ps
+module sub #(parameter real T = 1.0) (input x);
+  wire p;
+  assign #(T) p = x;
+endmodule
+module top;
+  reg x;
+  wire a, b, d, e, f, g;
+  assign #0 a = x;
+  assign #(0.0) b = x;
+  wire #0 c0 = x;
+  buf #0 (d, x);
+  assign e = x;
+  assign #(0, 5) f = x;
+  assign #(0, 0, 0) g = x;
+  wire #0 nd;
+  assign nd = x;
+  sub #(.T(0.0)) u0 (.x(x));
+  sub u1 (.x(x));
+endmodule
+"#,
+    );
+    assert_eq!(delays(&m, "a"), (0, Some(0), None, None));
+    assert_eq!(delays(&m, "b"), (0, Some(0), None, None));
+    assert_eq!(delays(&m, "c0"), (0, Some(0), None, None));
+    assert_eq!(delays(&m, "d"), (0, None, None, Some(0)));
+    assert_eq!(delays(&m, "u0.p"), (0, Some(0), None, None));
+    // No delay, a nonzero delay, and the forms that name a fall delay keep
+    // what they had.
+    assert_eq!(delays(&m, "e"), (0, None, None, None));
+    assert_eq!(delays(&m, "u1.p"), (1000, None, None, None));
+    assert_eq!(delays(&m, "f"), (0, Some(5000), None, None));
+    assert_eq!(delays(&m, "g"), (0, Some(0), Some(0), None));
+    // §6.7.1: an all-zero NET delay is still none.
+    assert_eq!(delays(&m, "nd"), (0, None, None, None));
+}
+
+/// §10.3.3: a continuous assignment to a user-defined nettype may carry one
+/// delay value, and `#0` is one value even though it elaborates as `#(0, 0)`.
+#[test]
+fn explicit_zero_delay_on_a_user_nettype_is_one_delay() {
+    let src = r#"
+function automatic real rsum(input real d[]);
+  rsum = 0.0;
+  foreach (d[k]) rsum += d[k];
+endfunction
+nettype real rn with rsum;
+module top;
+  rn r;
+  real x;
+  assign #0 r = x;
+endmodule
+"#;
+    elab(src);
+    let two = src.replace("assign #0 r", "assign #(0, 0) r");
+    let err = xezim_core::parse_and_elaborate_multi(
+        &[two],
+        Some("top"),
+        &[],
+        &["top.sv".to_string()],
+        &[],
+    )
+    .err()
+    .expect("two delays on a user nettype are rejected");
+    assert!(err.contains("at most one delay value"), "{err}");
+}
