@@ -11,7 +11,7 @@
 //! `XEZIM_BIND_AUDIT` prints each binding with the key the generate rename
 //! gives it (`rename_decls_in_iter`).
 
-use super::{constraint_takes, local_type_takes};
+use super::{class_const_scope, constraint_takes, eval_const_expr_val, local_type_takes, param_scope};
 use crate::ast::binding::{Bound, DeclId, DeclKind, ScopeId};
 use crate::ast::decl::*;
 use crate::ast::expr::{
@@ -20,7 +20,7 @@ use crate::ast::expr::{
 };
 use crate::ast::module::PortList;
 use crate::ast::stmt::*;
-use crate::ast::types::{DataType, PackedDimension, UnpackedDimension};
+use crate::ast::types::{DataType, PackedDimension, TypeScope, UnpackedDimension};
 use crate::ast::{Description, Identifier, Span};
 use crate::hasher::{HashMap, HashSet};
 use crate::scope_tree::{
@@ -91,6 +91,14 @@ impl DesignNames {
             n.ports.insert(name.name.clone(), named_ports(ports));
         }
         n.tops.retain(|t| !instantiated.contains(t));
+        // §6.19.2: $unit parameters bound $unit enum name ranges.
+        let unit_params = param_scope(
+            descs.iter().filter_map(|d| match d {
+                Description::PackageItem(PackageItem::Parameter(p)) => Some(p),
+                _ => None,
+            }),
+            &HashMap::default(),
+        );
         for d in descs {
             let def = match d {
                 Description::Module(m) => Some(&m.name),
@@ -112,7 +120,7 @@ impl DesignNames {
                     n.class(c);
                 }
                 Description::TypedefDecl(t) => {
-                    typedef_names(t, &mut n.unit);
+                    typedef_names(t, &mut n.unit, &unit_params);
                 }
                 Description::ImportDecl(i) => n.unit_import(i),
                 Description::DPIImport(i) => {
@@ -123,7 +131,7 @@ impl DesignNames {
                         n.unit_import(i);
                     }
                     let mut names = std::mem::take(&mut n.unit);
-                    package_item_names(item, &mut names);
+                    package_item_names(item, &mut names, &unit_params);
                     n.unit = names;
                     n.classes_in_package_item(item);
                 }
@@ -136,6 +144,13 @@ impl DesignNames {
     pub(crate) fn register_package(&mut self, p: &crate::ast::module::PackageDeclaration) {
         self.definitions.insert(p.name.name.clone());
         let mut names = HashSet::default();
+        let params = param_scope(
+            p.items.iter().filter_map(|it| match it {
+                PackageItem::Parameter(pd) => Some(pd),
+                _ => None,
+            }),
+            &HashMap::default(),
+        );
         let mut exports = Vec::new();
         let mut imports = Vec::new();
         for item in &p.items {
@@ -150,7 +165,7 @@ impl DesignNames {
                     )
                 }));
             }
-            package_item_names(item, &mut names);
+            package_item_names(item, &mut names, &params);
             self.classes_in_package_item(item);
         }
         self.packages.insert(p.name.name.clone(), names);
@@ -203,17 +218,63 @@ impl DesignNames {
             members.insert(n.to_string());
         });
         self.any_member.extend(members.iter().cloned());
-        let base = c
-            .extends
-            .as_ref()
-            .and_then(|e| e.name.name.rsplit("::").next().map(str::to_string));
+        let base = c.extends.as_ref().map(|e| e.name.name.clone());
         self.classes
             .insert(c.name.name.clone(), ClassNames { base, members });
         for item in &c.items {
             if let ClassItem::Class(inner) = item {
                 self.class(inner);
+                // Another class may nest one of the same name.
+                if let Some(names) = self.classes.get(&inner.name.name).cloned() {
+                    let nested = format!("{}::{}", c.name.name, inner.name.name);
+                    self.classes.insert(nested, names);
+                }
             }
         }
+    }
+
+    /// The classes a path names, outermost first, as `classes` has them.
+    fn classes_of_path<'p>(&self, names: impl IntoIterator<Item = &'p str>) -> Vec<String> {
+        let mut path: Vec<String> = Vec::new();
+        for name in names {
+            let nested = path.last().map(|outer| format!("{outer}::{name}"));
+            path.push(
+                nested
+                    .filter(|n| self.classes.contains_key(n))
+                    .unwrap_or_else(|| name.to_string()),
+            );
+        }
+        path
+    }
+
+    /// The class `name`, or `C` for a renamed `child::C` that is declared
+    /// under its own name.
+    fn class_names(&self, name: &str) -> Option<&ClassNames> {
+        self.classes
+            .get(name)
+            .or_else(|| self.classes.get(name.rsplit("::").next()?))
+    }
+
+    /// §8.13, §23.9: every member name a method of the class `path` names
+    /// sees before the names around the class.
+    pub(super) fn members_seen(&self, path: &[TypeScope], f: &mut dyn FnMut(&str)) {
+        for class in self.classes_of_path(scope_names(path)) {
+            let mut at = Some(class);
+            for _ in 0..64 {
+                let Some(c) = at.and_then(|name| self.class_names(&name)) else {
+                    break;
+                };
+                c.members.iter().for_each(|m| f(m));
+                at = c.base.clone();
+            }
+        }
+    }
+
+    /// The classes of one scope's items.
+    pub(super) fn of_classes(items: &[ModuleItem]) -> Self {
+        let mut names = Self::default();
+        names.classes_in_items(items);
+        names
     }
 
     /// §26.3: `name` is visible through a wildcard import of `package`, its
@@ -261,52 +322,64 @@ fn dpi_name(p: &DPIProto) -> &str {
     }
 }
 
-fn typedef_names(t: &TypedefDeclaration, out: &mut HashSet<String>) {
+fn typedef_names(
+    t: &TypedefDeclaration,
+    out: &mut HashSet<String>,
+    params: &HashMap<String, crate::Value>,
+) {
     out.insert(t.name.name.clone());
-    for_each_enum_member(&t.data_type, &mut |n| {
+    for_each_enum_member(&t.data_type, params, &mut |n| {
         out.insert(n.name.clone());
     });
 }
 
-fn param_names(p: &ParameterDeclaration, f: &mut dyn FnMut(&str)) {
+fn param_names(
+    p: &ParameterDeclaration,
+    f: &mut dyn FnMut(&str),
+    params: &HashMap<String, crate::Value>,
+) {
     match &p.kind {
         ParameterKind::Data {
             data_type,
             assignments,
         } => {
-            for_each_enum_member(data_type, &mut |n| f(&n.name));
+            for_each_enum_member(data_type, params, &mut |n| f(&n.name));
             assignments.iter().for_each(|a| f(&a.name.name));
         }
         ParameterKind::Type { assignments } => assignments.iter().for_each(|a| f(&a.name.name)),
     }
 }
 
-fn package_item_names(item: &PackageItem, out: &mut HashSet<String>) {
+fn package_item_names(
+    item: &PackageItem,
+    out: &mut HashSet<String>,
+    params: &HashMap<String, crate::Value>,
+) {
     let mut add = |n: &str| {
         out.insert(n.to_string());
     };
     match item {
-        PackageItem::Parameter(p) => param_names(p, &mut add),
-        PackageItem::Typedef(t) => typedef_names(t, out),
+        PackageItem::Parameter(p) => param_names(p, &mut add, params),
+        PackageItem::Typedef(t) => typedef_names(t, out, params),
         PackageItem::Function(f) => add(&f.name.name.name),
         PackageItem::Task(t) => add(&t.name.name.name),
         PackageItem::DPIImport(i) => add(dpi_name(&i.proto)),
         PackageItem::Data(d) => {
-            for_each_enum_member(&d.data_type, &mut |n| add(&n.name));
+            for_each_enum_member(&d.data_type, params, &mut |n| add(&n.name));
             d.declarators.iter().for_each(|v| add(&v.name.name));
         }
         PackageItem::Class(c) => add(&c.name.name),
         PackageItem::Checker(c) => add(&c.name.name),
         PackageItem::Let(l) => add(&l.name.name),
         PackageItem::Nettype(n) => {
-            for_each_enum_member(&n.data_type, &mut |m| add(&m.name));
+            for_each_enum_member(&n.data_type, params, &mut |m| add(&m.name));
             add(&n.name.name);
         }
         PackageItem::Property(p) => add(&p.name.name),
         PackageItem::Sequence(s) => add(&s.name.name),
         PackageItem::Covergroup(c) => add(&c.name.name),
         PackageItem::Net(n) => {
-            for_each_enum_member(&n.data_type, &mut |m| add(&m.name));
+            for_each_enum_member(&n.data_type, params, &mut |m| add(&m.name));
             n.declarators.iter().for_each(|v| add(&v.name.name));
         }
         PackageItem::Import(_)
@@ -317,13 +390,21 @@ fn package_item_names(item: &PackageItem, out: &mut HashSet<String>) {
     }
 }
 
+/// The names of a path's scopes.
+fn scope_names(scopes: &[TypeScope]) -> impl Iterator<Item = &str> {
+    scopes.iter().map(|s| s.name.name.as_str())
+}
+
 /// §8.3: the names a class body declares, itself excluded.
 fn class_member_names(c: &ClassDeclaration, f: &mut dyn FnMut(&str)) {
-    c.params.iter().for_each(|p| param_names(p, f));
+    // §6.19.2/§8.25: header parameters and body `localparam`s bound
+    // the class's anonymous-enum name ranges.
+    let params = class_const_scope(c, None);
+    c.params.iter().for_each(|p| param_names(p, f, &params));
     for item in &c.items {
         match item {
             ClassItem::Property(p) => {
-                for_each_enum_member(&p.data_type, &mut |n| f(&n.name));
+                for_each_enum_member(&p.data_type, &params, &mut |n| f(&n.name));
                 p.declarators.iter().for_each(|d| f(&d.name.name));
             }
             ClassItem::Method(m) => match &m.kind {
@@ -334,14 +415,14 @@ fn class_member_names(c: &ClassDeclaration, f: &mut dyn FnMut(&str)) {
             },
             ClassItem::Constraint(k) => f(&k.name.name),
             ClassItem::Typedef(t) => {
-                for_each_enum_member(&t.data_type, &mut |n| f(&n.name));
+                for_each_enum_member(&t.data_type, &params, &mut |n| f(&n.name));
                 f(&t.name.name);
             }
             ClassItem::Nettype(n) => {
-                for_each_enum_member(&n.data_type, &mut |id| f(&id.name));
+                for_each_enum_member(&n.data_type, &params, &mut |id| f(&id.name));
                 f(&n.name.name);
             }
-            ClassItem::Parameter(p) => param_names(p, f),
+            ClassItem::Parameter(p) => param_names(p, f, &params),
             ClassItem::Class(i) => f(&i.name.name),
             ClassItem::Covergroup(g) => f(&g.name.name),
             ClassItem::Import(i) => i
@@ -430,8 +511,10 @@ fn rewritten(pos: &str, k: DeclKind) -> bool {
     }
 }
 
-/// A hidden name, why, and the class its declared type may name.
-type Hidden = (String, Hide, Option<String>);
+/// A hidden name, why, the class its declared type may name, and —
+/// for a block `localparam` — its value, bounding §6.19.2 name
+/// ranges declared later in the block.
+type Hidden = (String, Hide, Option<String>, Option<crate::Value>);
 
 /// The hidden names in scope, innermost last: a stack the walk truncates on
 /// leaving a scope, indexed by name so that a lookup does not scan it.
@@ -506,7 +589,8 @@ struct Binder<'a> {
     unknown_members: u32,
     /// §23.4: the scopes a nested definition is declared in, innermost last.
     outer: Vec<(&'a ScopeTree, ScopeId)>,
-    /// The formals before the default being visited (§13.5.3).
+    /// The formals before the default being visited (§13.5.3), or the local
+    /// whose initializer is (`own_initializer`).
     formals: Vec<String>,
     /// The next head is the callee of a call.
     callee: bool,
@@ -532,7 +616,7 @@ impl<'a> Binder<'a> {
     }
 
     fn hide(&mut self, name: &str, why: Hide) {
-        self.hidden.push((name.to_string(), why, None));
+        self.hidden.push((name.to_string(), why, None, None));
     }
 
     /// A declaration of `name` in a scope inside the innermost generate loop
@@ -554,12 +638,56 @@ impl<'a> Binder<'a> {
 
     fn hide_typed(&mut self, name: &str, why: Hide, dt: &DataType) {
         self.hidden
-            .push((name.to_string(), why, class_type_name(dt)));
+            .push((name.to_string(), why, class_type_name(dt), None));
+    }
+
+    fn local_decl(
+        &mut self,
+        data_type: &mut DataType,
+        declarators: &mut [VarDeclarator],
+        is_param: bool,
+    ) {
+        self.with_pos("local-dim", |b| b.data_type(data_type));
+        for d in declarators.iter_mut() {
+            self.with_pos("local-dim", |b| b.unpacked(&mut d.dimensions));
+            if let Some(init) = &mut d.init {
+                if is_param {
+                    self.expr(init);
+                } else {
+                    self.own_initializer(&d.name.name, init);
+                }
+            }
+            self.hide_typed(&d.name.name, Hide::Local, data_type);
+            // §6.19.2: a block `localparam`'s value bounds name
+            // ranges declared later in the block.
+            if is_param && let Some(init) = &d.init {
+                let mut params = self.tree.scopes[self.scope.0 as usize].params.clone();
+                for (name, _, _, value) in &self.hidden.stack {
+                    if let Some(v) = value {
+                        params.insert(name.clone(), v.clone());
+                    }
+                }
+                let v = eval_const_expr_val(init, &params);
+                if let Some(top) = self.hidden.stack.last_mut() {
+                    top.3 = Some(v);
+                }
+            }
+        }
+        self.hide_enums(data_type);
     }
 
     fn hide_enums(&mut self, dt: &DataType) {
-        for_each_enum_member(dt, &mut |n| {
-            self.hidden.push((n.name.clone(), Hide::Type, None))
+        // §6.19.2: the enclosing scope's constants (recorded in the
+        // tree) plus block `localparam`s hidden so far bound the
+        // name ranges.
+        let mut params = self.tree.scopes[self.scope.0 as usize].params.clone();
+        for (name, _, _, value) in &self.hidden.stack {
+            if let Some(v) = value {
+                params.insert(name.clone(), v.clone());
+            }
+        }
+        for_each_enum_member(dt, &params, &mut |n| {
+            self.hidden.push((n.name.clone(), Hide::Type, None, None))
         });
     }
 
@@ -593,7 +721,7 @@ impl<'a> Binder<'a> {
             return Outcome::None(Hide::Qualified);
         }
         if !module_scoped {
-            if let Some((_, why, _)) = self.hidden.find(name) {
+            if let Some((_, why, _, _)) = self.hidden.find(name) {
                 // §27.5: a generate block nested in the loop that declares
                 // the genvar's name (`localparam i = 5;`) hides the genvar
                 // there.
@@ -994,7 +1122,7 @@ impl<'a> Binder<'a> {
             return Receiver::Unknown;
         };
         let class = match self.hidden.find(name) {
-            Some((_, _, class)) => class.clone(),
+            Some((_, _, class, _)) => class.clone(),
             None => match self.resolve(name, false) {
                 Outcome::Decl(d) => self.tree.decl_types.get(&d).cloned(),
                 _ => None,
@@ -1207,7 +1335,8 @@ impl<'a> Binder<'a> {
                     f.decl = self.own_decl(&f.name.name.name);
                     self.with_pos("subroutine", |b| b.function(f));
                 } else {
-                    self.out_of_block(&f.name.scopes[0].name.name.clone(), |b| b.function(f));
+                    let classes = self.names.classes_of_path(scope_names(&f.name.scopes));
+                    self.out_of_block(classes, |b| b.function(f));
                 }
             }
             ModuleItem::TaskDeclaration(t) => {
@@ -1217,7 +1346,8 @@ impl<'a> Binder<'a> {
                     }
                     self.with_pos("subroutine", |b| b.task(t));
                 } else {
-                    self.out_of_block(&t.name.scopes[0].name.name.clone(), |b| b.task(t));
+                    let classes = self.names.classes_of_path(scope_names(&t.name.scopes));
+                    self.out_of_block(classes, |b| b.task(t));
                 }
             }
             ModuleItem::ClassDeclaration(c) => self.with_pos("class", |b| b.class(c)),
@@ -1277,8 +1407,8 @@ impl<'a> Binder<'a> {
             ModuleItem::OutOfClassConstraint {
                 class_name, items, ..
             } => {
-                let class = class_name.clone();
-                self.out_of_block(&class, |b| {
+                let classes = self.names.classes_of_path(class_name.split("::"));
+                self.out_of_block(classes, |b| {
                     b.with_pos("constraint", |b| b.constraints(items))
                 });
             }
@@ -1346,11 +1476,13 @@ impl<'a> Binder<'a> {
 
     /// §8.24: a class's method or constraint defined outside its body sees
     /// the class's members.
-    fn out_of_block(&mut self, class: &str, f: impl FnOnce(&mut Self)) {
+    fn out_of_block(&mut self, classes: Vec<String>, f: impl FnOnce(&mut Self)) {
         let mark = self.hidden.len();
         let unknown = self.unknown_members;
-        let c = class.rsplit("::").next().unwrap_or(class);
-        self.hide_class_chain(Some(c.to_string()));
+        // §8.23: `Outer::Inner::f` sees `Inner`'s members, then `Outer`'s.
+        for class in classes {
+            self.hide_class_chain(Some(class));
+        }
         self.with_pos("class", f);
         self.unknown_members = unknown;
         self.hidden.truncate(mark);
@@ -1364,12 +1496,12 @@ impl<'a> Binder<'a> {
         while let Some(name) = at {
             depth += 1;
             let names = self.names;
-            let Some(c) = names.classes.get(&name).filter(|_| depth < 64) else {
+            let Some(c) = names.class_names(&name).filter(|_| depth < 64) else {
                 self.unknown_members += 1;
                 return;
             };
             self.hidden
-                .extend(c.members.iter().map(|m| (m.clone(), Hide::Member, None)));
+                .extend(c.members.iter().map(|m| (m.clone(), Hide::Member, None, None)));
             at = c.base.clone();
         }
     }
@@ -1404,8 +1536,14 @@ impl<'a> Binder<'a> {
                 ClassItem::Method(m) => match &mut m.kind {
                     ClassMethodKind::Function(f)
                     | ClassMethodKind::PureVirtual(f)
-                    | ClassMethodKind::Extern(f) => self.function(f),
-                    ClassMethodKind::Task(t) => self.task(t),
+                    | ClassMethodKind::Extern(f) => {
+                        let nested = self.names.classes_of_path(scope_names(&f.name.scopes));
+                        self.out_of_block(nested, |b| b.function(f))
+                    }
+                    ClassMethodKind::Task(t) => {
+                        let nested = self.names.classes_of_path(scope_names(&t.name.scopes));
+                        self.out_of_block(nested, |b| b.task(t))
+                    }
                 },
                 ClassItem::Constraint(k) => {
                     let k = std::sync::Arc::make_mut(k);
@@ -1436,7 +1574,7 @@ impl<'a> Binder<'a> {
                         if it.item.is_none() {
                             if let Some(names) = self.names.packages.get(&it.package.name) {
                                 self.hidden
-                                    .extend(names.iter().map(|n| (n.clone(), Hide::Import, None)));
+                                    .extend(names.iter().map(|n| (n.clone(), Hide::Import, None, None)));
                             }
                         }
                     }
@@ -1479,6 +1617,14 @@ impl<'a> Binder<'a> {
                 self.expr(e);
             }
         }
+    }
+
+    /// §6.19.6: the initializer of the local `name`. A name found nowhere
+    /// else may be the local itself (`int x = x;`).
+    fn own_initializer(&mut self, name: &str, init: &mut Expression) {
+        self.formals.push(name.to_string());
+        self.expr(init);
+        self.formals.pop();
     }
 
     /// §13.5.3: types and defaults bind in the declaring scope. A name
@@ -1824,7 +1970,7 @@ impl<'a> Binder<'a> {
                             init,
                         } => {
                             self.with_pos("local-dim", |b| b.data_type(data_type));
-                            self.expr(init);
+                            self.own_initializer(&name.name, init);
                             self.hide_typed(&name.name, Hide::Loop, data_type);
                         }
                         ForInit::Assign { lvalue, rvalue } => {
@@ -1913,21 +2059,16 @@ impl<'a> Binder<'a> {
                 data_type,
                 declarators,
                 ..
+            } => {
+                self.local_decl(data_type, declarators, false);
+                return;
             }
-            | StatementKind::ParamDecl {
+            StatementKind::ParamDecl {
                 data_type,
                 declarators,
                 ..
             } => {
-                self.with_pos("local-dim", |b| b.data_type(data_type));
-                for d in declarators.iter_mut() {
-                    self.with_pos("local-dim", |b| b.unpacked(&mut d.dimensions));
-                    if let Some(init) = &mut d.init {
-                        self.expr(init);
-                    }
-                    self.hide_typed(&d.name.name, Hide::Local, data_type);
-                }
-                self.hide_enums(data_type);
+                self.local_decl(data_type, declarators, true);
                 return;
             }
             StatementKind::RandCase { items } => {
@@ -2108,7 +2249,7 @@ impl<'a> Binder<'a> {
             tail: &mut Vec<Result<&'a Identifier, &'a Expression>>,
         ) -> Option<&'a HierarchicalIdentifier> {
             match &e.kind {
-                ExprKind::MemberAccess { expr, member } => {
+                ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
                     tail.push(Ok(member));
                     collect(expr, tail)
                 }
@@ -2116,7 +2257,7 @@ impl<'a> Binder<'a> {
                     tail.push(Err(index));
                     collect(expr, tail)
                 }
-                ExprKind::Ident(h) => Some(h),
+                ExprKind::Ident(bx_ident) => { let h = &**bx_ident; Some(h) },
                 _ => None,
             }
         }
@@ -2168,10 +2309,14 @@ impl<'a> Binder<'a> {
     fn procedural_target(&mut self, e: &mut Expression) {
         fn normalize(this: &Binder<'_>, e: &mut Expression) {
             match &mut e.kind {
-                ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+                ExprKind::Index { expr, .. } => {
                     normalize(this, expr);
                     return;
-                }
+                 },
+            ExprKind::RangeSelect(bx_range_select) => {let expr = &mut bx_range_select.expr;
+                    normalize(this, expr);
+                    return;
+                 }
                 ExprKind::Concatenation(parts) => {
                     for part in parts {
                         normalize(this, part);
@@ -2182,7 +2327,8 @@ impl<'a> Binder<'a> {
                     normalize(this, inner);
                     return;
                 }
-                ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {}
+                ExprKind::Ident(_) => { },
+            ExprKind::MemberAccess(_bx_member_access1) => { }
                 _ => return,
             }
             let Some(mut path) = this.top_member_path(e) else { return };
@@ -2224,7 +2370,7 @@ impl<'a> Binder<'a> {
             } else {
                 Vec::new()
             };
-            let mut target = Expression::new(ExprKind::Ident(path), e.span);
+            let mut target = Expression::new(ExprKind::Ident(Box::new(path)), e.span);
             for index in selections {
                 target = Expression::new(ExprKind::Index {
                     expr: Box::new(target),
@@ -2246,7 +2392,7 @@ impl<'a> Binder<'a> {
             | ExprKind::This
             | ExprKind::Empty => {}
             ExprKind::TypeLiteral(t) => self.data_type(t),
-            ExprKind::Ident(h) => {
+            ExprKind::Ident(bx_ident1) => { let h = &mut **bx_ident1;
                 self.head(h);
                 for seg in &mut h.path {
                     seg.selects.iter_mut().for_each(|s| self.expr(s));
@@ -2270,7 +2416,7 @@ impl<'a> Binder<'a> {
                 self.expr(else_expr);
             }
             ExprKind::Concatenation(parts) => parts.iter_mut().for_each(|p| self.expr(p)),
-            ExprKind::Replication { count, exprs } => {
+            ExprKind::Replication(bx_replication) => {let (count, exprs) = (&mut bx_replication.count, &mut bx_replication.exprs);
                 self.expr(count);
                 exprs.iter_mut().for_each(|p| self.expr(p));
             }
@@ -2297,7 +2443,7 @@ impl<'a> Binder<'a> {
                     }
                 }
             }
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(bx_call) => {let (func, args) = (&mut bx_call.func, &mut bx_call.args);
                 self.callee = matches!(func.kind, ExprKind::Ident(_));
                 self.expr(func);
                 self.callee = false;
@@ -2313,17 +2459,14 @@ impl<'a> Binder<'a> {
             }
             // §16.10: `$sva_locals(<locals>..., body)` carries an assertion's
             // local variables, each visible after its declaration.
-            ExprKind::SystemCall { name, args } => {
+            ExprKind::SystemCall(bx_system_call) => {let (name, args) = (&mut bx_system_call.name, &mut bx_system_call.args);
                 let mark = self.hidden.len();
                 for a in args.iter_mut() {
-                    if let ExprKind::SystemCall {
-                        name: n,
-                        args: decl,
-                    } = &a.kind
-                        && n == "$sva_local"
+                    if let ExprKind::SystemCall(bx_system_call1) = &a.kind
+                        && bx_system_call1.name == "$sva_local"
                         && name == "$sva_locals"
-                        && let Some(ExprKind::Ident(h)) = decl.get(1).map(|d| &d.kind)
-                    {
+                        && let Some(ExprKind::Ident(bx_ident2)) = bx_system_call1.args.get(1).map(|d| &d.kind)
+                    { let h = &**bx_ident2; let (_n, _decl) = (&bx_system_call1.name, &bx_system_call1.args);
                         let local = h.path[0].name.name.clone();
                         self.hide(&local, Hide::Local);
                     }
@@ -2331,12 +2474,12 @@ impl<'a> Binder<'a> {
                 }
                 self.hidden.truncate(mark);
             }
-            ExprKind::NamedArg { expr, .. } => {
+            ExprKind::NamedArg(bx_named_arg) => {let expr = &mut bx_named_arg.expr;
                 if let Some(v) = expr {
                     self.expr(v);
                 }
             }
-            ExprKind::Inside { expr, ranges } => {
+            ExprKind::Inside(bx_inside) => {let (expr, ranges) = (&mut bx_inside.expr, &mut bx_inside.ranges);
                 self.expr(expr);
                 ranges.iter_mut().for_each(|r| self.expr(r));
             }
@@ -2344,15 +2487,13 @@ impl<'a> Binder<'a> {
                 self.expr(expr);
                 self.pattern_exprs(pattern);
             }
-            ExprKind::MemberAccess { expr, .. } => self.expr(expr),
-            ExprKind::Specialization { base, .. } => self.expr(base),
+            ExprKind::MemberAccess(bx_member_access2) => { let expr = &mut bx_member_access2.expr; self.expr(expr) },
+            ExprKind::Specialization(bx_specialization) => { let base = &mut bx_specialization.base; self.expr(base) },
             ExprKind::Index { expr, index } => {
                 self.expr(expr);
                 self.expr(index);
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(bx_range_select1) => {let (expr, left, right) = (&mut bx_range_select1.expr, &mut bx_range_select1.left, &mut bx_range_select1.right);
                 self.expr(expr);
                 self.expr(left);
                 self.expr(right);
@@ -2367,9 +2508,9 @@ impl<'a> Binder<'a> {
                 let mark = self.hidden.len();
                 self.hide("item", Hide::Iterator);
                 self.hide("index", Hide::Iterator);
-                if let ExprKind::Call { args, .. } = &expr.kind {
+                if let ExprKind::Call(bx_call1) = &expr.kind {let args = &bx_call1.args;
                     for a in args {
-                        if let ExprKind::Ident(h) = &a.kind {
+                        if let ExprKind::Ident(bx_ident3) = &a.kind { let h = &**bx_ident3;
                             if h.path.len() == 1 {
                                 self.hide(&h.path[0].name.name, Hide::Iterator);
                             }
@@ -2382,7 +2523,7 @@ impl<'a> Binder<'a> {
             }
             // §18.7: an object's class comes first. Where the class is not
             // found, any name a class declares stays unbound.
-            ExprKind::RandomizeWith { call, constraints } => {
+            ExprKind::RandomizeWith(bx_randomize_with) => {let (call, constraints) = (&mut bx_randomize_with.call, &mut bx_randomize_with.constraints);
                 self.expr(call);
                 let mark = self.hidden.len();
                 let unknown = self.unknown_members;
@@ -2395,20 +2536,18 @@ impl<'a> Binder<'a> {
                 self.expr(lvalue);
                 self.expr(rvalue);
             }
-            ExprKind::StreamOp {
-                slice_size, exprs, ..
-            } => {
+            ExprKind::StreamOp(bx_stream_op) => {let (slice_size, exprs) = (&mut bx_stream_op.slice_size, &mut bx_stream_op.exprs);
                 if let Some(s) = slice_size {
                     self.expr(s);
                 }
                 exprs.iter_mut().for_each(|x| self.expr(x));
             }
-            ExprKind::Tagged { inner, .. } => {
+            ExprKind::Tagged(bx_tagged) => {let inner = &mut bx_tagged.inner;
                 if let Some(i) = inner {
                     self.with_pos("tagged", |b| b.expr(i));
                 }
             }
-            ExprKind::SvaClocked { events, body } => {
+            ExprKind::SvaClocked(bx_sva_clocked) => {let (events, body) = (&mut bx_sva_clocked.events, &mut bx_sva_clocked.body);
                 events.iter_mut().for_each(|ev| self.event_expr(ev));
                 self.expr(body);
             }
@@ -2477,15 +2616,15 @@ fn is_keyword_name(name: &str) -> bool {
 /// The method a `randomize` call or a bare `obj.randomize` names.
 fn randomize_target(call: &Expression) -> &Expression {
     match &call.kind {
-        ExprKind::Call { func, .. } => func,
+        ExprKind::Call(bx_call2) => { let func = &bx_call2.func; func },
         _ => call,
     }
 }
 
 fn is_randomize(target: &Expression) -> bool {
     match &target.kind {
-        ExprKind::Ident(h) => h.path.last().is_some_and(|s| s.name.name == "randomize"),
-        ExprKind::MemberAccess { member, .. } => member.name == "randomize",
+        ExprKind::Ident(bx_ident4) => { let h = &**bx_ident4; h.path.last().is_some_and(|s| s.name.name == "randomize") },
+        ExprKind::MemberAccess(bx_member_access3) => { let member = &bx_member_access3.member; member.name == "randomize" },
         _ => false,
     }
 }
@@ -2493,8 +2632,8 @@ fn is_randomize(target: &Expression) -> bool {
 /// Whether a `randomize` method is on an object, not `std::randomize` or bare.
 fn has_receiver(target: &Expression) -> bool {
     match &target.kind {
-        ExprKind::Ident(h) => h.path.len() > 1 && h.path[0].name.name != "std",
-        ExprKind::MemberAccess { expr, .. } => {
+        ExprKind::Ident(bx_ident5) => { let h = &**bx_ident5; h.path.len() > 1 && h.path[0].name.name != "std" },
+        ExprKind::MemberAccess(bx_member_access4) => {let expr = &bx_member_access4.expr;
             !matches!(&expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "std")
         }
         _ => false,
@@ -2505,22 +2644,22 @@ fn has_receiver(target: &Expression) -> bool {
 fn receiver_name(target: &Expression) -> Option<&str> {
     let head = |h: &'_ HierarchicalIdentifier| h.root.is_none() && h.path[0].selects.is_empty();
     match &target.kind {
-        ExprKind::Ident(h)
-            if h.path.len() == 2 && h.path[1].name.name == "randomize" && head(h) =>
-        {
+        ExprKind::Ident(bx_ident6)
+            if (&**bx_ident6).path.len() == 2 && (&**bx_ident6).path[1].name.name == "randomize" && head(&**bx_ident6) =>
+        { let h = &**bx_ident6;
             Some(&h.path[0].name.name)
         }
-        ExprKind::MemberAccess { expr, member } if member.name == "randomize" => match &expr.kind {
-            ExprKind::Ident(h) if h.path.len() == 1 && head(h) => Some(&h.path[0].name.name),
+        ExprKind::MemberAccess(bx_member_access5) if bx_member_access5.member.name == "randomize" => { let (expr, _member) = (&bx_member_access5.expr, &bx_member_access5.member); match &expr.kind {
+            ExprKind::Ident(bx_ident7) if (&**bx_ident7).path.len() == 1 && head(&**bx_ident7) => { let h = &**bx_ident7; Some(&h.path[0].name.name) },
             _ => None,
-        },
+        } },
         _ => None,
     }
 }
 
 fn pattern_vars(p: &Pattern, out: &mut HiddenNames) {
     match p {
-        Pattern::Binding(n) => out.push((n.name.clone(), Hide::Pattern, None)),
+        Pattern::Binding(n) => out.push((n.name.clone(), Hide::Pattern, None, None)),
         Pattern::Tagged { inner: Some(i), .. } => pattern_vars(i, out),
         Pattern::Struct(items) => items.iter().for_each(|(_, i)| pattern_vars(i, out)),
         Pattern::Wildcard | Pattern::Tagged { .. } | Pattern::Expr(_) => {}
@@ -2669,12 +2808,13 @@ fn path_task(
 /// An unsized decimal literal.
 fn literal_index(e: &Expression) -> Option<i64> {
     match &e.kind {
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(bx_number)
+            if matches!(&**bx_number, NumberLiteral::Integer { size: None, base: NumberBase::Decimal, .. }) => { let NumberLiteral::Integer {
             size: None,
             base: NumberBase::Decimal,
             value,
             ..
-        }) => value.replace('_', "").parse().ok(),
+         } = &**bx_number else { unreachable!() }; value.replace('_', "").parse().ok() },
         _ => None,
     }
 }
@@ -2762,7 +2902,7 @@ pub fn audit_design(descs: &mut [Description]) -> Vec<AuditLine> {
     let mut out = Vec::new();
     for d in descs.iter_mut() {
         let mut trees = Vec::new();
-        let Some(tree) = crate::scope_tree::build_one(d, &mut trees) else {
+        let Some(tree) = crate::scope_tree::build_one(d, &mut trees, &HashMap::default()) else {
             continue;
         };
         trees.push(tree);

@@ -122,6 +122,8 @@ fn lsdd_items(
     params: &HashMap<String, Value>,
     tds: &HashMap<String, DataType>,
 ) {
+    let has_class = items.iter().any(|i| matches!(i, ModuleItem::ClassDeclaration(_)));
+    let classes = has_class.then(|| bind::DesignNames::of_classes(items));
     for item in items.iter_mut() {
         match item {
             ModuleItem::AlwaysConstruct(ac) => {
@@ -133,9 +135,17 @@ fn lsdd_items(
             ModuleItem::FinalConstruct(fc) => {
                 lsdd_body(std::slice::from_mut(&mut fc.stmt), params, tds)
             }
-            ModuleItem::TaskDeclaration(td) => lsdd_shared_body(&mut td.items, params, tds),
-            ModuleItem::FunctionDeclaration(fd) => lsdd_shared_body(&mut fd.items, params, tds),
-            ModuleItem::ClassDeclaration(cd) => lsdd_class(cd, params, tds),
+            ModuleItem::TaskDeclaration(td) => {
+                let seen = LsddNames::new(params, tds).in_class(&classes, &td.name.scopes);
+                lsdd_shared_body(&mut td.items, &seen.params, &seen.tds)
+            }
+            ModuleItem::FunctionDeclaration(fd) => {
+                let seen = LsddNames::new(params, tds).in_class(&classes, &fd.name.scopes);
+                lsdd_shared_body(&mut fd.items, &seen.params, &seen.tds)
+            }
+            ModuleItem::ClassDeclaration(cd) => {
+                lsdd_class(cd, &classes, &LsddNames::new(params, tds))
+            }
             // A module-level typedef is resolved for its own WIDTH while the
             // parameters are still bare-bound, but its member LAYOUT is built
             // later from the flat map — so a `logic [DW-1:0]` member still
@@ -158,21 +168,80 @@ fn lsdd_items(
     }
 }
 
+/// The module's parameters and typedefs a body may fold.
+#[derive(Clone)]
+struct LsddNames<'a> {
+    params: std::borrow::Cow<'a, HashMap<String, Value>>,
+    tds: std::borrow::Cow<'a, HashMap<String, DataType>>,
+}
+
+impl<'a> LsddNames<'a> {
+    fn new(params: &'a HashMap<String, Value>, tds: &'a HashMap<String, DataType>) -> Self {
+        use std::borrow::Cow;
+        LsddNames { params: Cow::Borrowed(params), tds: Cow::Borrowed(tds) }
+    }
+
+    /// §23.9: without those that a member of the class `path` names hides in
+    /// its methods.
+    fn in_class(
+        mut self,
+        classes: &Option<bind::DesignNames>,
+        path: &[crate::ast::types::TypeScope],
+    ) -> Self {
+        let mut hidden = Vec::new();
+        if let Some(classes) = classes {
+            classes.members_seen(path, &mut |name| {
+                if self.params.contains_key(name) || self.tds.contains_key(name) {
+                    hidden.push(name.to_string());
+                }
+            });
+        }
+        // The module's other typedefs still mean the hidden ones they name.
+        if hidden.iter().any(|name| self.tds.contains_key(name)) {
+            let all = self.tds.clone();
+            for dt in self.tds.to_mut().values_mut() {
+                if let Some(resolved) = lsdd_resolve_local_typedef(dt, &all) {
+                    *dt = resolved;
+                } else if let DataType::Struct(su) = dt {
+                    lsdd_subst_struct_members(su, &all);
+                }
+            }
+        }
+        for name in &hidden {
+            if self.params.contains_key(name) {
+                self.params.to_mut().remove(name);
+            }
+            if self.tds.contains_key(name) {
+                self.tds.to_mut().remove(name);
+            }
+        }
+        self
+    }
+}
+
 fn lsdd_class(
     c: &mut crate::ast::decl::ClassDeclaration,
-    params: &HashMap<String, Value>,
-    tds: &HashMap<String, DataType>,
+    classes: &Option<bind::DesignNames>,
+    outer: &LsddNames,
 ) {
     use crate::ast::decl::{ClassItem, ClassMethodKind};
+    let own = crate::ast::types::TypeScope { name: c.name.clone(), type_args: Vec::new() };
+    let seen = outer.clone().in_class(classes, std::slice::from_ref(&own));
     for item in &mut c.items {
         match item {
             ClassItem::Method(m) => match &mut m.kind {
                 ClassMethodKind::Function(fd)
                 | ClassMethodKind::PureVirtual(fd)
-                | ClassMethodKind::Extern(fd) => lsdd_shared_body(&mut fd.items, params, tds),
-                ClassMethodKind::Task(td) => lsdd_shared_body(&mut td.items, params, tds),
+                | ClassMethodKind::Extern(fd) => {
+                    let seen = seen.clone().in_class(classes, &fd.name.scopes);
+                    lsdd_shared_body(&mut fd.items, &seen.params, &seen.tds)
+                }
+                ClassMethodKind::Task(td) => {
+                    let seen = seen.clone().in_class(classes, &td.name.scopes);
+                    lsdd_shared_body(&mut td.items, &seen.params, &seen.tds)
+                }
             },
-            ClassItem::Class(nc) => lsdd_class(nc, params, tds),
+            ClassItem::Class(nc) => lsdd_class(nc, classes, &seen),
             _ => {}
         }
     }
@@ -353,7 +422,7 @@ fn lsdd_names_value(expr: &Expression) -> bool {
 fn lsdd_all_names(expr: &Expression, names: &mut Vec<String>) {
     collect_ident_names(expr, names);
     for_each_sub_expr(expr, &mut |e| {
-        if let ExprKind::SystemCall { args, .. } = &e.kind {
+        if let ExprKind::SystemCall(bx_system_call) = &e.kind {let args = &bx_system_call.args;
             for a in args {
                 collect_ident_names(a, names);
             }
@@ -368,9 +437,9 @@ fn lsdd_all_names(expr: &Expression, names: &mut Vec<String>) {
 fn lsdd_queries_a_declaration(expr: &Expression, env: &HashMap<String, Value>) -> bool {
     let mut found = false;
     for_each_sub_expr(expr, &mut |e| {
-        if let ExprKind::SystemCall { name, args } = &e.kind
-            && lsdd_is_decl_query(name)
-        {
+        if let ExprKind::SystemCall(bx_system_call1) = &e.kind
+            && lsdd_is_decl_query(&bx_system_call1.name)
+        {let (_name, args) = (&bx_system_call1.name, &bx_system_call1.args);
             let mut names = Vec::new();
             for a in args {
                 lsdd_all_names(a, &mut names);
@@ -386,7 +455,7 @@ fn lsdd_queries_a_declaration(expr: &Expression, env: &HashMap<String, Value>) -
 /// parameter's original width and sign for enclosing casts and operations.
 fn lsdd_bind_query_operands(e: &mut Expression, env: &HashMap<String, Value>) {
     match &mut e.kind {
-        ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() => {
+        ExprKind::Ident(bx_ident) if (&**bx_ident).root.is_none() && (&**bx_ident).path.len() == 1 && (&**bx_ident).path[0].selects.is_empty() => { let h = &mut **bx_ident;
             if let Some(bound) = env.get(&h.path[0].name.name).and_then(|v| const_value_literal(v, e.span)) {
                 *e = bound;
             }
@@ -401,7 +470,7 @@ fn lsdd_bind_query_operands(e: &mut Expression, env: &HashMap<String, Value>) {
                 lsdd_bind_query_operands(part, env);
             }
         }
-        ExprKind::SystemCall { name, args } if !lsdd_is_decl_query(name) => {
+        ExprKind::SystemCall(bx_system_call2) if !lsdd_is_decl_query(&bx_system_call2.name) => {let (_name, args) = (&mut bx_system_call2.name, &mut bx_system_call2.args);
             for arg in args {
                 lsdd_bind_query_operands(arg, env);
             }
@@ -431,13 +500,13 @@ fn lsdd_is_decl_query(name: &str) -> bool {
 
 /// A decimal literal the i64 dimension evaluators read back as `v`.
 fn lsdd_literal(v: i64) -> ExprKind {
-    ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+    ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
         size: None,
         signed: true,
         base: crate::ast::expr::NumberBase::Decimal,
         value: v.to_string(),
         cached_val: crate::ast::cache::LiteralCache::new(None),
-    })
+    }))
 }
 
 /// Const-evaluate a dimension endpoint in this scope. §11.7: `$signed(x)`
@@ -450,9 +519,9 @@ fn lsdd_eval(e: &Expression, env: &HashMap<String, Value>) -> Option<i64> {
     let mut sized = false;
     let mut call = false;
     for_each_sub_expr(e, &mut |x| {
-        sized |= matches!(&x.kind, ExprKind::SystemCall { name, .. }
-            if name == "$signed" || name == "$unsigned" || lsdd_is_decl_query(name));
-        call |= matches!(x.kind, ExprKind::Call { .. });
+        sized |= matches!(&x.kind, ExprKind::SystemCall(sc)
+            if sc.name == "$signed" || sc.name == "$unsigned" || lsdd_is_decl_query(sc.name.as_str()));
+        call |= matches!(x.kind, ExprKind::Call(_));
     });
     // The plain reading must resolve too: the sized evaluator reads what it
     // does not model as a known 0. With a constant function call in it, a
@@ -679,6 +748,72 @@ pub(super) fn lsdd_expr(e: &mut Expression, env: &HashMap<String, Value>) {
     e.kind = lsdd_literal(v);
 }
 
+/// §6.20.3, §23.10: a type parameter's actual is a type of the instantiating
+/// scope, and a declaration query in its dimensions (`logic [$bits(v)-1:0]`,
+/// `$size(a)`) names that scope's variables and types. `lsdd_data_type`
+/// leaves such a query for the run time, so the child received the query
+/// itself: passing the type on (`.dtype(dtype)`) evaluated it again in the
+/// child's scope, where `v` is not declared, and the grandchild's type came
+/// out one bit wide. Fold each query endpoint here, in the scope that wrote
+/// it, so every level below reads the same constant.
+pub(super) fn fold_actual_decl_queries(
+    dt: &mut DataType,
+    unpacked: &mut [UnpackedDimension],
+    env: &HashMap<String, Value>,
+) {
+    fn endpoint(e: &mut Expression, env: &HashMap<String, Value>) {
+        if matches!(e.kind, ExprKind::Number(_)) || !lsdd_queries_a_declaration(e, env) {
+            return;
+        }
+        if let Some(v) = const_eval_i64_with_params(e, Some(env)) {
+            e.kind = lsdd_literal(v);
+        }
+    }
+    fn unpacked_dims(dims: &mut [UnpackedDimension], env: &HashMap<String, Value>) {
+        for d in dims.iter_mut() {
+            match d {
+                UnpackedDimension::Range { left, right, .. } => {
+                    endpoint(left, env);
+                    endpoint(right, env);
+                }
+                UnpackedDimension::Expression { expr, .. } => endpoint(expr, env),
+                _ => {}
+            }
+        }
+    }
+    fn data_type(dt: &mut DataType, env: &HashMap<String, Value>) {
+        if let DataType::Struct(su) = dt {
+            for m in su.members.iter_mut() {
+                data_type(&mut m.data_type, env);
+                for d in m.declarators.iter_mut() {
+                    unpacked_dims(&mut d.dimensions, env);
+                }
+            }
+        }
+        if let DataType::Enum(et) = dt
+            && let Some(bt) = et.base_type.as_mut()
+        {
+            data_type(bt, env);
+        }
+        let dims = match dt {
+            DataType::IntegerVector { dimensions, .. }
+            | DataType::Implicit { dimensions, .. }
+            | DataType::TypeReference { dimensions, .. }
+            | DataType::Struct(StructUnionType { dimensions, .. })
+            | DataType::Enum(EnumType { dimensions, .. }) => dimensions,
+            _ => return,
+        };
+        for dim in dims.iter_mut() {
+            if let PackedDimension::Range { left, right, .. } = dim {
+                endpoint(left, env);
+                endpoint(right, env);
+            }
+        }
+    }
+    data_type(dt, env);
+    unpacked_dims(unpacked, env);
+}
+
 #[cfg(test)]
 mod prepared_callable_ownership_tests {
     use super::*;
@@ -894,7 +1029,7 @@ mod prepared_callable_ownership_tests {
             assert_eq!(folded(8), None);
             let mut remaining = Vec::new();
             for_each_sub_expr(&left(8), &mut |x| {
-                if let ExprKind::Ident(h) = &x.kind {
+                if let ExprKind::Ident(bx_ident1) = &x.kind { let h = &**bx_ident1;
                     remaining.push(h.path[0].name.name.clone());
                 }
             });

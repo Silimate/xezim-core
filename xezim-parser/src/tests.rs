@@ -34,7 +34,12 @@ fn nonblocking_assignment_through_returned_receiver() {
         assert!(result.errors.is_empty(), "{target}: {:?}", result.errors);
         let ast = format!("{:?}", result.source);
         assert!(ast.contains("NonblockingAssign"), "{target}: {ast}");
-        assert!(ast.contains("Call {"), "{target}: receiver call missing");
+        assert!(
+            ast.contains("Call(CallData")
+                || ast.contains("Call {")
+                || ast.contains("Call("),
+            "{target}: receiver call missing"
+        );
     }
     let result = parse("module m; initial use_value(get_v().data <= 1); endmodule");
     assert!(result.errors.is_empty(), "{:?}", result.errors);
@@ -638,10 +643,10 @@ fn multiclock_cover_body(src: &str) -> crate::ast::expr::Expression {
             _ => None,
         })
         .unwrap();
-    let ExprKind::SvaClocked { body, .. } = &a.expr.kind else {
+    let ExprKind::SvaClocked(bx_sva_clocked) = &a.expr.kind else {
         panic!("{:?}", a.expr)
     };
-    (**body).clone()
+    (*bx_sva_clocked.body).clone()
 }
 
 /// The clocked operand right of the `##1` in `a ##1 <operand>`.
@@ -674,19 +679,19 @@ fn multiclock_sequence_keeps_its_second_clock() {
     let body = multiclock_cover_body(
         "module m; bit c1,c2,a,b,c; cover property (@(posedge c1) a ##1 @(posedge c2) b ##1 c); endmodule",
     );
-    let ExprKind::SvaClocked { events, body } = &clocked_after_delay(&body).kind else {
+    let ExprKind::SvaClocked(bx_sva_clocked1) = &clocked_after_delay(&body).kind else {
         panic!("{body:?}")
     };
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].edge, Some(Edge::Posedge));
+    assert_eq!(bx_sva_clocked1.events.len(), 1);
+    assert_eq!(bx_sva_clocked1.events[0].edge, Some(Edge::Posedge));
     assert!(
-        matches!(&events[0].expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "c2"),
+        matches!(&bx_sva_clocked1.events[0].expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "c2"),
         "{:?}",
-        events[0].expr
+        bx_sva_clocked1.events[0].expr
     );
     assert!(
         matches!(
-            body.kind,
+            &bx_sva_clocked1.body.kind,
             ExprKind::Binary {
                 op: crate::ast::expr::BinaryOp::SeqAnd,
                 ..
@@ -703,18 +708,18 @@ fn multiclock_sequence_keeps_a_named_event_clock() {
     let body = multiclock_cover_body(
         "module m; bit c1,a,b; event e; cover property (@(posedge c1) a ##1 @e b); endmodule",
     );
-    let ExprKind::SvaClocked { events, body } = &clocked_after_delay(&body).kind else {
+    let ExprKind::SvaClocked(bx_sva_clocked2) = &clocked_after_delay(&body).kind else {
         panic!("{body:?}")
     };
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].edge, None);
+    assert_eq!(bx_sva_clocked2.events.len(), 1);
+    assert_eq!(bx_sva_clocked2.events[0].edge, None);
     assert!(
-        matches!(&events[0].expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "e"),
+        matches!(&bx_sva_clocked2.events[0].expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "e"),
         "{:?}",
-        events[0].expr
+        bx_sva_clocked2.events[0].expr
     );
     assert!(
-        matches!(&body.kind, ExprKind::Ident(h) if h.path[0].name.name == "b"),
+        matches!(&bx_sva_clocked2.body.kind, ExprKind::Ident(h) if h.path[0].name.name == "b"),
         "{body:?}"
     );
 }
@@ -740,23 +745,23 @@ fn followed_by_keeps_right_associated_property() {
             }
         })
         .unwrap();
-    let ExprKind::SvaClocked { body, .. } = &a.expr.kind else {
+    let ExprKind::SvaClocked(bx_sva_clocked3) = &a.expr.kind else {
         panic!("{:?}", a.expr)
     };
-    let ExprKind::SystemCall { name, args } = &body.kind else {
-        panic!("{body:?}")
+    let ExprKind::SystemCall(bx_system_call) = &bx_sva_clocked3.body.kind else {
+        panic!("{:?}", bx_sva_clocked3.body)
     };
-    assert_eq!(name, "$sva_follow_overlap");
+    assert_eq!(bx_system_call.name, "$sva_follow_overlap");
     assert!(
         matches!(
-            args[1].kind,
+            &bx_system_call.args[1].kind,
             ExprKind::Binary {
                 op: BinaryOp::OrMinusArrow,
                 ..
             }
         ),
         "{:?}",
-        args[1]
+        bx_system_call.args[1]
     );
 }
 
@@ -925,7 +930,7 @@ fn constraint_block_item_lbrace_is_concatenation() {
         other => panic!("{other:?}"),
     };
     let inner = match &expr.kind {
-        crate::ast::expr::ExprKind::Inside { expr, .. } => expr,
+        crate::ast::expr::ExprKind::Inside(bx_inside) => { let expr = &bx_inside.expr; expr },
         other => panic!("{other:?}"),
     };
     assert!(
@@ -1112,14 +1117,15 @@ fn randomize_with_bare_constraint_block() {
          function void f(); this.randomize with { x > 0; }; endfunction endclass",
     );
     assert!(result.errors.is_empty(), "{:?}", result.errors);
-    let ExprKind::RandomizeWith { call, constraints } = &class_method_expr(&result).kind else {
+    let ExprKind::RandomizeWith(bx_randomize_with) = &class_method_expr(&result).kind else {
         panic!("{:?}", class_method_expr(&result))
     };
     assert!(
-        matches!(call.kind, ExprKind::MemberAccess { .. }),
-        "{call:?}"
+        matches!(&bx_randomize_with.call.kind, ExprKind::MemberAccess(_)),
+        "{:?}",
+        bx_randomize_with.call
     );
-    assert_eq!(constraints.len(), 1);
+    assert_eq!(bx_randomize_with.constraints.len(), 1);
 }
 
 /// §18.8: `[ ( [ identifier_list ] ) ] constraint_block` — the parenthesized
@@ -1136,10 +1142,10 @@ fn randomize_with_identifier_list_and_block() {
     let text = format!("{:?}", result.source.descriptions);
     assert!(text.contains("RandomizeWith"), "{text}");
     let statement = class_method_expr(&result);
-    let ExprKind::RandomizeWith { constraints, .. } = &statement.kind else {
+    let ExprKind::RandomizeWith(bx_randomize_with1) = &statement.kind else {
         panic!("{statement:?}")
     };
-    assert_eq!(constraints.len(), 1);
+    assert_eq!(bx_randomize_with1.constraints.len(), 1);
 }
 
 /// §18.8 requires the constraint block: the identifier list does not replace
@@ -1353,4 +1359,426 @@ fn ansi_port_inherits_only_when_it_omits_direction_kind_and_type() {
     let p = ports("(input wand [1:0] c, logic [2:0] f)");
     assert_eq!(p[1].direction, Some(PortDirection::Input));
     assert!(p[1].net_type.is_none());
+}
+
+/// §6.21 with §25.9: a lifetime qualifies a virtual-interface local —
+/// `automatic virtual <iface> v = vif;` and `static virtual …`, with the
+/// optional `interface` keyword, parameter list and modport — and the
+/// lifetime reaches the declaration. `virtual function` stays a
+/// qualifier, not a type.
+#[test]
+fn lifetime_qualified_virtual_interface_locals() {
+    for (decl, lifetime) in [
+        ("automatic virtual alert_if v = vif;", "Automatic"),
+        ("static virtual alert_if v = vif;", "Static"),
+        ("automatic virtual interface alert_if v = vif;", "Automatic"),
+        ("automatic virtual alert_if #(8).mp v = vif, w = vif;", "Automatic"),
+        ("local automatic virtual alert_if v = vif;", "Automatic"),
+    ] {
+        let src = format!(
+            "interface alert_if; logic ping; modport mp(output ping); endinterface \
+             class c; virtual alert_if vif; task t(); {decl} endtask endclass"
+        );
+        let result = parse(&src);
+        assert!(result.errors.is_empty(), "{decl}: {:?}", result.errors);
+        let ast = format!("{:?}", result.source);
+        assert!(
+            ast.contains(&format!("lifetime: Some({lifetime})")),
+            "{decl}: lifetime lost: {ast}"
+        );
+        assert!(ast.contains("Interface"), "{decl}: type lost: {ast}");
+    }
+    // The qualifier forms are untouched.
+    let result = parse(
+        "virtual class c; pure virtual function void f(); \
+         virtual function void g(); endfunction endclass",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    // `automatic virtual function` is not a declaration of a variable.
+    let result = parse("class c; task t(); automatic virtual function void f(); endtask endclass");
+    assert!(!result.errors.is_empty(), "automatic virtual function accepted");
+}
+
+/// §19.5/§19.6: a covergroup `iff` guard without the LRM's parentheses
+/// (`cross ca, cb iff sof === 1;`) parses on a coverpoint, a bin, a cross
+/// and a cross bin, and lands in the AST as the guard — not dropped.
+#[test]
+fn covergroup_iff_guard_unparenthesized() {
+    let result = parse(
+        "module top; bit sof; bit [1:0] a; bit [1:0] b;\n\
+         covergroup cg;\n\
+           ca: coverpoint a iff sof === 1 { bins lo = {0} iff sof === 1; }\n\
+           cb: coverpoint b;\n\
+           cx: cross ca, cb iff sof === 1 {\n\
+             bins sel = binsof(ca) iff sof === 1;\n\
+           }\n\
+         endgroup\n\
+         endmodule",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let ast = format!("{:?}", result.source);
+    assert_eq!(ast.matches("iff_guard: Some").count(), 4, "{ast}");
+    // Strict mode (the default) warns once per unparenthesized guard.
+    assert_eq!(result.warnings.len(), 4, "{:?}", result.warnings);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .all(|w| w.message.contains("without parentheses")),
+        "{:?}",
+        result.warnings
+    );
+}
+
+
+/// §19.5/§19.6: a ternary on either side of a coverpoint `iff` guard, and
+/// a cross tuple-list bin's guard, land in the AST as guards — the
+/// expression parser's low-precedence `iff` op must not swallow them.
+#[test]
+fn covergroup_iff_guard_ternary_and_tuple() {
+    let result = parse(
+        "module top; bit sof; bit [1:0] a; bit [1:0] b;\n\
+         covergroup cg;\n\
+           ca: coverpoint a iff sof ? 1'b1 : 1'b0;\n\
+           cb: coverpoint sof ? b : 2'd0 iff (sof === 1'b1);\n\
+           cc: coverpoint sof ? b : 2'd0 iff sof === 1'b1;\n\
+           cx: cross ca, cb { bins one = '{'{1,2}} iff sof === 1'b1; }\n\
+         endgroup\n\
+         endmodule",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let ast = format!("{:?}", result.source);
+    assert_eq!(ast.matches("iff_guard: Some").count(), 4, "{ast}");
+}
+
+/// §19.5/§19.6: the parenthesized guard is the LRM spelling and warns
+/// about nothing; `iff (g) === 1` is not parenthesized as a whole and
+/// does warn.
+#[test]
+fn covergroup_iff_guard_parenthesized_no_warning() {
+    let result = parse(
+        "module top; bit sof; bit [1:0] a;\
+         covergroup cg;\
+           ca: coverpoint a iff (sof === 1) { bins lo = {0} iff (sof === 1); }\
+           cb: coverpoint a iff (sof) === 1;\
+         endgroup \
+         endmodule",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+}
+
+/// §19.5: every coverpoint bin kind routes its guard through the same
+/// parse — transition, `wildcard`, `ignore_bins`, `illegal_bins` and
+/// `default` bins included — and cross ignore/illegal bins too.
+#[test]
+fn covergroup_iff_guard_all_bin_kinds() {
+    let result = parse(
+        "module top; bit sof; bit [1:0] a; bit [1:0] b;\
+         covergroup cg;\
+           ca: coverpoint a {\
+             bins tr = (0 => 1) iff sof === 1;\
+             wildcard bins wc = {2'b0?} iff sof === 1;\
+             ignore_bins ig = {2} iff sof === 1;\
+             illegal_bins il = {3} iff sof === 1;\
+             bins other = default iff sof === 1;\
+           }\
+           cb: coverpoint b;\
+           cx: cross ca, cb {\
+             ignore_bins xig = binsof(ca) iff sof === 1;\
+             illegal_bins xil = binsof(cb) iff sof === 1;\
+           }\
+         endgroup \
+         endmodule",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let ast = format!("{:?}", result.source);
+    assert_eq!(ast.matches("iff_guard: Some").count(), 7, "{ast}");
+}
+
+/// §19.5: a guard built from the loosest expression operators lands in
+/// the guard whole — `->` and `<->` (Table 11-2), `||`, and an `inside`
+/// set before the bins body — and the coverpoint expression survives.
+#[test]
+fn covergroup_iff_guard_low_precedence_operators() {
+    let result = parse(
+        "module top; bit sof; bit [1:0] a; bit [1:0] b;\
+         covergroup cg;\
+           ca: coverpoint a iff sof -> a == 0 { bins lo = {0}; }\
+           cb: coverpoint b iff sof <-> a == 0;\
+           cc: coverpoint a iff sof || b === 1;\
+           cd: coverpoint b iff a inside {1, 2} { bins lo = {0}; }\
+         endgroup \
+         endmodule",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let ast = format!("{:?}", result.source);
+    assert_eq!(ast.matches("iff_guard: Some").count(), 4, "{ast}");
+    assert!(ast.contains("LogImplies"), "arrow guard lost: {ast}");
+    assert!(ast.contains("LogEquiv"), "equivalence guard lost: {ast}");
+    assert!(ast.contains("LogOr"), "or guard lost: {ast}");
+    assert!(ast.contains("Inside"), "inside guard lost: {ast}");
+}
+
+/// §22.14: the file name picks the keyword set — a `.v` file is
+/// Verilog-2005, so `int` is a port name there and a type in a `.sv`
+/// file, while `uwire` (the net type 1364-2005 added) stays reserved.
+#[test]
+fn language_mode_by_extension() {
+    use crate::lexer::scanner::{LanguageMode, language_mode_for_file};
+    assert_eq!(
+        language_mode_for_file(Some("dut.v")),
+        LanguageMode::Verilog2005
+    );
+    assert_eq!(
+        language_mode_for_file(Some("dir/dut.vh")),
+        LanguageMode::Verilog2005
+    );
+    assert_eq!(
+        language_mode_for_file(Some("dut.sv")),
+        LanguageMode::SystemVerilog
+    );
+    assert_eq!(
+        language_mode_for_file(Some("dut.svh")),
+        LanguageMode::SystemVerilog
+    );
+    assert_eq!(language_mode_for_file(None), LanguageMode::SystemVerilog);
+
+    let src = "module m(input wire int, output wire o); assign o = int; endmodule";
+    let v = crate::parse_for_file(src, Some(std::path::Path::new("m.v")));
+    assert!(v.errors.is_empty(), "{:?}", v.errors);
+    let sv = crate::parse_for_file(src, Some(std::path::Path::new("m.sv")));
+    assert!(!sv.errors.is_empty(), "int port must fail as SystemVerilog");
+
+    let uwire = "module m(output wire o); uwire w; assign w = 1'b1; assign o = w; endmodule";
+    let v = crate::parse_for_file(uwire, Some(std::path::Path::new("m.v")));
+    assert!(v.errors.is_empty(), "uwire net in a .v file: {:?}", v.errors);
+}
+
+
+
+
+
+/// §22.14/§23.3.2/§23.6: after a `.`, only a word a Verilog-1364 set
+/// frees (plus the array methods `and`/`or`/`xor`) is a name. A word
+/// every set reserves is still the "expected identifier" error, so
+/// `u.end` and `.end(i)` cannot eat the enclosing construct.
+#[test]
+fn binding_name_only_legacy_keywords() {
+    for src in [
+        "module top; reg a; initial a = u.int; endmodule",
+        "module top; reg i; dut u(.int(i)); endmodule",
+        "module top; initial $display(arr.and); endmodule",
+        "module top; initial $display(arr.unique); endmodule",
+    ] {
+        let result = parse(src);
+        assert!(result.errors.is_empty(), "{src}: {:?}", result.errors);
+    }
+    for src in [
+        "module top; reg a; initial begin a = u.end; end endmodule",
+        "module top; reg i; dut u(.end(i)); endmodule",
+        "module top; reg a; initial a = u.begin; endmodule",
+        "module top; reg a; initial a = u.module; endmodule",
+    ] {
+        let result = parse(src);
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("expected identifier")),
+            "{src}: {:?}",
+            result.errors
+        );
+    }
+}
+
+/// §22.14, Table 22-2: the full partition of the lexer's keyword table
+/// against the 1364-2005 set a `.v` file is read with. Every word a
+/// later standard reserved lexes as an identifier in a `.v` file (the
+/// spot checks: `unsigned` is 1364-2001 and stays reserved; `timeunit`,
+/// `binsof`, `wildcard`, `clocking`, `package` are SystemVerilog and
+/// are freed), and every 1364-2005 keyword stays reserved there. All
+/// of them are keywords in a `.sv` file. `wreal` is the one
+/// Verilog-AMS word in the table, freed with the SystemVerilog set.
+#[test]
+fn keyword_table_partition_against_verilog_2005() {
+    use crate::lexer::{Lexer, TokenKind};
+    const FREED: &[&str] = &[
+        "accept_on", "alias", "always_comb", "always_ff", "always_latch", "assert",
+        "assume", "before", "bind", "bins", "binsof", "bit",
+        "break", "byte", "chandle", "checker", "class", "clocking",
+        "const", "constraint", "context", "continue", "cover", "covergroup",
+        "coverpoint", "cross", "dist", "do", "endchecker", "endclass",
+        "endclocking", "endgroup", "endinterface", "endpackage", "endprogram", "endproperty",
+        "endsequence", "enum", "eventually", "expect", "export", "extends",
+        "extern", "final", "first_match", "foreach", "forkjoin", "global",
+        "iff", "ignore_bins", "illegal_bins", "implements", "implies", "import",
+        "inside", "int", "interconnect", "interface", "intersect", "join_any",
+        "join_none", "let", "local", "logic", "longint", "matches",
+        "modport", "nettype", "new", "nexttime", "null", "package",
+        "packed", "priority", "program", "property", "protected", "pure",
+        "rand", "randc", "randcase", "randsequence", "ref", "reject_on",
+        "restrict", "return", "s_always", "s_eventually", "s_nexttime", "s_until",
+        "s_until_with", "sequence", "shortint", "shortreal", "soft", "solve",
+        "static", "string", "strong", "struct", "super", "sync_accept_on",
+        "sync_reject_on", "tagged", "this", "throughout", "timeprecision", "timeunit",
+        "type", "typedef", "union", "unique", "unique0", "until",
+        "until_with", "untyped", "var", "virtual", "void", "wait_order",
+        "weak", "wildcard", "with", "within", "wreal",
+    ];
+    const RESERVED: &[&str] = &[
+        "always", "and", "assign", "automatic", "begin", "buf",
+        "bufif0", "bufif1", "case", "casex", "casez", "cell",
+        "cmos", "config", "deassign", "default", "defparam", "design",
+        "disable", "edge", "else", "end", "endcase", "endconfig",
+        "endfunction", "endgenerate", "endmodule", "endprimitive", "endspecify", "endtable",
+        "endtask", "event", "for", "force", "forever", "fork",
+        "function", "generate", "genvar", "highz0", "highz1", "if",
+        "ifnone", "incdir", "include", "initial", "inout", "input",
+        "instance", "integer", "join", "large", "liblist", "library",
+        "localparam", "macromodule", "medium", "module", "nand", "negedge",
+        "nmos", "nor", "noshowcancelled", "not", "notif0", "notif1",
+        "or", "output", "parameter", "pmos", "posedge", "primitive",
+        "pull0", "pull1", "pulldown", "pullup", "pulsestyle_ondetect", "pulsestyle_onevent",
+        "rcmos", "real", "realtime", "reg", "release", "repeat",
+        "rnmos", "rpmos", "rtran", "rtranif0", "rtranif1", "scalared",
+        "showcancelled", "signed", "small", "specify", "specparam", "strong0",
+        "strong1", "supply0", "supply1", "table", "task", "time",
+        "tran", "tranif0", "tranif1", "tri", "tri0", "tri1",
+        "triand", "trior", "trireg", "unsigned", "use", "uwire",
+        "vectored", "wait", "wand", "weak0", "weak1", "while",
+        "wire", "wor", "xnor", "xor",
+    ];
+    let kind = |word: &str, file: &str| Lexer::new_for_file(word, Some(file)).tokenize()[0].kind;
+    for word in FREED {
+        assert_eq!(
+            kind(word, "dut.v"),
+            TokenKind::Identifier,
+            "{word} must be a name in a .v file"
+        );
+        assert_ne!(
+            kind(word, "dut.sv"),
+            TokenKind::Identifier,
+            "{word} must stay a keyword in a .sv file"
+        );
+    }
+    for word in RESERVED {
+        assert_ne!(
+            kind(word, "dut.v"),
+            TokenKind::Identifier,
+            "{word} must stay reserved in a .v file"
+        );
+        assert_ne!(
+            kind(word, "dut.sv"),
+            TokenKind::Identifier,
+            "{word} must stay a keyword in a .sv file"
+        );
+    }
+}
+/// §5.2 lists only ASCII white space, but a no-break space pasted from a
+/// document is invisible in an editor: it is read as white space between
+/// tokens (and ends an escaped identifier, §5.6.1), while staying exact
+/// inside a string literal. A byte-order mark at the head of the file is
+/// an encoding signature, read the same way.
+#[test]
+fn no_break_space_and_bom_are_white_space() {
+    let nbsp = parse(
+        "module m;\n\u{a0} initial begin\n\u{a0}\u{a0} $display(\"hi\");\n\u{a0} end\nendmodule\n",
+    );
+    assert!(nbsp.errors.is_empty(), "{:?}", nbsp.errors);
+    let escaped = parse("module m; logic \\foo\u{a0}; initial \\foo\u{a0}= 1; endmodule");
+    assert!(escaped.errors.is_empty(), "{:?}", escaped.errors);
+    let in_string = parse("module m; initial $display(\"a\u{a0}b\"); endmodule");
+    assert!(in_string.errors.is_empty(), "{:?}", in_string.errors);
+    // A string is a byte string (§5.9): the NBSP's two source bytes are
+    // kept as the two Latin-1 chars of the internal byte form, not
+    // collapsed to a space or one char.
+    assert!(
+        format!("{:?}", in_string.source).contains(&format!("a{}\\u{{a0}}b", '\u{c2}')),
+        "string bytes changed: {:?}",
+        in_string.source
+    );
+    let bom = parse("\u{feff}module m; endmodule");
+    assert!(bom.errors.is_empty(), "{:?}", bom.errors);
+    // A BOM before a directive is the same signature, not text.
+    let bom_directive = parse("\u{feff}`define W 8\nmodule m; logic [`W-1:0] x; endmodule");
+    assert!(bom_directive.errors.is_empty(), "{:?}", bom_directive.errors);
+    // Mid-file, a BOM is stray non-ASCII text and errors like any other.
+    let mid = parse("module m;\u{feff} endmodule");
+    assert!(!mid.errors.is_empty(), "mid-file BOM accepted");
+    // The BOM is stripped, not blanked: line-1 columns count from the
+    // first real character, so the smart quote below is in column 36,
+    // exactly where it sits without a BOM.
+    let bom_col = parse("\u{feff}module m; initial begin int x; x = \u{201c}hi\u{201d}; end endmodule");
+    assert!(!bom_col.errors.is_empty(), "smart quotes accepted");
+    let rendered = crate::diagnostics::render_diagnostic(
+        &bom_col.errors[0],
+        &bom_col.source_text,
+        bom_col.line_map.as_ref(),
+        "top.sv",
+    );
+    assert!(rendered.contains(":1:36:"), "{rendered}");
+}
+
+/// An unclosed block comment is comment text to end of input, even when
+/// it ends inside the bytes of a multi-byte character (`/* é`): neither
+/// the preprocessor's comment blanking nor the lexer may resume scanning
+/// one byte short of the end and slice the source mid-character.
+#[test]
+fn unclosed_block_comment_ending_in_utf8_does_not_panic() {
+    for src in [
+        "module m; endmodule\n/* \u{e9}",
+        "module m; /* \u{e9}",
+        "/* \u{201c}",
+        "module m; endmodule /*",
+        "module m; endmodule /*\n",
+    ] {
+        let result = parse(src);
+        let _ = crate::lexer::Lexer::new(src).tokenize();
+        for diag in &result.errors {
+            let rendered = crate::diagnostics::render_diagnostic(
+                diag,
+                &result.source_text,
+                result.line_map.as_ref(),
+                "top.sv",
+            );
+            assert!(rendered.contains("error:"), "{src:?}: {rendered}");
+        }
+    }
+}
+
+/// Stray non-ASCII text in code (smart quotes pasted from a document) is
+/// a clean parse error pointing at the character — one Unknown token per
+/// character, and diagnostic rendering that never panics on a char
+/// boundary, even for a synthetic span landing inside a character.
+#[test]
+fn stray_non_ascii_is_a_clean_parse_error() {
+    let result = parse("module m; initial begin int x; x = \u{201c}hi\u{201d}; end endmodule");
+    assert!(!result.errors.is_empty(), "smart quotes accepted");
+    for diag in &result.errors {
+        let mapped = crate::diagnostics::render_diagnostic(
+            diag,
+            &result.source_text,
+            result.line_map.as_ref(),
+            "top.sv",
+        );
+        assert!(mapped.contains("error:"), "{mapped}");
+        let plain =
+            crate::diagnostics::render_diagnostic(diag, &result.source_text, None, "top.sv");
+        assert!(plain.contains("error:"), "{plain}");
+    }
+    // A span starting and ending inside multi-byte characters renders at
+    // those characters (floored start, ceiled end), in both locate paths.
+    let text = "ab \u{201c}cd\u{201d} ef\n";
+    let open = text.find('\u{201c}').unwrap();
+    let close = text.find('\u{201d}').unwrap();
+    let span = crate::ast::Span::from_usize(open + 1, close + 2);
+    let loc = crate::diagnostics::locate(text, None, "top.sv", span);
+    assert_eq!((loc.line, loc.col, loc.len), (1, 4, 4), "{loc:?}");
+    let rendered = crate::diagnostics::render(
+        "error",
+        "probe",
+        &crate::diagnostics::locate(text, result.line_map.as_ref(), "top.sv", span),
+    );
+    assert!(rendered.contains("error: probe"), "{rendered}");
 }

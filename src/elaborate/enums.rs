@@ -129,6 +129,40 @@ pub fn wide_enum_value_map(
     map
 }
 
+/// The enums `dt` declares in the scope around it: `dt` itself, or those of a
+/// struct's or union's members (§6.19).
+pub(super) fn enums_of_type<'a>(dt: &'a DataType, out: &mut Vec<&'a DataType>) {
+    match dt {
+        DataType::Enum(_) => out.push(dt),
+        DataType::Struct(su) => {
+            for m in &su.members {
+                enums_of_type(&m.data_type, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The anonymous enums that the ports, nets and variables of `items` declare
+/// in the module's own scope. A generate region adds no scope (§27.3); a
+/// generate block's enums belong to the block.
+pub(super) fn module_scope_anonymous_enums(items: &[ModuleItem]) -> Vec<&DataType> {
+    fn walk<'a>(items: &'a [ModuleItem], out: &mut Vec<&'a DataType>) {
+        for item in items {
+            match item {
+                ModuleItem::DataDeclaration(d) => enums_of_type(&d.data_type, out),
+                ModuleItem::NetDeclaration(d) => enums_of_type(&d.data_type, out),
+                ModuleItem::PortDeclaration(d) => enums_of_type(&d.data_type, out),
+                ModuleItem::GenerateRegion(g) => walk(&g.items, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(items, &mut out);
+    out
+}
+
 /// Compute an anonymous enum's members in declaration order (which is the LRM
 /// §6.19.6 iteration order for first/last/next/prev/num). Mirrors the value
 /// expansion in `register_anonymous_enum_members`.
@@ -181,38 +215,112 @@ pub fn enum_members_values(
     out
 }
 
-pub fn register_anonymous_enum_members(dt: &DataType, elab: &mut ElaboratedModule) {
-    // §6.19: an enum declared INSIDE a struct member's type installs its
-    // members in the scope enclosing the STRUCT — `struct packed { enum
-    // integer { A } e; } s;` makes `A` visible in the module. Recurse.
-    if let DataType::Struct(su) = dt {
-        for m in &su.members {
-            register_anonymous_enum_members(&m.data_type, elab);
+/// §6.19.2: the concrete names one enum member declares, expanding a
+/// name-sequence range (`A[3]` declares `A0`, `A1`, `A2`; `A[2:4]`
+/// declares `A2`..`A4`). Name collectors that inserted the raw `A`
+/// rejected every legal `A1` reference as undeclared.
+pub(super) fn enum_member_expanded_names(
+    member: &crate::ast::types::EnumMember,
+    params: &HashMap<String, Value>,
+) -> Vec<String> {
+    expand_enum_member(member, 0, params)
+        .0
+        .into_iter()
+        .map(|(nm, _)| nm)
+        .collect()
+}
+
+/// Overlay the enclosing constants with value-parameter defaults in declaration
+/// order. A parameter with no default stays unbound, as in `class_const_scope`.
+pub(crate) fn param_scope<'a>(
+    decls: impl IntoIterator<Item = &'a ParameterDeclaration>,
+    base: &HashMap<String, Value>,
+) -> HashMap<String, Value> {
+    let mut scope = base.clone();
+    for p in decls {
+        if let ParameterKind::Data { assignments, .. } = &p.kind {
+            for a in assignments {
+                if let Some(init) = &a.init {
+                    let v = eval_const_expr_val(init, &scope);
+                    if v.has_xz() && scope.get(&a.name.name).is_some_and(|old| !old.has_xz()) {
+                        continue;
+                    }
+                    scope.insert(a.name.name.clone(), v);
+                }
+            }
         }
-        return;
     }
-    if let DataType::Enum(et) = dt {
-        let enum_signed = is_type_signed_resolved(dt, &elab.typedef_types);
-        let base_width = et
-            .base_type
-            .as_ref()
-            .map(|bt| resolve_type_width(bt, Some(&elab.parameters), Some(&elab.typedefs)))
-            .unwrap_or(32);
-        for (nm, _val, v) in enum_members_values(et, base_width, enum_signed, &elab.parameters) {
-            elab.parameters
-                .entry(nm.clone())
-                .or_insert_with(|| v.clone());
-            elab.signals.entry(nm.clone()).or_insert_with(|| Signal {
-                is_const: false,
-                name: nm.clone().into(),
-                width: base_width,
-                is_signed: enum_signed,
-                is_real: false,
-                direction: None,
-                value: v.into(),
-                type_name: None,
-            });
+    scope
+}
+
+pub fn register_anonymous_enum_members(dt: &DataType, elab: &mut ElaboratedModule) {
+    let entries = anon_enum_entries(dt, &elab.parameters, elab);
+    insert_anon_enum_entries(entries, elab);
+}
+
+/// [`register_anonymous_enum_members`] evaluated against an explicit
+/// constant scope. A class property/parameter enum may size its base or
+/// seed a member from the class's own `#(...)` parameters and body
+/// `localparam`s (`enum logic [W-1:0] {LOW = K, HIGH}` in
+/// `class cfg #(int W = 8); localparam int K = 5;`): evaluating against
+/// only the design-wide table collapsed `W` to 1 bit and `K` to 0, so
+/// `HIGH` silently read 1 instead of 6 (§6.19, §8.23).
+pub fn register_anonymous_enum_members_with_params(
+    dt: &DataType,
+    params: &HashMap<String, Value>,
+    elab: &mut ElaboratedModule,
+) {
+    let entries = anon_enum_entries(dt, params, elab);
+    insert_anon_enum_entries(entries, elab);
+}
+
+/// `(name, value, base_width, signed)` for every member of an anonymous
+/// enum in `dt`, recursing into struct members (§6.19: an enum declared
+/// INSIDE a struct member's type installs its members in the scope
+/// enclosing the STRUCT).
+fn anon_enum_entries(
+    dt: &DataType,
+    params: &HashMap<String, Value>,
+    elab: &ElaboratedModule,
+) -> Vec<(String, Value, u32, bool)> {
+    let mut out = Vec::new();
+    match dt {
+        DataType::Struct(su) => {
+            for m in &su.members {
+                out.extend(anon_enum_entries(&m.data_type, params, elab));
+            }
         }
+        DataType::Enum(et) => {
+            let enum_signed = is_type_signed_resolved(dt, &elab.typedef_types);
+            let base_width = et
+                .base_type
+                .as_ref()
+                .map(|bt| resolve_type_width(bt, Some(params), Some(&elab.typedefs)))
+                .unwrap_or(32);
+            for (nm, _val, v) in enum_members_values(et, base_width, enum_signed, params) {
+                out.push((nm, v, base_width, enum_signed));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn insert_anon_enum_entries(entries: Vec<(String, Value, u32, bool)>, elab: &mut ElaboratedModule) {
+    for (nm, v, base_width, enum_signed) in entries {
+        elab.parameters
+            .entry(nm.clone())
+            .or_insert_with(|| v.clone());
+        elab.signals.entry(nm.clone()).or_insert_with(|| Signal {
+            is_const: false,
+            name: nm.clone().into(),
+            width: base_width,
+            is_signed: enum_signed,
+            is_real: false,
+            direction: None,
+            value: v.into(),
+            type_name: None,
+        });
     }
 }
 
@@ -229,9 +337,13 @@ pub fn register_anonymous_enum_members(dt: &DataType, elab: &mut ElaboratedModul
 ///    Without it the phase-DAG successor writeback was silently lost and every
 ///    such test stalled at t=0.
 pub fn register_class_enum_members(c: &ClassDeclaration, elab: &mut ElaboratedModule) {
+    // Property and parameter enums use the class-qualified registrations in
+    // register_class_scoped_typedef_aliases. Putting their members in the
+    // design-wide bare table would hide unrelated module declarations.
+    let scope = class_const_scope(c, Some(&elab.parameters));
     for item in &c.items {
         if let ClassItem::Typedef(td) = item {
-            register_anonymous_enum_members(&td.data_type, elab);
+            register_anonymous_enum_members_with_params(&td.data_type, &scope, elab);
             // A class-local typedef must not STOMP an existing package/$unit
             // type of the same name in the global bare table: classes are
             // registered during the design-wide hoist, whose HashMap order is

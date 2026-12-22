@@ -345,7 +345,7 @@ fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
         return Some(width);
     }
     match &e.kind {
-        EK::Ident(h) => {
+        EK::Ident(bx_ident) => { let h = &**bx_ident;
             if h.path.iter().any(|s| !s.selects.is_empty()) {
                 return None;
             }
@@ -360,17 +360,15 @@ fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
                 .copied()
                 .or_else(|| params.get(&name).map(|v| v.width))
         }
-        EK::RangeSelect {
-            expr: base,
-            left,
-            right,
-            kind: crate::ast::expr::RangeKind::Constant,
-        } => {
-            let l = const_eval_i64_with_params(left, Some(params))?;
-            let r = const_eval_i64_with_params(right, Some(params))?;
+        EK::RangeSelect(rs) if matches!(
+            &**rs,
+            crate::ast::expr::RangeSelectData { kind: crate::ast::expr::RangeKind::Constant, .. }
+        ) => {
+            let l = const_eval_i64_with_params(&rs.left, Some(params))?;
+            let r = const_eval_i64_with_params(&rs.right, Some(params))?;
             // §7.4.3: a part-select of a packed array selects ELEMENTS of
             // its outermost dimension.
-            let elem = match cx.packed_view(base) {
+            let elem = match cx.packed_view(&rs.expr) {
                 Some((dims, width)) if !dims.is_empty() => {
                     width / (dims[0].0.abs_diff(dims[0].1) + 1) as u32
                 }
@@ -391,7 +389,7 @@ fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
             }
             Some(1)
         }
-        EK::MemberAccess { .. } => {
+        EK::MemberAccess(_bx_member_access) => {
             if let Some(flat) = scope_indexed_flat_name_params(&e, params) {
                 if let Some(w) = widths.get(&flat) {
                     return Some(*w);
@@ -399,7 +397,8 @@ fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
             }
             None
         }
-        EK::Number(crate::ast::expr::NumberLiteral::Integer { size: Some(s), .. }) => Some(*s),
+        EK::Number(bx_number)
+            if matches!(&**bx_number, crate::ast::expr::NumberLiteral::Integer { size: Some(_), .. })  => { let crate::ast::expr::NumberLiteral::Integer {  size: Some(s), ..  } = &**bx_number else { unreachable!() }; Some(*s) },
         EK::Concatenation(parts) => {
             let mut sum = 0u32;
             for p in parts {
@@ -407,7 +406,7 @@ fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
             }
             Some(sum)
         }
-        EK::Number(n @ crate::ast::expr::NumberLiteral::Integer { size: None, .. }) => {
+        EK::Number(bx_number1) if matches!(&**bx_number1, crate::ast::expr::NumberLiteral::Integer { size: None, .. })  => { let n = &**bx_number1; let crate::ast::expr::NumberLiteral::Integer { size: None, .. } = &**bx_number1 else { unreachable!() };
             Some(number_literal_width(n))
         }
         EK::Unary { op, operand } => {
@@ -468,7 +467,7 @@ fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
             ai_conn_expr_width(then_expr, cx)?
                 .max(ai_conn_expr_width(else_expr, cx)?),
         ),
-        EK::Replication { count, exprs } => {
+        EK::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
             let count = u32::try_from(const_eval_i64_with_params(count, Some(params))?).ok()?;
             let width = exprs.iter().try_fold(0u32, |sum, e| {
                 sum.checked_add(ai_conn_expr_width(e, cx)?)
@@ -576,9 +575,10 @@ pub(super) fn pattern_actual_elements(
         return None;
     };
     if let [AssignmentPatternItem::Ordered(e)] = items.as_slice() {
-        let ExprKind::Replication { count: n, exprs } = &e.kind else {
+        let ExprKind::Replication(bx_replication1) = &e.kind else {
             return None;
         };
+        let (n, exprs) = (&bx_replication1.count, &bx_replication1.exprs);
         let n = usize::try_from(const_eval_i64_with_params(n, Some(params))?).ok()?;
         return (n.checked_mul(exprs.len()) == Some(count))
             .then(|| (0..n).flat_map(|_| exprs.iter().cloned()).collect());
@@ -644,21 +644,16 @@ pub(super) fn unpacked_connection_elements(
     fn split(e: &Expression) -> Option<(String, Vec<Sel>)> {
         match &e.kind {
             ExprKind::Paren(inner) => split(inner),
-            ExprKind::Ident(h) if h.path.len() == 1 => Some((
+            ExprKind::Ident(bx_ident1) if (&**bx_ident1).path.len() == 1 => { let h = &**bx_ident1; Some((
                 h.path[0].name.name.clone(),
                 h.path[0].selects.iter().cloned().map(Sel::One).collect(),
-            )),
+            )) },
             ExprKind::Index { expr, index } => {
                 let (name, mut sels) = split(expr)?;
                 sels.push(Sel::One((**index).clone()));
                 Some((name, sels))
             }
-            ExprKind::RangeSelect {
-                expr,
-                kind,
-                left,
-                right,
-            } => {
+            ExprKind::RangeSelect(bx_range_select) => {let (expr, kind, left, right) = (&bx_range_select.expr, &bx_range_select.kind, &bx_range_select.left, &bx_range_select.right);
                 let (name, mut sels) = split(expr)?;
                 sels.push(Sel::Range(*kind, (**left).clone(), (**right).clone()));
                 Some((name, sels))
@@ -825,24 +820,24 @@ fn ai_num_expr(n: i64, span: crate::ast::Span) -> Expression {
         // §5.7.1: a minus sign is not part of an unsigned decimal token.
         // Encode the signed value explicitly, including i64::MIN.
         return Expression::new(
-            ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+            ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                 size: Some(64),
                 signed: true,
                 base: crate::ast::expr::NumberBase::Hex,
                 value: format!("{:x}", n as u64),
                 cached_val: crate::ast::cache::LiteralCache::new(None),
-            }),
+            })),
             span,
         );
     }
     Expression::new(
-        ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
             size: None,
             signed: false,
             base: crate::ast::expr::NumberBase::Decimal,
             value: n.to_string(),
             cached_val: crate::ast::cache::LiteralCache::new(None),
-        }),
+        })),
         span,
     )
 }
@@ -889,16 +884,15 @@ fn ai_slice_expr(expr: &Expression, offset: u32, width: u32, cx: AiCtx<'_>) -> E
             return ai_packed_bits(expr, &dims, total, offset, width);
         }
     }
-    if let ExprKind::RangeSelect {
-        expr: inner,
-        left,
-        right,
-        kind: crate::ast::expr::RangeKind::Constant,
-    } = &expr.kind
-        && let Some((dims, total)) = cx.packed_view(inner).filter(|(d, _)| !d.is_empty())
+    if let ExprKind::RangeSelect(rs) = &expr.kind
+        && matches!(
+            &**rs,
+            crate::ast::expr::RangeSelectData { kind: crate::ast::expr::RangeKind::Constant, .. }
+        )
+        && let Some((dims, total)) = cx.packed_view(&rs.expr).filter(|(d, _)| !d.is_empty())
         && let (Some(left), Some(right)) = (
-            const_eval_i64_with_params(left, Some(params)),
-            const_eval_i64_with_params(right, Some(params)),
+            const_eval_i64_with_params(&rs.left, Some(params)),
+            const_eval_i64_with_params(&rs.right, Some(params)),
         )
     {
         let (l, r) = dims[0];
@@ -906,24 +900,23 @@ fn ai_slice_expr(expr: &Expression, offset: u32, width: u32, cx: AiCtx<'_>) -> E
         let pos = |i: i64| if l >= r { i - r } else { r - i };
         let low = pos(left).min(pos(right));
         if low >= 0 {
-            return ai_packed_bits(inner, &dims, total, low as u32 * elem + offset, width);
+            return ai_packed_bits(&rs.expr, &dims, total, low as u32 * elem + offset, width);
         }
     }
     let mut base = expr;
     let mut low = offset as i64;
     let mut high = low + width as i64 - 1;
-    if let ExprKind::RangeSelect {
-        expr: inner,
-        left,
-        right,
-        kind: crate::ast::expr::RangeKind::Constant,
-    } = &expr.kind
+    if let ExprKind::RangeSelect(rs) = &expr.kind
+        && matches!(
+            &**rs,
+            crate::ast::expr::RangeSelectData { kind: crate::ast::expr::RangeKind::Constant, .. }
+        )
     {
         if let (Some(left), Some(right)) = (
-            const_eval_i64_with_params(left, Some(params)),
-            const_eval_i64_with_params(right, Some(params)),
+            const_eval_i64_with_params(&rs.left, Some(params)),
+            const_eval_i64_with_params(&rs.right, Some(params)),
         ) {
-            base = inner;
+            base = &rs.expr;
             let direction = if left >= right { 1 } else { -1 };
             low = right + direction * offset as i64;
             high = low + direction * (width as i64 - 1);
@@ -935,12 +928,12 @@ fn ai_slice_expr(expr: &Expression, offset: u32, width: u32, cx: AiCtx<'_>) -> E
             index: Box::new(ai_num_expr(low, expr.span)),
         }
     } else {
-        ExprKind::RangeSelect {
+        ExprKind::RangeSelect(Box::new(RangeSelectData {
             expr: Box::new(base.clone()),
             kind: crate::ast::expr::RangeKind::Constant,
             left: Box::new(ai_num_expr(high, expr.span)),
             right: Box::new(ai_num_expr(low, expr.span)),
-        }
+        }))
     };
     Expression::new(kind, expr.span)
 }
@@ -968,12 +961,12 @@ fn ai_packed_bits(
                 index: Box::new(ai_num_expr(lo, span)),
             }
         } else {
-            ExprKind::RangeSelect {
+            ExprKind::RangeSelect(Box::new(RangeSelectData {
                 expr: Box::new(base.clone()),
                 kind: crate::ast::expr::RangeKind::Constant,
                 left: Box::new(ai_num_expr(hi, span)),
                 right: Box::new(ai_num_expr(lo, span)),
-            }
+            }))
         };
         Expression::new(kind, span)
     };
@@ -1046,7 +1039,7 @@ fn ai_slice_conn(
     // dimension than the formal, consume that leading dimension across the
     // instances. Example: a formal `A[0:2]`, actual `bus[0:3][0:2]`, and four
     // instances bind instance k to `bus[k]`.
-    if let (Some(formal), ExprKind::Ident(h)) = (port_shape, &expr.kind) {
+    if let (Some(formal), ExprKind::Ident(bx_ident2)) = (port_shape, &expr.kind) { let h = &**bx_ident2;
         if h.path.len() == 1 && h.path[0].selects.is_empty() {
             let actual_name = &h.path[0].name.name;
             if let Some(actual) = unpacked_shapes.get(actual_name) {
@@ -1224,7 +1217,12 @@ pub(super) fn ai_packed_full_dims(
     types: &HashMap<String, DataType>,
 ) -> Option<Vec<(i64, i64)>> {
     packed_full_dims_of(dt, params)
-        .or_else(|| packed_full_dims_chained(dt, params, types))
+        // Unlike `packed_full_dims_chained`, with a lone dimension that is not
+        // `[N:0]`: `typedef logic [0:3] row_t;` counts its bits from the left.
+        .or_else(|| {
+            decl_shapes::packed_vector_dims_chained(dt, params, types)
+                .filter(|dims| !port_elision::normalized_packed_shape(Some(dims)).is_empty())
+        })
         .or_else(|| packed_struct_array_info(dt, params, types).map(|(dims, _)| dims))
 }
 
@@ -1420,8 +1418,8 @@ pub(super) fn ai_scan_signal_widths(
 }
 
 /// §7.4: the packed dimensions (outermost first) and packed width of each
-/// signal and port `items` declare whose type spells its packed dimensions;
-/// for an unpacked array, those of its element.
+/// signal and port `items` declare; for an unpacked array, those of its
+/// element. The dimensions are empty for a plain `[N:0]` vector.
 pub(super) fn ai_scan_packed_shapes(
     items: &[ModuleItem],
     params: &HashMap<String, Value>,
@@ -1432,9 +1430,7 @@ pub(super) fn ai_scan_packed_shapes(
     let mut note = |dt: &DataType, names: &mut dyn Iterator<Item = &Identifier>| {
         // §7.4: a typedef-based packed shape (`slab_t s;`,
         // `goop_t [0:3][0:3] a;`) only resolves through the typedef chain.
-        let Some(dims) = ai_packed_full_dims(dt, params, &types) else {
-            return;
-        };
+        let dims = ai_packed_full_dims(dt, params, &types).unwrap_or_default();
         let width = resolve_type_width(dt, Some(params), Some(typedefs)).max(1);
         for name in names {
             shapes.insert(name.name.clone(), (dims.clone(), width));
@@ -1525,7 +1521,7 @@ pub(super) fn iface_conn_path(
 ) -> Option<String> {
     fn walk(e: &Expression, params: &HashMap<String, Value>) -> Option<String> {
         match &e.kind {
-            ExprKind::Ident(hier) => {
+            ExprKind::Ident(bx_ident3) => { let hier = &**bx_ident3;
                 let mut out = String::new();
                 for (i, seg) in hier.path.iter().enumerate() {
                     if i > 0 {
@@ -1539,15 +1535,13 @@ pub(super) fn iface_conn_path(
                 }
                 Some(out)
             }
-            ExprKind::RangeSelect {
-                expr: base,
-                kind: RangeKind::Constant,
-                left,
-                right,
-            } => {
-                let b = walk(base, params)?;
-                let l = const_eval_i64_with_params(left, Some(params))?;
-                let r = const_eval_i64_with_params(right, Some(params))?;
+            ExprKind::RangeSelect(rs) if matches!(
+                &**rs,
+                RangeSelectData { kind: RangeKind::Constant, .. }
+            ) => {
+                let b = walk(&rs.expr, params)?;
+                let l = const_eval_i64_with_params(&rs.left, Some(params))?;
+                let r = const_eval_i64_with_params(&rs.right, Some(params))?;
                 Some(format!("{}[{}:{}]", b, l, r))
             }
             ExprKind::Index { expr: base, index } => {
@@ -1557,7 +1551,7 @@ pub(super) fn iface_conn_path(
             }
             // `r[0].snk` can also arrive as a MemberAccess over the index
             // rather than as one Ident whose segment carries the select.
-            ExprKind::MemberAccess { expr: base, member } => {
+            ExprKind::MemberAccess(bx_member_access1) => {let (base, member) = (&bx_member_access1.expr, &bx_member_access1.member);
                 let b = walk(base, params)?;
                 Some(format!("{}.{}", b, member.name))
             }

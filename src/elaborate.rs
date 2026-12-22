@@ -54,6 +54,7 @@ mod body_checks;
 mod class_checks;
 mod class_constraints;
 mod class_links;
+mod extern_bodies;
 mod class_spec_names;
 mod class_typedefs;
 mod classes;
@@ -74,6 +75,7 @@ pub(crate) use driver_conflicts::validate_inlined_procedural_drivers;
 mod enums;
 mod expr_rewrite;
 mod expr_typing;
+mod forced_ports;
 mod fork_checks;
 pub use fork_checks::validate_class_fork_rules;
 mod gates;
@@ -119,10 +121,11 @@ mod walkers;
 pub use aggregates::*;
 pub use array_assigns::*;
 use bind_inline::*;
-use body_checks::*;
+pub use body_checks::*;
 use class_checks::*;
 use class_constraints::*;
 pub use class_links::*;
+pub(crate) use extern_bodies::*;
 pub use class_spec_names::*;
 pub use class_typedefs::*;
 pub use classes::*;
@@ -1323,9 +1326,9 @@ impl ContinuousAssignment {
     #[inline]
     pub fn plain_ident_name(expr: &Expression) -> Option<&str> {
         match &expr.kind {
-            ExprKind::Ident(h)
-                if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
-            {
+            ExprKind::Ident(bx_ident)
+                if (&**bx_ident).root.is_none() && (&**bx_ident).path.len() == 1 && (&**bx_ident).path[0].selects.is_empty() =>
+            { let h = &**bx_ident;
                 Some(h.path[0].name.name.as_str())
             }
             _ => None,
@@ -1701,6 +1704,23 @@ fn top_origin_scope() -> std::sync::Arc<str> {
     TOP.with(std::sync::Arc::clone)
 }
 
+/// IEEE 1800-2017 §29 User-Defined Primitive definition, shared by every
+/// flattened instance of the same primitive name. Holding the truth table here
+/// once (instead of cloning it into each `UdpInstance`) avoids the ~2M `Vec`s
+/// a cell-fabric netlist would otherwise waste on identical row lists.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UdpDef {
+    /// Primitive (UDP) name, the dedup key.
+    pub name: String,
+    /// `reg out;` ⇒ sequential UDP.
+    pub is_sequential: bool,
+    /// §29.6 initial start state ('0'/'1'/'x'); default 'x'.
+    pub init: Option<char>,
+    /// Truth table, shared by every instance with this `def_id`.
+    pub rows: Vec<crate::ast::decl::UdpTableRow>,
+    pub span: crate::ast::Span,
+}
+
 /// IEEE 1800-2017 §29 User-Defined Primitive instance, flattened during
 /// elaboration. Terminal expressions are already rewritten into parent scope,
 /// so the simulator resolves them to signal IDs the same way it resolves a
@@ -1709,20 +1729,15 @@ fn top_origin_scope() -> std::sync::Arc<str> {
 pub struct UdpInstance {
     /// §29: explicit strength of this output driver.
     pub strength: Option<crate::ast::decl::PrimitiveStrength>,
-    /// Primitive (UDP) name, for diagnostics.
-    pub udp_name: String,
+    /// Index into `ElaboratedModule::udp_defs` — the shared truth table and
+    /// sequential/initial flags for this primitive.
+    pub def_id: u32,
     /// Full instance path (e.g. `top.u_dff`), for diagnostics.
     pub inst_path: String,
     /// Output terminal net (the single UDP output).
     pub output: Expression,
     /// Input terminal nets, declaration order.
     pub inputs: Vec<Expression>,
-    /// `reg out;` ⇒ sequential UDP.
-    pub is_sequential: bool,
-    /// §29.6 initial start state ('0'/'1'/'x'); default 'x'.
-    pub init: Option<char>,
-    /// Truth table.
-    pub rows: Vec<crate::ast::decl::UdpTableRow>,
     /// Instance delay in simulation ticks (0 = none): the rise delay, and
     /// every delay when `delay_fall` is None.
     #[serde(default)]
@@ -2143,12 +2158,12 @@ fn callable_body_names_scopes(items: &[Statement]) -> bool {
         if !hit {
             for_each_stmt_expr(s, &mut |e| {
                 for_each_sub_expr(e, &mut |x| match &x.kind {
-                    ExprKind::Ident(h)
-                        if h.path.len() >= 2 || h.root.is_some() || h.bound.is_upward() =>
-                    {
+                    ExprKind::Ident(bx_ident1)
+                        if (&**bx_ident1).path.len() >= 2 || (&**bx_ident1).root.is_some() || (&**bx_ident1).bound.is_upward() =>
+                    { let _h = &**bx_ident1;
                         hit = true
                     }
-                    ExprKind::MemberAccess { .. } => hit = true,
+                    ExprKind::MemberAccess(_bx_member_access) => { hit = true },
                     _ => {}
                 })
             });
@@ -2598,6 +2613,14 @@ pub struct ElaboratedClass {
     /// `Simulator::respec_packed_width`.
     #[serde(default)]
     pub property_types: HashMap<String, DataType>,
+    /// Declared type of each value parameter / body `parameter` /
+    /// `localparam`, keyed by name. `property_types` carries header
+    /// parameters but not body ones, so the members of an anonymous enum
+    /// declared as a body parameter's type (`localparam enum {LA, LB} LP`)
+    /// — class-scope constants (§6.19, §8.23) — had no type left for the
+    /// runtime to resolve them from.
+    #[serde(default)]
+    pub param_types: HashMap<String, DataType>,
     /// ALL arguments in the `extends Base#(arg1, arg2, ...)` clause as textual
     /// fragments, preserving order (both type and value params). Used to
     /// resolve ancestor type/value parameters: when a method of
@@ -2960,6 +2983,9 @@ pub struct ElaboratedModule {
     /// §29 User-Defined Primitive instances (flattened).
     #[serde(default)]
     pub udp_instances: Vec<UdpInstance>,
+    /// §29 deduplicated UDP definitions, indexed by `UdpInstance::def_id`.
+    #[serde(default)]
+    pub udp_defs: Vec<UdpDef>,
     pub always_blocks: Vec<AlwaysBlock>,
     pub initial_blocks: Vec<InitialBlock>,
     /// `final` blocks — LRM §9.2.3. Identical AST shape to `initial`, but
@@ -3498,6 +3524,11 @@ pub struct ElaboratedModule {
     /// are folded, so nothing downstream (and no cached artifact) sees it.
     #[serde(skip)]
     pub net_delays: HashMap<String, (u64, Option<u64>, Option<u64>, Option<DelayExpressions>)>,
+    /// §28.16.2: the charge decay time, in ticks, of each trireg that has
+    /// one: the third delay of its declaration. Taken from `net_delays` by
+    /// `apply_net_delays` and consumed by `resolve_multi_driver_nets`.
+    #[serde(skip)]
+    pub charge_decays: HashMap<String, u64>,
     /// §6.20.6: names of `const` variables that carry a declaration-time
     /// initializer (lowered to a synthetic initial assignment). The const's
     /// single legal write is that initializer, so the const-write validator
@@ -3855,6 +3886,7 @@ impl ElaboratedModule {
             tran_switches: Vec::new(),
             pending_switch_implicit_nets: Vec::new(),
             udp_instances: Vec::new(),
+            udp_defs: Vec::new(),
             always_blocks: Vec::new(),
             initial_blocks: Vec::new(),
             final_blocks: Vec::new(),
@@ -3974,6 +4006,7 @@ impl ElaboratedModule {
             forkjoin_tasks: HashSet::default(),
             tri_select_pulls: HashSet::default(),
             net_delays: HashMap::default(),
+            charge_decays: HashMap::default(),
             const_decl_inits: HashSet::default(),
             forward_typedef_names: HashSet::default(),
             forward_class_names: HashSet::default(),
@@ -4460,7 +4493,7 @@ fn is_clock_passthrough_cell(def: &Definition) -> bool {
     // Every other driven net must be internal: an assignment to a port, or
     // to a part of `clk_out`, is observable outside the cell.
     let internal = |e: &Expression| match &e.kind {
-        ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
+        ExprKind::Ident(bx_ident2) if (&**bx_ident2).root.is_none() && (&**bx_ident2).path.len() == 1 => { let h = &**bx_ident2;
             !dirs.contains_key(h.path[0].name.name.as_str())
         }
         _ => false,
@@ -4630,6 +4663,8 @@ struct InlineCache {
     /// IEEE 1801 §6.41: the UPF isolation boundary must retain distinct
     /// storage on either side of the port connection.
     isolated_ports: HashSet<String>,
+    /// §10.6.2, §23.3.3: the ports a `force` or `release` may name.
+    forced_ports: forced_ports::ForcedPorts,
     /// Portless compilation-unit binds keyed by target definition (§23.11).
     unit_module_binds: HashMap<String, Vec<crate::ast::decl::BindDirective>>,
     /// Prepared bodies (`prepare_module_items`).

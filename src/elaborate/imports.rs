@@ -169,10 +169,11 @@ pub(super) fn collect_local_scope_names(items: &[ModuleItem]) -> std::collection
                     }
                 }
             }
-            ModuleItem::FunctionDeclaration(fd) => {
+            // §8.24: an out-of-block body (`function C::f`) declares no name here.
+            ModuleItem::FunctionDeclaration(fd) if fd.name.scopes.is_empty() => {
                 out.insert(fd.name.name.name.clone());
             }
-            ModuleItem::TaskDeclaration(td) => {
+            ModuleItem::TaskDeclaration(td) if td.name.scopes.is_empty() => {
                 out.insert(td.name.name.name.clone());
             }
             ModuleItem::ClassDeclaration(cd) => {
@@ -478,7 +479,7 @@ pub(super) fn package_referenced_names(
 ) -> crate::hasher::HashSet<String> {
     fn walk_expr(e: &Expression, out: &mut crate::hasher::HashSet<String>) {
         match &e.kind {
-            ExprKind::Ident(h) => {
+            ExprKind::Ident(bx_ident) => { let h = &**bx_ident;
                 for seg in &h.path {
                     out.insert(seg.name.name.clone());
                     for sel in &seg.selects {
@@ -506,19 +507,19 @@ pub(super) fn package_referenced_names(
                     walk_expr(p, out);
                 }
             }
-            ExprKind::Replication { count, exprs } => {
+            ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
                 walk_expr(count, out);
                 for p in exprs {
                     walk_expr(p, out);
                 }
             }
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(bx_call) => {let (func, args) = (&bx_call.func, &bx_call.args);
                 walk_expr(func, out);
                 for a in args {
                     walk_expr(a, out);
                 }
             }
-            ExprKind::SystemCall { args, .. } => {
+            ExprKind::SystemCall(bx_system_call) => {let args = &bx_system_call.args;
                 for a in args {
                     walk_expr(a, out);
                 }
@@ -527,7 +528,7 @@ pub(super) fn package_referenced_names(
                 walk_expr(expr, out);
                 walk_expr(index, out);
             }
-            ExprKind::MemberAccess { expr, .. } => walk_expr(expr, out),
+            ExprKind::MemberAccess(bx_member_access) => { let expr = &bx_member_access.expr; walk_expr(expr, out) },
             _ => {}
         }
     }

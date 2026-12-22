@@ -5,18 +5,18 @@ use super::*;
 /// width. Used as the implicit weak driver of a tri0/tri1 net (§6.6.3).
 pub(super) fn make_fill_expr(one: bool, span: Span) -> Expression {
     Expression::new(
-        ExprKind::Number(crate::ast::expr::NumberLiteral::UnbasedUnsized(if one {
+        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::UnbasedUnsized(if one {
             '1'
         } else {
             '0'
-        })),
+        }))),
         span,
     )
 }
 
 pub(super) fn make_z_expr(span: Span) -> Expression {
     Expression::new(
-        ExprKind::Number(crate::ast::expr::NumberLiteral::UnbasedUnsized('z')),
+        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::UnbasedUnsized('z'))),
         span,
     )
 }
@@ -48,7 +48,7 @@ pub(super) fn gate_inst_to_assign_pairs(gi: &GateInstantiation) -> Vec<(Expressi
                         '0'
                     };
                     let lit = Expression::new(
-                        ExprKind::Number(crate::ast::expr::NumberLiteral::UnbasedUnsized(v)),
+                        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::UnbasedUnsized(v))),
                         net.span,
                     );
                     // §28.4: pullup/pulldown are WEAK (pull strength). Tag the
@@ -355,14 +355,14 @@ pub(super) fn rewrite_module_item_subst(
 /// (`top.inst.net`), so fold both shapes.
 pub(super) fn ident_flat_name(e: &Expression) -> Option<String> {
     match &e.kind {
-        ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => Some(
+        ExprKind::Ident(bx_ident) if (&**bx_ident).path.iter().all(|s| s.selects.is_empty()) => { let h = &**bx_ident; Some(
             h.path
                 .iter()
                 .map(|s| s.name.name.as_str())
                 .collect::<Vec<_>>()
                 .join("."),
-        ),
-        ExprKind::MemberAccess { expr, member } => {
+        ) },
+        ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
             Some(format!("{}.{}", ident_flat_name(expr)?, member.name))
         }
         _ => None,
@@ -467,10 +467,10 @@ fn strength_is_weak(s: &str) -> bool {
 
 pub(super) fn make_syscall(name: &str, args: Vec<Expression>, span: Span) -> Expression {
     Expression::new(
-        ExprKind::SystemCall {
+        ExprKind::SystemCall(Box::new(SystemCallData {
             name: name.to_string(),
             args,
-        },
+        })),
         span,
     )
 }
@@ -521,6 +521,27 @@ pub(super) fn gate_inst_to_assigns(gi: &GateInstantiation, elab: &mut Elaborated
     }
 }
 
+/// Return the index into `elab.udp_defs` for the given primitive, creating a
+/// deduplicated definition (its truth table + sequential/initial flags) on
+/// first sight so identical row lists aren't cloned into every `UdpInstance`.
+fn udp_def_id(elab: &mut ElaboratedModule, udp: &crate::ast::decl::UdpDecl) -> u32 {
+    let name = &udp.name.name;
+    for (i, d) in elab.udp_defs.iter().enumerate() {
+        if &d.name == name {
+            return i as u32;
+        }
+    }
+    let id = elab.udp_defs.len() as u32;
+    elab.udp_defs.push(UdpDef {
+        name: name.clone(),
+        is_sequential: udp.is_sequential,
+        init: udp.init,
+        rows: udp.rows.clone(),
+        span: udp.span,
+    });
+    id
+}
+
 /// IEEE 1800-2017 §29: lower each UDP instance in `inst` into a flattened
 /// `UdpInstance` on `elab`. Terminals are positional; supports instance arrays
 /// (`u[hi:lo](...)`, bit-selecting each terminal) and a scalar `#(delay)`.
@@ -554,7 +575,7 @@ pub(super) fn lower_udp_instances(
                         left,
                         right,
                     } => match &right.kind {
-                        ExprKind::Number(crate::ast::expr::NumberLiteral::Real(s)) => {
+                        ExprKind::Number(bx_number) if matches!(&**bx_number, crate::ast::expr::NumberLiteral::Real(_s))  => { let crate::ast::expr::NumberLiteral::Real(s) = &**bx_number else { unreachable!() };
                             (left.as_ref(), *s)
                         }
                         _ => (e, 1.0),
@@ -598,10 +619,27 @@ pub(super) fn lower_udp_instances(
     let delay: u64 = delay_at(0).unwrap_or(0);
     // The fall delay: a 1->0 output change waited the rise delay instead.
     let delay_fall: Option<u64> = delay_at(1);
+    // Deduplicated definition (truth table + sequential/initial flags), shared
+    // by every instance of this primitive instead of cloning its rows.
+    let def_id = udp_def_id(elab, udp);
 
+    // Diagnostic-only instance path. A NAMED UDP instance's name has already
+    // been scope-prefixed by the generate pass (`cells[0].u`); a NAMELESS one
+    // (per §29.8 a primitive instance may omit its identifier) keeps an empty
+    // name so the §23.3.2 reject-a-nameless-MODULE-instance check still fires,
+    // and so it introduces no identifier into the scope. The generate-block
+    // scope is carried only through that name rewrite, which a nameless
+    // instance deliberately does not get, so synthesize a unique, dot-clean
+    // path from the primitive's name + a module-local ordinal instead.
+    // The module-wide base is the number of UDP instances lowered so far, and
+    // the per-call counter rides on top, so nameless instances stay unique
+    // even though each generate iteration lowers through a separate
+    // `ModuleInstantiation` item (and thus a fresh `lower_udp_instances` call).
+    let mut anon = elab.udp_instances.len();
     for hi in &inst.instances {
         // Positional terminals only (§29.7).
         let mut terms: Vec<Expression> = Vec::with_capacity(n_ports);
+        anon += 1;
         let mut bad = false;
         for (index, conn) in hi.connections.iter().enumerate() {
             match conn {
@@ -621,7 +659,14 @@ pub(super) fn lower_udp_instances(
                 }
             }
         }
-        let inst_path = cat2(&prefix, &hi.name.name);
+        let inst_path = if hi.name.name.is_empty() {
+            // Nameless UDP instance (e.g. `maj3 (z, a, b);`): synthesise a
+            // discriminating name for diagnostics/verbose so instances are
+            // distinguishable instead of all printing as an empty path.
+            format!("{}#{}", udp.name.name, anon)
+        } else {
+            cat2(&prefix, &hi.name.name)
+        };
         // §6.10: an undeclared identifier used in a PRIMITIVE TERMINAL gets an
         // implicit 1-bit net, exactly like one in a continuous assign. The
         // cont-assign pass never sees a net that only wires two UDPs together
@@ -632,7 +677,7 @@ pub(super) fn lower_udp_instances(
             // (instance arrays excluded: their terminals are vectors that get
             // bit-selected per element — a 1-bit implicit net would be wrong)
             for t in &terms {
-                if let ExprKind::Ident(h) = &t.kind {
+                if let ExprKind::Ident(bx_ident1) = &t.kind { let h = &**bx_ident1;
                     if h.path.iter().all(|seg| seg.selects.is_empty()) {
                         let name = h
                             .path
@@ -681,60 +726,81 @@ pub(super) fn lower_udp_instances(
             continue;
         }
 
-        // Instance array `u[hi:lo]` — expand to one UdpInstance per element,
-        // bit-selecting the matching wire bit of every terminal.
-        let arr_range = hi.dimensions.iter().rev().find_map(|d| match d {
-            crate::ast::types::UnpackedDimension::Range { left, right, .. } => {
-                let l = const_eval_i64_with_params(left, Some(&elab.parameters))?;
-                let r = const_eval_i64_with_params(right, Some(&elab.parameters))?;
-                Some((l, r))
-            }
-            _ => None,
-        });
-
-        match arr_range {
-            None => {
+        // Instance array `u[...]` — expand to one UdpInstance per element,
+        // bit-selecting the matching wire bit of every terminal. In normal
+        // flows the module-array pass (`ai_expand_instances`) has already
+        // expanded sized `[N]`, range `[hi:lo]`, parameter and
+        // multi-dimensional UDP arrays, so `hi.dimensions` is empty here and
+        // this resolves to a single per-element instance below. This fallback
+        // only engages when a caller leaves dimensions attached — the
+        // sized / expression-dimensional array forms the audit flagged — and
+        // uses the same robust dimension enumeration as that pass
+        // (`declared_unpacked_dims`) so a single scalar range is no longer the
+        // only shape that expands.
+        if let Some(dims) = declared_unpacked_dims(&hi.dimensions, &elab.parameters) {
+            let normalized: Vec<(i64, i64)> =
+                dims.iter().map(|&(l, r)| (l.min(r), l.max(r))).collect();
+            let ok = dims.iter().try_fold(1u32, |count, &(l, r)| {
+                count.checked_mul(u32::try_from(l.abs_diff(r) + 1).ok()?)
+            }).filter(|n| *n <= 1 << 20).is_some();
+            if !ok {
+                // Oversized or non-enumerable array: fall through to a single
+                // instance, exactly like `ai_expand_instances`'s bail.
                 elab.udp_instances.push(UdpInstance {
                     strength: inst.strength,
-                    udp_name: udp.name.name.clone(),
+                    def_id,
                     inst_path,
                     output: terms[0].clone(),
                     inputs: terms[1..].to_vec(),
-                    is_sequential: udp.is_sequential,
-                    init: udp.init,
-                    rows: udp.rows.clone(),
+                    delay,
+                    delay_fall,
+                    span: udp.span,
+                });
+                continue;
+            }
+            for indices in shape_index_tuples(&normalized) {
+                let selects = indices
+                    .iter()
+                    .map(|&idx| make_udp_int_expr(idx))
+                    .collect::<Vec<_>>();
+                let sel = |e: &Expression| {
+                    selects.iter().fold(e.clone(), |acc, index| {
+                        Expression::new(
+                            ExprKind::Index {
+                                expr: Box::new(acc),
+                                index: Box::new(index.clone()),
+                            },
+                            Span::dummy(),
+                        )
+                    })
+                };
+                let tag = indices
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join("][");
+                elab.udp_instances.push(UdpInstance {
+                    strength: inst.strength,
+                    def_id,
+                    inst_path: format!("{}[{tag}]", inst_path),
+                    output: sel(&terms[0]),
+                    inputs: terms[1..].iter().map(sel).collect(),
                     delay,
                     delay_fall,
                     span: udp.span,
                 });
             }
-            Some((l, r)) => {
-                let (lo, hi_b) = if l <= r { (l, r) } else { (r, l) };
-                for idx in lo..=hi_b {
-                    let sel = |e: &Expression| {
-                        Expression::new(
-                            ExprKind::Index {
-                                expr: Box::new(e.clone()),
-                                index: Box::new(make_udp_int_expr(idx)),
-                            },
-                            Span::dummy(),
-                        )
-                    };
-                    elab.udp_instances.push(UdpInstance {
-                        strength: inst.strength,
-                        udp_name: udp.name.name.clone(),
-                        inst_path: format!("{}[{}]", inst_path, idx),
-                        output: sel(&terms[0]),
-                        inputs: terms[1..].iter().map(sel).collect(),
-                        is_sequential: udp.is_sequential,
-                        init: udp.init,
-                        rows: udp.rows.clone(),
-                        delay,
-                        delay_fall,
-                        span: udp.span,
-                    });
-                }
-            }
+        } else {
+            elab.udp_instances.push(UdpInstance {
+                strength: inst.strength,
+                def_id,
+                inst_path,
+                output: terms[0].clone(),
+                inputs: terms[1..].to_vec(),
+                delay,
+                delay_fall,
+                span: udp.span,
+            });
         }
     }
     Ok(())
@@ -746,13 +812,13 @@ pub(super) fn make_udp_int_expr(v: i64) -> Expression {
     // A leading minus belongs to a unary expression, never to a numeric
     // token (§5.7.1). Preserve it when synthesizing negative unpacked indices.
     let number = Expression::new(
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(Box::new(NumberLiteral::Integer {
             size: (v < 0).then_some(64),
             signed: true,
             base: NumberBase::Decimal,
             value: v.unsigned_abs().to_string(),
             cached_val: crate::ast::cache::LiteralCache::new(None),
-        }),
+        })),
         Span::dummy(),
     );
     if v < 0 {

@@ -5,10 +5,12 @@
 //! against the interface's key (`i1.t`). Once every instance is inlined:
 //! an `extern forkjoin` task's interface key becomes a task that forks one
 //! call per definition and joins them all; any other task exported by more
-//! than one module is an error.
+//! than one module is an error. An `extern forkjoin` task with no
+//! definition reports a run-time error when called.
 
 use super::*;
 use super::hier_names::make_ident_expr;
+use crate::ast::expr::CallData;
 use crate::ast::stmt::JoinType;
 
 pub fn resolve_exported_tasks(elab: &mut ElaboratedModule) -> Result<(), String> {
@@ -35,6 +37,32 @@ pub fn resolve_exported_tasks(elab: &mut ElaboratedModule) -> Result<(), String>
             ));
         }
     }
+    // An `extern forkjoin` task no connected module defines: a call reports
+    // a run-time error and returns with no effect.
+    let mut missing: Vec<String> = elab
+        .forkjoin_tasks
+        .iter()
+        .filter(|k| !exported.contains_key(*k) && elab.tasks.contains_key(*k))
+        .cloned()
+        .collect();
+    missing.sort();
+    for key in missing {
+        let msg = format!(
+            "no module connected to the interface defines extern forkjoin task '{key}'; \
+             the call has no effect (IEEE 1800-2023 §25.7.4)"
+        );
+        let error = Expression::new(
+            ExprKind::SystemCall(Box::new(SystemCallData {
+                name: "$error".to_string(),
+                args: vec![Expression::new(ExprKind::StringLiteral(msg), Span::dummy())],
+            })),
+            Span::dummy(),
+        );
+        elab.deferred_task_bodies.remove(&key);
+        if let Some(task) = elab.tasks.get_mut(&key) {
+            task.items = vec![Statement::new(StatementKind::Expr(error), Span::dummy())].into();
+        }
+    }
     Ok(())
 }
 
@@ -45,10 +73,10 @@ fn fork_join_calls(owners: &[String], ports: &[FunctionPort]) -> Statement {
         .iter()
         .map(|owner| {
             let call = Expression::new(
-                ExprKind::Call {
+                ExprKind::Call(Box::new(CallData {
                     func: Box::new(make_ident_expr(owner)),
                     args: ports.iter().map(|p| make_ident_expr(&p.name.name)).collect(),
-                },
+                })),
                 Span::dummy(),
             );
             Statement::new(StatementKind::Expr(call), Span::dummy())

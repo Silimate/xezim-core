@@ -1,5 +1,22 @@
 use super::*;
 
+// §6.20 and §11.9: reject a tagged value before folding a child parameter.
+fn check_instance_param_initializer(
+    prefix: &str,
+    assign: &crate::ast::decl::ParamAssignment,
+    override_expr: Option<&Expression>,
+) -> Result<(), String> {
+    if override_expr.is_some_and(param_init_is_tagged_value)
+        || assign.init.as_ref().is_some_and(param_init_is_tagged_value)
+    {
+        return Err(format!(
+            "Parameter value must be constant: parameter '{}{}' is initialized with a tagged union value (IEEE 1800-2023 §6.20)",
+            prefix, assign.name.name,
+        ));
+    }
+    Ok(())
+}
+
 // A collection member needs an object copy and collection sensitivity.
 // Registering its element as scalar leaves would mask the existing read.
 fn has_collection_member(s: &StructUnionType, elab: &ElaboratedModule) -> bool {
@@ -791,11 +808,11 @@ pub(super) fn inline_instantiation_items(
                             ));
                         } else if let Some(pull1) = pulled {
                             let lit = Expression::new(
-                                ExprKind::Number(NumberLiteral::UnbasedUnsized(if pull1 {
+                                ExprKind::Number(Box::new(NumberLiteral::UnbasedUnsized(if pull1 {
                                     '1'
                                 } else {
                                     '0'
-                                })),
+                                }))),
                                 port.name.span,
                             );
                             port_map.insert(name.clone(), lit);
@@ -891,7 +908,7 @@ pub(super) fn inline_instantiation_items(
                     );
                 }
                 let expr_as_type_ref = |v: &Expression| -> Option<DataType> {
-                    if let ExprKind::Ident(hier) = &v.kind {
+                    if let ExprKind::Ident(bx_ident) = &v.kind { let hier = &**bx_ident;
                         // §26.3 / §8.23: `T`, `pkg::T`, `pkg::cls::T` — the
                         // parser never fills `hier.root` for `::`, and every
                         // `::`/`.` segment lands in `path`. A chain of ANY
@@ -1412,7 +1429,11 @@ pub(super) fn inline_instantiation_items(
                                 &|n| elab.typedefs.get(n).copied(),
                             )
                             .unwrap_or(resolved);
-                        let (shape, dims) = type_param_shape(&dt, resolved, scoped_eval_params);
+                        let (mut shape, mut dims) =
+                            type_param_shape(&dt, resolved, scoped_eval_params);
+                        // §6.20.3: its declaration queries name this scope's
+                        // declarations; fold them before the child sees them.
+                        fold_actual_decl_queries(&mut shape, &mut dims, scoped_eval_params);
                         let width = resolve_type_width(
                             &shape,
                             Some(scoped_eval_params),
@@ -1490,7 +1511,7 @@ pub(super) fn inline_instantiation_items(
                      local_map: &mut HashMap<String, Value>,
                      elab_ro: &ElaboratedModule,
                      frozen: &HashSet<String>,
-                     local_types: &HashMap<String, DataType>| {
+                     local_types: &HashMap<String, DataType>| -> Result<(), String> {
                         for _ in 0..64 {
                             let mut changed = false;
                             let before = local_map.len();
@@ -1505,6 +1526,11 @@ pub(super) fn inline_instantiation_items(
                                     } = &pd.kind
                                     {
                                         for assign in assignments {
+                                            check_instance_param_initializer(
+                                                &inst_prefix,
+                                                assign,
+                                                ovr_exprs.get(&assign.name.name),
+                                            )?;
                                             // §6.20.2: seed each typed element
                                             // before folding dependent body constants.
                                             let td_dims = if assign.dimensions.is_empty() {
@@ -1868,40 +1894,42 @@ pub(super) fn inline_instantiation_items(
                             // the FIRST instance's value in. Recomputed each
                             // round like the localparams above, so a member
                             // depending on a later-resolved name converges.
-                            for item in effective_items.iter().map(|c| &**c) {
-                                if let ModuleItem::TypedefDeclaration(td) = item {
-                                    if let DataType::Enum(et) = &td.data_type {
-                                        let bw = et
-                                            .base_type
-                                            .as_ref()
-                                            .map(|bt| {
-                                                resolve_type_width(
-                                                    bt,
-                                                    Some(local_map),
-                                                    Some(&elab_ro.typedefs),
-                                                )
-                                            })
-                                            .unwrap_or(32);
-                                        let mut next_val: u64 = 0;
-                                        for member in &et.members {
-                                            let val = if let Some(init) = &member.init {
-                                                eval_const_expr(init, local_map)
-                                            } else {
-                                                next_val
-                                            };
-                                            next_val = val.wrapping_add(1);
-                                            if frozen.contains(&member.name.name) {
-                                                continue;
-                                            }
-                                            let v = Value::from_u64(val, bw);
-                                            let stale = local_map
-                                                .get(&member.name.name)
-                                                .is_none_or(|p| p.to_u64() != Some(val));
-                                            if stale {
-                                                local_map.insert(member.name.name.clone(), v);
-                                                changed = true;
-                                            }
-                                        }
+                            // The anonymous enums of the module's scope
+                            // declare their members here as well.
+                            let mut enum_types = enums::module_scope_anonymous_enums(items);
+                            for item in effective_items.iter() {
+                                if let ModuleItem::TypedefDeclaration(td) = &**item {
+                                    enums::enums_of_type(&td.data_type, &mut enum_types);
+                                }
+                            }
+                            for dt in enum_types {
+                                let DataType::Enum(et) = dt else {
+                                    continue;
+                                };
+                                let bw = et
+                                    .base_type
+                                    .as_ref()
+                                    .map(|bt| {
+                                        resolve_type_width(
+                                            bt,
+                                            Some(local_map),
+                                            Some(&elab_ro.typedefs),
+                                        )
+                                    })
+                                    .unwrap_or(32);
+                                let signed = is_type_signed_resolved(dt, &elab_ro.typedef_types);
+                                let members =
+                                    enums::enum_members_values(et, bw, signed, local_map);
+                                for (name, _, v) in members {
+                                    if frozen.contains(&name) {
+                                        continue;
+                                    }
+                                    // The map can hold a package's member of
+                                    // the same name and value but of another
+                                    // width; `Value` equality covers both.
+                                    if local_map.get(&name) != Some(&v) {
+                                        local_map.insert(name, v);
+                                        changed = true;
                                     }
                                 }
                             }
@@ -1909,6 +1937,7 @@ pub(super) fn inline_instantiation_items(
                                 break;
                             }
                         }
+                        Ok(())
                     };
 
                 // §13.4.3: register the sub-module's function declarations
@@ -1982,7 +2011,7 @@ pub(super) fn inline_instantiation_items(
                         .iter()
                         .filter_map(|it| match it {
                             ModuleItem::FunctionDeclaration(fd)
-                                if !u.contains(&(
+                                if fd.name.scopes.is_empty() && !u.contains(&(
                                     fd.name.name.name.clone(),
                                     fd.span.start,
                                     fd.span.end,
@@ -2042,7 +2071,7 @@ pub(super) fn inline_instantiation_items(
                                         Some(&elab.typedefs),
                                     );
                                     let resolved_dt =
-                                        resolve_typedef_chain(def_dt, &elab.typedef_types).clone();
+                                        resolve_typedef_chain_packed(def_dt, &elab.typedef_types);
                                     header_type_saves.entry(a.name.name.clone()).or_insert_with(
                                         || {
                                             (
@@ -2064,6 +2093,11 @@ pub(super) fn inline_instantiation_items(
                     } = &p_decl.kind
                     {
                         for assign in assignments {
+                            check_instance_param_initializer(
+                                &inst_prefix,
+                                assign,
+                                ovr_exprs.get(&assign.name.name),
+                            )?;
                             // §6.20.2: the integral type this parameter's
                             // value converts to (scalar parameters only).
                             let target = if assign.dimensions.is_empty() {
@@ -2595,12 +2629,14 @@ pub(super) fn inline_instantiation_items(
                     });
                 }
                 // The fixpoint only reads body parameter, localparam and
-                // typedef declarations. A body with none (at any generate
-                // depth) leaves `sub_local_params` as it is after one round,
-                // so skip expanding its generate constructs, twice per
-                // instance, just to find that out; the round's typedef-width
-                // scope is still installed below.
-                let body_declares = items_declare_params_or_typedefs(sub_mod.items());
+                // typedef declarations, and the anonymous enums of the body's
+                // scope. A body with none (at any generate depth) leaves
+                // `sub_local_params` as it is after one round, so skip
+                // expanding its generate constructs, twice per instance, just
+                // to find that out; the round's typedef-width scope is still
+                // installed below.
+                let body_declares = items_declare_params_or_typedefs(sub_mod.items())
+                    || !enums::module_scope_anonymous_enums(sub_mod.items()).is_empty();
                 // §6.20.2: the instance's LOCAL types — type-parameter
                 // defaults and body typedefs — so a body localparam declared
                 // with one (`typedef logic signed [1:0] T; localparam T C = …`)
@@ -2634,7 +2670,7 @@ pub(super) fn inline_instantiation_items(
                                     // `saved_type_shapes`), kept for the
                                     // rest of this instance.
                                     let resolved_dt =
-                                        resolve_typedef_chain(def_dt, &elab.typedef_types).clone();
+                                        resolve_typedef_chain_packed(def_dt, &elab.typedef_types);
                                     if !saved_type_shapes.iter().any(|(n, _)| *n == a.name.name) {
                                         saved_type_shapes.push((
                                             a.name.name.clone(),
@@ -2743,7 +2779,7 @@ pub(super) fn inline_instantiation_items(
                         elab,
                         &frozen_params,
                         &local_types,
-                    );
+                    )?;
                     if sub_local_params == snapshot {
                         break;
                     }
@@ -2808,7 +2844,24 @@ pub(super) fn inline_instantiation_items(
                     let mut declared = HashSet::default();
                     for pd in item_param_decls(&prepared_sub.effective_items) {
                         if let ParameterKind::Data { assignments, .. } = &pd.kind {
-                            declared.extend(assignments.iter().map(|a| a.name.name.as_str()));
+                            declared.extend(assignments.iter().map(|a| a.name.name.clone()));
+                        }
+                    }
+                    // §6.19, §26.3: the child's own enum members are its
+                    // constants too and hide a package's of the same name.
+                    // Dropped here, a child's parameter override or packed
+                    // range read the package's member, imported or not.
+                    let mut own_enums = enums::module_scope_anonymous_enums(sub_mod.items());
+                    for item in prepared_sub.effective_items.iter() {
+                        if let ModuleItem::TypedefDeclaration(td) = item {
+                            enums::enums_of_type(&td.data_type, &mut own_enums);
+                        }
+                    }
+                    for data_type in own_enums {
+                        if let Some(members) =
+                            anon_enum_members_ordered(data_type, &sub_local_params)
+                        {
+                            declared.extend(members.into_iter().map(|(name, _)| name));
                         }
                     }
                     for name in inherited_constants {
@@ -2831,6 +2884,7 @@ pub(super) fn inline_instantiation_items(
                 // fold stays in sub_local_params for the child's own
                 // const-eval. Runs for the top module too (prefix ""), where
                 // it re-registers what the module-body pass already recorded.
+                let mut installed_const_fn_context = false;
                 for it in sub_mod.items() {
                     let (ModuleItem::ParameterDeclaration(pd)
                     | ModuleItem::LocalparamDeclaration(pd)) = it
@@ -2882,6 +2936,22 @@ pub(super) fn inline_instantiation_items(
                         // §6.20.2: with this body's own types inlined, as
                         // the constant fold above evaluated the elements.
                         let inlined = inline_instance_typedefs(data_type);
+                        if !installed_const_fn_context {
+                            let mut fn_types = local_types.clone();
+                            fn_types.extend(type_overrides.iter().cloned());
+                            let mut fn_dims: HashMap<String, Vec<crate::ast::types::UnpackedDimension>> =
+                                HashMap::default();
+                            for sub_it in prepared_sub.effective_items.iter() {
+                                if let ModuleItem::TypedefDeclaration(td) = sub_it
+                                    && !td.dimensions.is_empty()
+                                {
+                                    fn_dims.insert(td.name.name.clone(), td.dimensions.clone());
+                                }
+                            }
+                            CONST_FN_LOCAL_TYPES.with(|c| *c.borrow_mut() = Some(fn_types));
+                            CONST_FN_LOCAL_DIMS.with(|c| *c.borrow_mut() = Some(fn_dims));
+                            installed_const_fn_context = true;
+                        }
                         if array_params::register(
                             elab,
                             &inst_prefix,
@@ -3119,8 +3189,12 @@ pub(super) fn inline_instantiation_items(
                             let Some(def_dt) = &a.init else {
                                 continue;
                             };
+                            // §6.20.3, §7.4.1: a default that is a packed
+                            // array of another type parameter
+                            // (`localparam type rt_t = id_t [D-1:0]`) keeps
+                            // its dimensions outside `id_t`'s binding.
                             let resolved_dt =
-                                resolve_typedef_chain(def_dt, &elab.typedef_types).clone();
+                                resolve_typedef_chain_packed(def_dt, &elab.typedef_types);
                             let w = resolve_type_width(
                                 &resolved_dt,
                                 Some(&sub_merged_params),
@@ -4473,12 +4547,7 @@ pub(super) fn inline_instantiation_items(
                                 }
                                 let net_is_real =
                                     is_type_real_resolved(&nd.data_type, &elab.typedef_types);
-                                register_net_type(
-                                    elab,
-                                    &sig_name,
-                                    nd.net_type,
-                                    Some(&nd.data_type),
-                                );
+                                register_declared_net(elab, &sig_name, nd);
                                 // §7.2.1, §6.7.1: a packed-struct NET's declared
                                 // type and field layout, as the top-level net
                                 // arm and this instance's variable and port arms
@@ -6030,7 +6099,14 @@ pub(super) fn inline_instantiation_items(
                         continue;
                     }
                     let sub_sig_name = cat2(&inst_prefix, &port_name);
-                    let isolated = cache.isolated_ports.contains(sub_sig_name.as_str());
+                    let isolated = cache.own_storage(
+                        elab,
+                        sub_mod_name,
+                        &sub_sig_name,
+                        port_name,
+                        prepared_sub.port_directions.get(port_name),
+                        parent_expr,
+                    );
                     // §6.6.8: a declared `interconnect` net is TYPELESS — it
                     // adopts the type of the port it connects. The declaration
                     // registered a 1-bit z placeholder; the first
@@ -6507,8 +6583,7 @@ pub(super) fn inline_instantiation_items(
                                 if let Some(zw) = zfill_width {
                                     let span = parent_expr.span;
                                     let zfill = Expression::new(
-                                        ExprKind::Number(
-                                            crate::ast::expr::NumberLiteral::Integer {
+                                        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                                                 size: Some(zw),
                                                 signed: false,
                                                 base: crate::ast::expr::NumberBase::Binary,
@@ -6516,8 +6591,7 @@ pub(super) fn inline_instantiation_items(
                                                 cached_val: crate::ast::cache::LiteralCache::new(
                                                     None,
                                                 ),
-                                            },
-                                        ),
+                                            })),
                                         span,
                                     );
                                     rhs = Expression::new(
@@ -6576,8 +6650,14 @@ pub(super) fn inline_instantiation_items(
                 for (pname, actual) in port_map.iter() {
                     // §23.3.3: an unpacked formal keeps its own index range.
                     let array_formal = cat2(&inst_prefix, pname);
-                    if cache.isolated_ports.contains(array_formal.as_str())
-                        || elab.arrays.contains_key(&array_formal)
+                    if cache.own_storage(
+                        elab,
+                        sub_mod_name,
+                        &array_formal,
+                        pname,
+                        prepared_sub.port_directions.get(pname.as_str()),
+                        actual,
+                    ) || elab.arrays.contains_key(&array_formal)
                         || elab.arrays_2d.contains_key(&array_formal)
                         || elab.arrays_nd.contains_key(&array_formal)
                     {
@@ -6594,10 +6674,10 @@ pub(super) fn inline_instantiation_items(
                         && string_ports.contains(pname.as_str())
                     {
                         let actual_is_string_var = match &actual.kind {
-                            ExprKind::Ident(h)
-                                if h.root.is_none()
-                                    && h.path.iter().all(|s| s.selects.is_empty()) =>
-                            {
+                            ExprKind::Ident(bx_ident1)
+                                if (&**bx_ident1).root.is_none()
+                                    && (&**bx_ident1).path.iter().all(|s| s.selects.is_empty()) =>
+                            { let h = &**bx_ident1;
                                 let flat = h
                                     .path
                                     .iter()
@@ -6688,7 +6768,7 @@ pub(super) fn inline_instantiation_items(
                             ExprKind::Ident(h) => {
                                 h.path.last().is_some_and(|s| !s.selects.is_empty())
                             }
-                            ExprKind::Index { .. } | ExprKind::RangeSelect { .. } => true,
+                            ExprKind::Index { .. } | ExprKind::RangeSelect(_) => true,
                             _ => false,
                         }
                     {
@@ -6757,22 +6837,22 @@ pub(super) fn inline_instantiation_items(
                     // formal, converts through the connection assign. A
                     // literal is converted in place (`port_literal_for_formal`).
                     if is_input
-                        && let ExprKind::Ident(h) = &literal_actual.kind
+                        && let ExprKind::Ident(bx_ident2) = &literal_actual.kind
                         && let Some(n) = whole_net_ident_name(literal_actual)
                         && let Some(actual_real) = match elab.signals.get(&n) {
                             Some(s) => Some(s.is_real),
-                            None => port_actual_param(h, local_params, elab).map(|v| v.is_real),
+                            None => port_actual_param(&**bx_ident2, local_params, elab).map(|v| v.is_real),
                         }
                         && elab.signals.get(&array_formal).is_some_and(|f| {
                             f.is_real != actual_real
-                                // §6.12, §23.3.3.8: a shortreal formal rounds a
+                                // ÃÂÃÂ§6.12, ÃÂÃÂ§23.3.3.8: a shortreal formal rounds a
                                 // real actual to binary32, so it keeps its own
                                 // storage too (and a real formal a shortreal one).
                                 || (f.is_real
                                     && signal_is_shortreal(elab, &array_formal)
                                         != signal_is_shortreal(elab, &n))
                         })
-                    {
+                    { let _h = &**bx_ident2;
                         no_subst_ports.insert(pname.clone());
                     }
                     // §23.3.3.8: "The sign attribute shall not cross hierarchy".
@@ -6895,7 +6975,8 @@ pub(super) fn inline_instantiation_items(
                         && formal != 0
                         && matches!(
                             &fill_actual.kind,
-                            ExprKind::Number(NumberLiteral::UnbasedUnsized(_))
+                            ExprKind::Number(__nb)
+                                if matches!(&**__nb, NumberLiteral::UnbasedUnsized(_))
                         )
                     {
                         no_subst_ports.insert(pname.clone());
@@ -6916,7 +6997,7 @@ pub(super) fn inline_instantiation_items(
                             Some(
                                 ResolvedNetKind::Tri0
                                     | ResolvedNetKind::Tri1
-                                    | ResolvedNetKind::ChargeStorage
+                                    | ResolvedNetKind::ChargeStorage(_)
                             )
                         )
                     {
@@ -6941,8 +7022,8 @@ pub(super) fn inline_instantiation_items(
                         let mut root: &Expression = actual;
                         loop {
                             match &root.kind {
-                                ExprKind::Index { expr, .. }
-                                | ExprKind::RangeSelect { expr, .. } => root = expr,
+                                ExprKind::Index { expr, .. } => { root = expr },
+            ExprKind::RangeSelect(bx_range_select) => { let expr = &bx_range_select.expr; root = expr },
                                 ExprKind::Paren(inner) => root = inner,
                                 _ => break,
                             }
@@ -7181,7 +7262,7 @@ pub(super) fn inline_instantiation_items(
                                     let bare_same_name = rewrite_port_map
                                         .get(pname.as_str())
                                         .is_some_and(|m| match &m.kind {
-                                            ExprKind::Ident(h) => {
+                                            ExprKind::Ident(bx_ident3) => { let h = &**bx_ident3;
                                                 h.root.is_none()
                                                     && h.path.len() == 1
                                                     && h.path[0].selects.is_empty()
@@ -7225,7 +7306,7 @@ pub(super) fn inline_instantiation_items(
                                 .map(|(_, dt)| dt.clone())
                                 .or_else(|| {
                                     a.init.as_ref().map(|dt| {
-                                        resolve_typedef_chain(dt, &elab.typedef_types).clone()
+                                        resolve_typedef_chain_packed(dt, &elab.typedef_types)
                                     })
                                 });
                             if let Some(mut resolved) = resolved {
@@ -7299,7 +7380,7 @@ pub(super) fn inline_instantiation_items(
                 // of this instance and its input-port actuals read this one
                 // copy; each used to retain a deep copy of every actual.
                 // §23.3.3.3: selects of an inout port connected to a
-                // concatenation name the nets behind it.
+                // concatenation or a part-select name the nets behind it.
                 let concat_bits: Vec<_> = rewrite_port_map
                     .iter()
                     .filter(|(name, _)| {
@@ -7310,6 +7391,7 @@ pub(super) fn inline_instantiation_items(
                         let bits = expr_rewrite::inout_concat_bits(
                             actual,
                             &cat2(&inst_prefix, name),
+                            local_params,
                             elab,
                         )?;
                         Some((expr_rewrite::port_bits_key(name), bits))
@@ -7507,7 +7589,7 @@ pub(super) fn inline_instantiation_items(
                             };
                             Some((
                                 k.clone(),
-                                Expression::new(ExprKind::Number(literal), Span::dummy()),
+                                Expression::new(ExprKind::Number(Box::new(literal)), Span::dummy()),
                             ))
                         })
                         .collect()
@@ -7607,12 +7689,18 @@ pub(super) fn inline_instantiation_items(
                         _ => None,
                     })
                     .collect();
-                for (sub_item, body_src) in prepared_sub
+                let extern_bodies = ExternBodies::of(&prepared_sub.effective_items);
+                for (sub_item_at, (sub_item, body_src)) in prepared_sub
                     .effective_items
                     .iter()
                     .zip(prepared_sub.body_sources.iter())
+                    .enumerate()
                 {
-                    if let ModuleItem::FunctionDeclaration(fd) = sub_item {
+                    // §8.24: an out-of-block body (`function C::f`) is its
+                    // class's, not a subroutine `f` of the module.
+                    if let ModuleItem::FunctionDeclaration(fd) = sub_item
+                        && !fd.name.has_scope()
+                    {
                         let mut new_fd = fd.as_ref().clone();
                         new_fd.name.name.name = cat2(&inst_prefix, &fd.name.name.name);
                         // Return-type width can also use a module parameter.
@@ -7771,7 +7859,9 @@ pub(super) fn inline_instantiation_items(
                     if let ModuleItem::DPIExport(e) = sub_item {
                         register_instance_dpi_export(e, &inst_prefix, elab);
                     }
-                    if let ModuleItem::TaskDeclaration(td) = sub_item {
+                    if let ModuleItem::TaskDeclaration(td) = sub_item
+                        && !td.name.has_scope()
+                    {
                         let mut new_td = td.as_ref().clone();
                         new_td.name.name.name = match &td.interface_port {
                             // §25.7: `task port.name` is the task of the interface
@@ -7884,6 +7974,9 @@ pub(super) fn inline_instantiation_items(
                                 bindings.entry(n.to_string()).or_insert(key);
                             }
                         });
+                        // §8.24: with its out-of-block bodies, which read this
+                        // instance's scope as the class's own do.
+                        let cd = &*extern_bodies.complete(sub_item_at, cd, &elab.typedef_types)?;
                         let mut scoped = module_class_scope::class(cd, &inst_prefix, &bindings);
                         for item in &mut scoped.items {
                             if let ClassItem::Method(method) = item {
@@ -7964,11 +8057,11 @@ pub(super) fn inline_instantiation_items(
                             };
                             let clock = rewrite(&clock_expr);
                             let name = match &clock.kind {
-                                ExprKind::Ident(h) => h.path
+                                ExprKind::Ident(bx_ident4) => { let h = &**bx_ident4; h.path
                                     .iter()
                                     .map(|s| s.name.name.as_str())
                                     .collect::<Vec<_>>()
-                                    .join("."),
+                                    .join(".") },
                                 _ => cat2(&inst_prefix, &clk.name),
                             };
                             new_cd.clock_signal = Some(crate::ast::Identifier {
@@ -7983,7 +8076,7 @@ pub(super) fn inline_instantiation_items(
                             }
                             let mut reference = make_ident_expr(&s.name.name);
                             reference.span = s.name.span;
-                            if let ExprKind::Ident(h) = &mut reference.kind {
+                            if let ExprKind::Ident(bx_ident5) = &mut reference.kind { let h = &mut **bx_ident5;
                                 h.bound = s.bound;
                             }
                             let signal = rewrite(&reference);
@@ -8622,7 +8715,8 @@ fn unpacked_port_default(
                 match it {
                     AssignmentPatternItem::Ordered(e) => match &e.kind {
                         // A bare replication item is the §10.9.1 multiplier.
-                        ExprKind::Replication { count, exprs } => {
+                        ExprKind::Replication(bx_replication) => {
+                            let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
                             if !is_const_expr(count, params) {
                                 return None;
                             }
