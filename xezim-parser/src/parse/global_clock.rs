@@ -14,7 +14,7 @@
 //! `$global_clock` unresolved and say so with a warning.
 
 use super::*;
-use crate::ast::expr::{ExprKind, Expression};
+use crate::ast::expr::{ExprKind, Expression, SystemCallData};
 use crate::ast::stmt::Edge;
 
 /// The event of a global clocking, as far as it can be resolved.
@@ -142,8 +142,8 @@ impl<'a> Parser<'a> {
 
     /// Whether `expr` is a call of `$global_clock`.
     fn is_global_clock_call(expr: &Expression) -> bool {
-        matches!(&expr.kind, ExprKind::SystemCall { name, args }
-            if name == "$global_clock" && args.is_empty())
+        matches!(&expr.kind, ExprKind::SystemCall(__d)
+            if __d.name.as_str() == "$global_clock" && __d.args.is_empty())
     }
 
     /// Resolve a `$global_clock` event term to the declared event: the edge
@@ -165,7 +165,7 @@ impl<'a> Parser<'a> {
             }) => {
                 *edge = e;
                 *expr = Expression::new(
-                    ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                    ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                         root: None,
                         module_scoped: false,
                         path: vec![crate::ast::expr::HierPathSegment {
@@ -176,7 +176,7 @@ impl<'a> Parser<'a> {
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),
                         cached_resolved_name: crate::ast::cache::NameCache::new(),
                         bound: crate::ast::binding::Bound::UNSET,
-                    }),
+                    })),
                     span,
                 );
             }
@@ -201,7 +201,11 @@ impl<'a> Parser<'a> {
     /// `$changed_gclk`. The call is rewritten to that form when the global
     /// clock resolves; otherwise it is left as it is, with the warning
     /// `resolve_global_clock_term` gives.
-    pub(super) fn desugar_past_gclk(
+    ///
+    /// A future sampled value function (`$future_gclk` and the others of
+    /// `is_future_gclk`) has no such form: the call keeps its name and gets
+    /// the global clock as a clocking argument after its operand.
+    pub(super) fn desugar_gclk(
         &mut self,
         name: &mut String,
         args: &mut Vec<Expression>,
@@ -213,6 +217,7 @@ impl<'a> Parser<'a> {
             "$fell_gclk" => "$fell",
             "$stable_gclk" => "$stable",
             "$changed_gclk" => "$changed",
+            n if Self::is_future_gclk(n) => n,
             _ => return,
         };
         if args.len() != 1 {
@@ -220,10 +225,10 @@ impl<'a> Parser<'a> {
         }
         let mut edge = None;
         let mut clk = Expression::new(
-            ExprKind::SystemCall {
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: "$global_clock".to_string(),
                 args: Vec::new(),
-            },
+            })),
             span,
         );
         self.resolve_global_clock_term(&mut edge, &mut clk);
@@ -237,22 +242,22 @@ impl<'a> Parser<'a> {
             _ => 0,
         };
         let clocking = Expression::new(
-            ExprKind::SystemCall {
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: "$__xz_clocking_arg".to_string(),
                 args: vec![
                     Expression::new(
-                        ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                             size: None,
                             signed: false,
                             base: crate::ast::expr::NumberBase::Decimal,
                             value: code.to_string(),
                             cached_val: crate::ast::cache::LiteralCache::new(None),
-                        }),
+                        })),
                         span,
                     ),
                     clk,
                 ],
-            },
+            })),
             span,
         );
         if base == "$past" {
@@ -261,6 +266,41 @@ impl<'a> Parser<'a> {
         } else {
             args.push(clocking);
         }
-        *name = base.to_string();
+        let base = base.to_string();
+        *name = base;
+    }
+
+    /// The global clocking future sampled value functions (§16.9.4).
+    pub(super) fn is_future_gclk(name: &str) -> bool {
+        matches!(
+            name,
+            "$future_gclk" | "$rising_gclk" | "$falling_gclk" | "$steady_gclk" | "$changing_gclk"
+        )
+    }
+
+    /// The arguments of system call `name`, which starts at `span`. §16.9.4:
+    /// the future sampled value functions shall not be nested.
+    pub(super) fn parse_sampled_call_args(
+        &mut self,
+        name: &str,
+        span: crate::ast::Span,
+    ) -> Vec<Expression> {
+        let clocked = matches!(name, "$past" | "$rose" | "$fell" | "$stable" | "$changed");
+        if !Self::is_future_gclk(name) {
+            return self.parse_call_args_inner(clocked);
+        }
+        if self.in_future_gclk {
+            self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                format!(
+                    "`{name}` inside a global clocking future sampled value function: these \
+                     functions shall not be nested (IEEE 1800-2023 §16.9.4)"
+                ),
+                span,
+            ));
+        }
+        let outer = std::mem::replace(&mut self.in_future_gclk, true);
+        let args = self.parse_call_args_inner(clocked);
+        self.in_future_gclk = outer;
+        args
     }
 }

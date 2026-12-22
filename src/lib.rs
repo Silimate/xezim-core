@@ -75,10 +75,11 @@ pub(crate) fn elab_phase(label: &str, since: &mut std::time::Instant) {
 mod ast_intern;
 pub mod alloc_trace;
 pub mod oom_trace;
+pub mod packed_value;
 pub mod bits2;
 pub mod decl_types;
 pub mod elaborate;
-pub mod packed_value;
+mod body_const_params;
 mod body_type_params;
 mod duplicate_definitions;
 mod param_override_lists;
@@ -437,10 +438,14 @@ pub use value::Value;
 ///         v0x9b: nested interfaces inside modules (§23.4, §25.3), resistive bidirectional
 ///         switches (§28.8), exported/`extern forkjoin` interface tasks (§25.7, §25.7.4),
 ///         and UPF array power-down updates.
-///         v0x9c: downstream wildcard-import relaxation and unconnected-interface-port checks
-///         (downstream's earlier `\x7c`, `\x87`, `\x88`, `\x8b`, `\x8e`, `\x93` and `\x99`) with
-///         upstream through `\x9b` (§25.3, §26.3).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x9c";
+///         v0x9c: boxed expression payloads and corrected constant evaluation.
+///         v0x9f: trireg charge decay and compact UDP definition tables.
+///         v0xa0: retain the clocking argument of future sampled value functions (§16.9.4).
+///         v0x9c: class parameter/localparam declared types (`param_types`, §6.19).
+///         v0xa2: downstream wildcard-import relaxation and unconnected-interface-port checks
+///         (downstream's earlier `\x7c`, `\x87`, `\x88`, `\x8b`, `\x8e`, `\x93`, `\x99` and
+///         `\x9c`) with upstream through `\xa1` (§25.3, §26.3).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xa2";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -1389,8 +1394,10 @@ impl SourceDefinition {
 }
 
 /// Tokenize a source string.
-pub fn tokenize_file(source: &str, _path: Option<&std::path::Path>) -> Vec<lexer::OwnedToken> {
-    lexer::Lexer::new(source).tokenize().to_owned_tokens()
+pub fn tokenize_file(source: &str, path: Option<&std::path::Path>) -> Vec<lexer::OwnedToken> {
+    lexer::Lexer::new_for_file(source, path.and_then(|p| p.to_str()))
+        .tokenize()
+        .to_owned_tokens()
 }
 
 /// Parse a source string into an AST.
@@ -1844,7 +1851,14 @@ fn parse_and_elaborate_multi_traced(
                 ("preprocessed_bytes", preprocessed.len()),
             ],
         );
-        let tokens = lexer::Lexer::new(&preprocessed).tokenize();
+        // Per-file language mode: a `.v` file is read with the
+        // Verilog-2005 keyword set, a `.sv` file as SystemVerilog (see
+        // `lexer::LanguageMode`); `-sv`/`--v2001` force one mode.
+        let tokens = lexer::Lexer::new_for_file(
+            &preprocessed,
+            source_files.get(i).map(String::as_str),
+        )
+        .tokenize();
         oom_trace::checkpoint(
             "parse",
             &[
@@ -1869,12 +1883,29 @@ fn parse_and_elaborate_multi_traced(
                 line_map.as_ref(),
                 label,
             );
+            // A SystemVerilog construct in a `.v` file now fails here
+            // (its keywords are identifiers); name the way back. An
+            // explicit `--keywords` choice gets no hint: `-sv` does not
+            // override it, and the user named the set themselves.
+            let hint = match lexer::scanner::keywords_version_for_file(Some(label)) {
+                Some(version)
+                    if version.starts_with("1364")
+                        && !lexer::scanner::explicit_keywords() =>
+                {
+                    format!(
+                        "\nnote: this file is read with the {version} keyword set \
+                         (IEEE 1800-2023 §22.14); pass -sv if it is SystemVerilog"
+                    )
+                }
+                _ => String::new(),
+            };
             return Err(format!(
-                "Parse errors in '{}' (file {} of {}):\n{}",
+                "Parse errors in '{}' (file {} of {}):\n{}{}",
                 label,
                 i + 1,
                 file_count,
-                errs.join("\n")
+                errs.join("\n"),
+                hint
             ));
         }
         // Parser warnings (an unsupported UDP table, a nonstandard
@@ -2037,7 +2068,7 @@ fn parse_and_elaborate_multi_traced(
                 pkg_macros = lpp.snapshot_defines();
             }
             let line_map = lpp.take_line_map();
-            let result = sv_parser::parse(&preprocessed);
+            let result = sv_parser::parse_for_file(&preprocessed, Some(&path));
             let line_map = line_map.filter(|_| result.source_text == preprocessed);
             let packages: Vec<ast::Description> = result
                 .source
@@ -2446,6 +2477,7 @@ fn parse_and_elaborate(
     // flat per-design type tables by it (#300).
     oom_trace::checkpoint("prepare.body_types.begin", &[]);
     body_type_params::normalize(&mut all_descriptions);
+    body_const_params::inline(&mut all_descriptions);
     oom_trace::checkpoint("prepare.body_types.ready", &[]);
     pkg_scope::qualify_colliding_package_types(&mut all_descriptions)?;
     oom_trace::checkpoint("prepare.package_types.ready", &[]);
@@ -4012,12 +4044,12 @@ fn parse_and_elaborate(
                 use ast::expr::ExprKind;
                 let mut bound = true;
                 elaborate::for_each_sub_expr(expr, &mut |node| match &node.kind {
-                    ExprKind::Ident(h) => {
+                    ExprKind::Ident(bx_ident) => { let h = &**bx_ident;
                         bound &= h.root.is_none()
                             && matches!(h.path.as_slice(), [seg]
                                 if seg.selects.is_empty() && table.contains_key(&seg.name.name));
                     }
-                    ExprKind::MemberAccess { .. } => bound = false,
+                    ExprKind::MemberAccess(_bx_member_access) => { bound = false },
                     _ => {}
                 });
                 if bound {
@@ -4038,13 +4070,13 @@ fn parse_and_elaborate(
                         // UNSIZED literal — a sized one would trip the
                         // §6.19 enum-member width check against narrow
                         // base types.
-                        ast::expr::ExprKind::Number(ast::expr::NumberLiteral::Integer {
+                        ast::expr::ExprKind::Number(Box::new(ast::expr::NumberLiteral::Integer {
                             size: None,
                             signed: true,
                             base: ast::expr::NumberBase::Decimal,
                             value: v.to_string(),
                             cached_val: crate::ast::cache::LiteralCache::new(None),
-                        }),
+                        })),
                         e.span,
                     );
                     return;
@@ -4090,13 +4122,13 @@ fn parse_and_elaborate(
                         bound: crate::ast::binding::Bound::UNSET,
                     };
                     *x = ast::expr::Expression::new(
-                        ast::expr::ExprKind::MemberAccess {
+                        ast::expr::ExprKind::MemberAccess(Box::new(ast::expr::MemberAccessData {
                             expr: Box::new(ast::expr::Expression::new(
-                                ast::expr::ExprKind::Ident(pkg),
+                                ast::expr::ExprKind::Ident(Box::new(pkg)),
                                 span,
                             )),
                             member,
-                        },
+                        })),
                         span,
                     );
                 });
@@ -4131,15 +4163,13 @@ fn parse_and_elaborate(
                                 if let Some(n) = v.to_u64() {
                                     *d = ast::types::UnpackedDimension::Expression {
                                         expr: Box::new(ast::expr::Expression::new(
-                                            ast::expr::ExprKind::Number(
-                                                ast::expr::NumberLiteral::Integer {
+                                            ast::expr::ExprKind::Number(Box::new(ast::expr::NumberLiteral::Integer {
                                                     size: None,
                                                     signed: true,
                                                     base: ast::expr::NumberBase::Decimal,
                                                     value: n.to_string(),
                                                     cached_val: crate::ast::cache::LiteralCache::new(None),
-                                                },
-                                            ),
+                                                })),
                                             *span,
                                         )),
                                         span: *span,
@@ -4762,9 +4792,20 @@ fn parse_and_elaborate(
     elaborate::resolve_multi_driver_nets(&mut elab);
     elab_phase("net delays and multi-driver nets", &mut phase_t);
     oom_trace::model("net delays and multi-driver nets.model", &elab, None);
+    // §8.24: with no module/interface/program carrier (a class-only
+    // file), compilation-unit out-of-block method definitions were
+    // injected nowhere: body-check and link them explicitly, or they
+    // are silently dropped. With a carrier they ride its items and
+    // must not be attached twice.
+    let (unit_fns, unit_tasks): (&[_], &[_]) = if unit_carrier.is_none() {
+        (&top_level_functions, &top_level_tasks)
+    } else {
+        (&[], &[])
+    };
+    elaborate::validate_unit_method_bodies(&elab, &def_refs, unit_fns, unit_tasks)?;
     // Link `function ClassName::m(); ...` out-of-class bodies into their
     // classes — must run after inline_instantiations repopulates classes.
-    elaborate::link_extern_methods(&mut elab, &def_refs)?;
+    elaborate::link_extern_methods(&mut elab, &def_refs, unit_fns, unit_tasks)?;
     // Multi-top hoist: a synthetic `__xezim_multi_top` wrapper flattens each
     // top-level module as a child instance (so its signals/initials are
     // namespaced and run), but the child-inline path drops module-LOCAL static
@@ -4779,14 +4820,17 @@ fn parse_and_elaborate(
             let Some(elaborate::Definition::Module(mdef)) = def_refs.get(mname) else {
                 continue;
             };
-            for item in &mdef.items {
+            let extern_bodies = elaborate::ExternBodies::of(&mdef.items);
+            for (at, item) in mdef.items.iter().enumerate() {
                 match item {
                     ast::decl::ModuleItem::ClassDeclaration(cd) => {
                         elaborate::register_class_enum_members(cd, &mut elab);
+                        // §8.24: the hoisted copy has its out-of-block bodies.
+                        let cd = extern_bodies.complete(at, cd, &elab.typedef_types)?;
                         elab.classes.insert(
                             cd.name.name.clone(),
                             std::sync::Arc::new(elaborate::elaborate_class_with_params(
-                                cd,
+                                &cd,
                                 Some(&elab.parameters),
                             )),
                         );
@@ -4801,6 +4845,8 @@ fn parse_and_elaborate(
     }
     // Every class is registered now (the hoists above included).
     elaborate::drop_forward_class_placeholders(&mut elab);
+    // §8.24: every extern prototype must have been completed above.
+    elaborate::validate_extern_methods_linked(&elab)?;
     elaborate::validate_class_fork_rules(&elab)?;
     // §8.25: a property typed through a specialization, sized now that every
     // class it may name is registered.
@@ -5808,7 +5854,7 @@ fn resolve_library_modules(
             }
         }
         let preprocessed_cleanly = pp.errors().is_empty();
-        let mut result = sv_parser::parse(&preprocessed);
+        let mut result = sv_parser::parse_for_file(&preprocessed, Some(&path));
         // Spans index the re-parsed text; it is the preprocessed text again
         // (nothing is left to expand), so the map applies to it.
         let line_map = line_map.filter(|_| result.source_text == preprocessed);

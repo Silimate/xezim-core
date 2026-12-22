@@ -49,7 +49,9 @@ pub fn register_class_scoped_typedef_aliases(
         matches!(
             i,
             ClassItem::Typedef(_) | ClassItem::Nettype(_) | ClassItem::Class(_)
-        )
+        ) || class_item_has_anon_enum(i)
+    }) || c.params.iter().any(|p| {
+        matches!(&p.kind, ParameterKind::Data { data_type, .. } if dt_has_anon_enum(data_type))
     }) {
         let params = class_const_scope(c, Some(&elab.parameters));
         walk_class_typedefs(c, &prefixes, &params, elab);
@@ -69,6 +71,64 @@ pub fn forward_nested_class_typedef(c: &ClassDeclaration, td: &TypedefDeclaratio
             .any(|it| matches!(it, ClassItem::Class(inner) if inner.name.name == td.name.name))
 }
 
+/// Whether a type declares an anonymous enum (§6.19), directly or inside
+/// a struct member's type.
+fn dt_has_anon_enum(dt: &DataType) -> bool {
+    match dt {
+        DataType::Enum(_) => true,
+        DataType::Struct(su) => su.members.iter().any(|m| dt_has_anon_enum(&m.data_type)),
+        _ => false,
+    }
+}
+
+/// Whether a class item declares an anonymous enum in a property or
+/// parameter type — its members are class-scope constants (§6.19, §8.23)
+/// even though no typedef names the enum.
+fn class_item_has_anon_enum(item: &ClassItem) -> bool {
+    match item {
+        ClassItem::Property(p) => dt_has_anon_enum(&p.data_type),
+        ClassItem::Parameter(pd) => {
+            matches!(&pd.kind, ParameterKind::Data { data_type, .. } if dt_has_anon_enum(data_type))
+        }
+        // §6.19: `typedef struct { enum {S0, S1} st; } t;` installs S0/S1
+        // in the class scope like a struct property does.
+        ClassItem::Typedef(td) => dt_has_anon_enum(&td.data_type),
+        _ => false,
+    }
+}
+
+/// §6.19/§8.23: register an anonymous enum's members under every
+/// class-qualified prefix (`Cls::MEMBER`, `pkg::Cls::MEMBER`), the scoped
+/// twin of the bare registration in `register_class_enum_members`. Without
+/// it `Cls::LOW` read x for a property-declared enum while the typedef
+/// form resolved.
+fn register_scoped_anon_enum_members(
+    dt: &DataType,
+    prefixes: &[String],
+    params: &HashMap<String, Value>,
+    elab: &mut ElaboratedModule,
+) {
+    if let DataType::Struct(su) = dt {
+        for m in &su.members {
+            register_scoped_anon_enum_members(&m.data_type, prefixes, params, elab);
+        }
+        return;
+    }
+    if let DataType::Enum(et) = dt {
+        let enum_signed = is_type_signed_resolved(dt, &elab.typedef_types);
+        let base_width = et
+            .base_type
+            .as_ref()
+            .map(|bt| resolve_type_width(bt, Some(params), Some(&elab.typedefs)))
+            .unwrap_or(32);
+        for (nm, _, v) in enums::enum_members_values(et, base_width, enum_signed, params) {
+            for pfx in prefixes {
+                elab.set_param(line!(), format!("{}::{}", pfx, nm), v.clone());
+            }
+        }
+    }
+}
+
 /// Recursive worker for [`register_class_scoped_typedef_aliases`]: a
 /// class's own typedefs under every prefix, then its NESTED classes under
 /// the extended chain (§8.23 `pkg::Outer::Inner::td`).
@@ -80,6 +140,9 @@ fn walk_class_typedefs(
 ) {
     let mut local_td: HashMap<String, u32> = HashMap::default();
     for p in &c.params {
+        if let crate::ast::decl::ParameterKind::Data { data_type, .. } = &p.kind {
+            register_scoped_anon_enum_members(data_type, prefixes, params, elab);
+        }
         if let crate::ast::decl::ParameterKind::Type { assignments } = &p.kind {
             for a in assignments {
                 if let Some(dt) = &a.init {
@@ -149,6 +212,13 @@ fn walk_class_typedefs(
                         }
                     }
                 }
+                // §6.19: an anonymous enum inside a typedef STRUCT's member
+                // installs its members in the class scope (`Cls::S1`), the
+                // same as a struct property's. Only the direct
+                // `typedef enum` form was registered scoped above.
+                if matches!(dt, DataType::Struct(_)) {
+                    register_scoped_anon_enum_members(dt, prefixes, params, elab);
+                }
             }
             ClassItem::Nettype(nd) => {
                 let mut merged_td: HashMap<String, u32> =
@@ -189,6 +259,14 @@ fn walk_class_typedefs(
                         );
                         elab.typedef_types.insert(key, resolved_dt.clone());
                     }
+                }
+            }
+            ClassItem::Property(p) => {
+                register_scoped_anon_enum_members(&p.data_type, prefixes, params, elab);
+            }
+            ClassItem::Parameter(pd) => {
+                if let crate::ast::decl::ParameterKind::Data { data_type, .. } = &pd.kind {
+                    register_scoped_anon_enum_members(data_type, prefixes, params, elab);
                 }
             }
             ClassItem::Class(sub) => {
@@ -520,8 +598,8 @@ fn resolve_type_arg_expr_at(
     depth: u32,
 ) -> Option<(DataType, Vec<UnpackedDimension>)> {
     let inner = match &arg.kind {
-        ExprKind::NamedArg { expr: Some(e), .. } => e.as_ref(),
-        ExprKind::NamedArg { expr: None, .. } => return None,
+        ExprKind::NamedArg(bx_named_arg) if bx_named_arg.expr.is_some() => { let Some(e) = bx_named_arg.expr.as_ref() else { unreachable!() }; e.as_ref() },
+        ExprKind::NamedArg(bx_named_arg1) if bx_named_arg1.expr.is_none() => { return None },
         _ => arg,
     };
     match &inner.kind {
@@ -556,7 +634,7 @@ fn resolve_type_arg_expr_at(
                 .unwrap_or_else(|| (**dt).clone());
             Some((folded, Vec::new()))
         }
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(bx_ident) => { let h = &**bx_ident;
             if h.path.len() == 1 && h.path[0].selects.is_empty() {
                 let n = h.path[0].name.name.as_str();
                 if let Some(dt) = builtin_keyword_to_data_type(n, inner.span) {
@@ -828,7 +906,7 @@ fn subst_type_args_in_tr(
     let rewrite_args = |args: &[Expression]| -> Vec<Expression> {
         args.iter()
             .map(|a| match &a.kind {
-                ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                ExprKind::Ident(bx_ident1) if (&**bx_ident1).path.len() == 1 && (&**bx_ident1).path[0].selects.is_empty() => { let h = &**bx_ident1;
                     let s = &h.path[0].name.name;
                     if let Some(bound_dt) = type_binds.get(s) {
                         Expression::new(ExprKind::TypeLiteral(Box::new(bound_dt.clone())), a.span)
@@ -1045,7 +1123,7 @@ fn bind_extends_expr(
 ) {
     if base_cls.type_param_names.iter().any(|t| t == pn) {
         match &expr.kind {
-            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+            ExprKind::Ident(bx_ident2) if (&**bx_ident2).path.len() == 1 && (&**bx_ident2).path[0].selects.is_empty() => { let h = &**bx_ident2;
                 let sym = &h.path[0].name.name;
                 if let Some(dt) = cur_tbinds.get(sym) {
                     next_tbinds.insert(pn.to_string(), dt.clone());
@@ -1118,10 +1196,7 @@ fn eval_extends_bindings(
         for (idx, pv) in cur_cls.extends_param_values.iter().enumerate() {
             match pv {
                 ParamValue::Expr(e) => match &e.kind {
-                    ExprKind::NamedArg {
-                        name: pn,
-                        expr: Some(inner),
-                    } => bind_extends_expr(
+                    ExprKind::NamedArg(bx_named_arg2) if bx_named_arg2.expr.is_some() => { let Some(inner) = bx_named_arg2.expr.as_ref() else { unreachable!() }; let pn = &bx_named_arg2.name; bind_extends_expr(
                         &pn.name,
                         inner,
                         base_cls,
@@ -1137,8 +1212,8 @@ fn eval_extends_bindings(
                         &mut next_val_overrides,
                         &mut next_tbinds,
                         &mut next_tudims,
-                    ),
-                    ExprKind::NamedArg { expr: None, .. } => {}
+                    ) },
+                    ExprKind::NamedArg(bx_named_arg3) if bx_named_arg3.expr.is_none() => {}
                     _ => {
                         if let Some(pn) = base_cls.param_order.get(idx) {
                             bind_extends_expr(
@@ -1482,7 +1557,7 @@ fn specialized_class_scope_width_at(
             ExprKind::TypeLiteral(dt) => {
                 Some(resolve_type_width_env(dt, Some(&env), Some(&elab.typedefs)))
             }
-            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+            ExprKind::Ident(bx_ident3) if (&**bx_ident3).path.len() == 1 && (&**bx_ident3).path[0].selects.is_empty() => { let h = &**bx_ident3;
                 let n = h.path[0].name.name.as_str();
                 atom_keyword_width(n).or_else(|| elab.typedefs.get(n).copied())
             }
@@ -1574,7 +1649,7 @@ fn bind_spec_args(
     let mut overrides: HashMap<String, Value> = HashMap::default();
     for (i, arg) in type_args.iter().enumerate() {
         match &arg.kind {
-            ExprKind::NamedArg { name: pn, expr } => {
+            ExprKind::NamedArg(bx_named_arg4) => {let (pn, expr) = (&bx_named_arg4.name, &bx_named_arg4.expr);
                 if let Some(e) = expr
                     && !cls.type_param_names.iter().any(|t| t == &pn.name)
                 {
@@ -1821,7 +1896,7 @@ fn specialized_class_scope_resolve_at(
     let mut type_udims: HashMap<String, Vec<UnpackedDimension>> = HashMap::default();
     for (i, arg) in type_args.iter().enumerate() {
         match &arg.kind {
-            ExprKind::NamedArg { name: pn, expr } => {
+            ExprKind::NamedArg(bx_named_arg5) => {let (pn, expr) = (&bx_named_arg5.name, &bx_named_arg5.expr);
                 if let Some(e) = expr {
                     if cls.type_param_names.iter().any(|t| t == &pn.name) {
                         if let Some((dt, ud)) =

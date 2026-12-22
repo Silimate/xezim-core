@@ -17,15 +17,15 @@ pub(super) enum BodySource {
 /// concat elements) — the name whose signal the write ultimately lands on.
 fn lvalue_base_names(e: &Expression, out: &mut std::collections::HashSet<String>) {
     match &e.kind {
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(bx_ident) => { let h = &**bx_ident;
             if let Some(seg) = h.path.first() {
                 out.insert(seg.name.name.clone());
             }
         }
-        ExprKind::Index { expr, .. }
-        | ExprKind::RangeSelect { expr, .. }
-        | ExprKind::MemberAccess { expr, .. }
-        | ExprKind::Paren(expr) => lvalue_base_names(expr, out),
+        ExprKind::Index { expr, .. } => { lvalue_base_names(expr, out) },
+            ExprKind::RangeSelect(bx_range_select) => { let expr = &bx_range_select.expr; lvalue_base_names(expr, out) },
+            ExprKind::MemberAccess(bx_member_access) => { let expr = &bx_member_access.expr; lvalue_base_names(expr, out) },
+            ExprKind::Paren(expr) => { lvalue_base_names(expr, out) },
         ExprKind::Concatenation(parts) => {
             for p in parts {
                 lvalue_base_names(p, out);
@@ -429,10 +429,9 @@ pub(super) fn ai_scope_shapes(
             };
             // §7.4: a typedef-based packed shape only resolves through the
             // typedef chain (`input slab_t p;`).
-            if let Some(dims) = ai_packed_full_dims(dt, local_params, &types) {
-                let width = resolve_type_width(dt, Some(local_params), Some(typedef_widths)).max(1);
-                packed.insert(port.name.name.clone(), (dims, width));
-            }
+            let dims = ai_packed_full_dims(dt, local_params, &types).unwrap_or_default();
+            let width = resolve_type_width(dt, Some(local_params), Some(typedef_widths)).max(1);
+            packed.insert(port.name.name.clone(), (dims, width));
         }
     }
     (widths, unpacked_shapes, packed)
@@ -650,10 +649,13 @@ pub(super) fn prepare_root_module_items<'a>(
                     local_names.insert(decl.name.name.clone());
                 }
             }
-            ModuleItem::FunctionDeclaration(fd) => {
+            // §8.24: an out-of-block body (`function C::f`) declares no name here.
+            ModuleItem::FunctionDeclaration(fd) if fd.name.scopes.is_empty() => {
                 local_names.insert(fd.name.name.name.clone());
             }
-            ModuleItem::TaskDeclaration(td) if td.interface_port.is_none() => {
+            ModuleItem::TaskDeclaration(td)
+                if td.interface_port.is_none() && td.name.scopes.is_empty() =>
+            {
                 local_names.insert(td.name.name.name.clone());
             }
             ModuleItem::AlwaysConstruct(ac) => {
@@ -954,10 +956,13 @@ pub(super) fn prepare_module_items(
                     local_names.insert(decl.name.name.clone());
                 }
             }
-            ModuleItem::FunctionDeclaration(fd) => {
+            // §8.24: an out-of-block body (`function C::f`) declares no name here.
+            ModuleItem::FunctionDeclaration(fd) if fd.name.scopes.is_empty() => {
                 local_names.insert(fd.name.name.name.clone());
             }
-            ModuleItem::TaskDeclaration(td) if td.interface_port.is_none() => {
+            ModuleItem::TaskDeclaration(td)
+                if td.interface_port.is_none() && td.name.scopes.is_empty() =>
+            {
                 local_names.insert(td.name.name.name.clone());
             }
             // §23.6: a named block of a process is a scope of this module:
@@ -1443,16 +1448,16 @@ fn prepare_body_operands(items: &[ModuleItem], sampled: &mut std::collections::H
     }
     let mut expr = |e: &Expression| {
         for_each_sub_expr(e, &mut |x| match &x.kind {
-            ExprKind::Number(n) => fill(n),
-            ExprKind::SystemCall { name, args }
-                if matches!(name.as_str(), "$past" | "$rose" | "$fell" | "$stable" | "$changed" | "$sampled") =>
-            {
+            ExprKind::Number(bx_number) => { let n = &**bx_number; fill(n) },
+            ExprKind::SystemCall(bx_system_call)
+                if matches!(bx_system_call.name.as_str(), "$past" | "$rose" | "$fell" | "$stable" | "$changed" | "$sampled") =>
+            {let (_name, args) = (&bx_system_call.name, &bx_system_call.args);
                 if let Some(operand) = args.first() {
                     for_each_sub_expr(operand, &mut |e| {
-                        if let ExprKind::Ident(h) = &e.kind
-                            && h.root.is_none()
-                            && let Some(seg) = h.path.first()
-                        {
+                        if let ExprKind::Ident(bx_ident1) = &e.kind
+                            && (&**bx_ident1).root.is_none()
+                            && let Some(seg) = (&**bx_ident1).path.first()
+                        { let _h = &**bx_ident1;
                             sampled.insert(seg.name.name.clone());
                         }
                     });
@@ -1671,7 +1676,10 @@ mod prepared_process_ownership_tests {
             let StatementKind::BlockingAssign { rvalue, .. } = &stmt.kind else {
                 panic!("assignment expected");
             };
-            let ExprKind::Number(NumberLiteral::Integer { cached_val, .. }) = &rvalue.kind else {
+            let ExprKind::Number(__nb) = &rvalue.kind else {
+                panic!("integer literal expected");
+            };
+            let NumberLiteral::Integer { cached_val, .. } = &**__nb else {
                 panic!("integer literal expected");
             };
             assert_eq!(cached_val.get(), expected);

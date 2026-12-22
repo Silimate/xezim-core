@@ -113,8 +113,8 @@ pub fn slice_array_assign_parts(
     decl_dims: Option<&crate::shared_names::SharedSliceMap<(i64, i64)>>,
     params: &HashMap<String, Value>,
 ) -> Option<Vec<ContinuousAssignment>> {
-    if !matches!(lhs.kind, ExprKind::RangeSelect { .. })
-        && !matches!(rhs.kind, ExprKind::RangeSelect { .. })
+    if !matches!(lhs.kind, ExprKind::RangeSelect(_))
+        && !matches!(rhs.kind, ExprKind::RangeSelect(_))
     {
         return None;
     }
@@ -223,19 +223,19 @@ pub fn concat_array_assign_parts(
     let mut rhs_elems: Vec<Expression> = Vec::with_capacity(lhs_elems.len());
     for item in items {
         match &item.kind {
-            ExprKind::Ident(h) => match whole_name(h) {
+            ExprKind::Ident(bx_ident) => { let h = &**bx_ident; match whole_name(h) {
                 Some(n) if names_array(&n) => rhs_elems.extend(side(item, false)?),
                 Some(_) => rhs_elems.push(item.clone()),
                 None => return None,
-            },
-            ExprKind::RangeSelect { expr: base, .. } => match &base.kind {
-                ExprKind::Ident(h) if whole_name(h).is_some_and(|n| names_array(&n)) => {
+            } },
+            ExprKind::RangeSelect(bx_range_select) => { let base = &bx_range_select.expr; match &base.kind {
+                ExprKind::Ident(bx_ident1) if whole_name(&**bx_ident1).is_some_and(|n| names_array(&n)) => { let _h = &**bx_ident1;
                     rhs_elems.extend(side(item, false)?)
                 }
                 // A part-select of a packed vector is one element.
-                ExprKind::Ident(h) if whole_name(h).is_some() => rhs_elems.push(item.clone()),
+                ExprKind::Ident(bx_ident2) if whole_name(&**bx_ident2).is_some() => { let _h = &**bx_ident2; rhs_elems.push(item.clone()) },
                 _ => return None,
-            },
+            } },
             ExprKind::Index { .. } => {
                 // The selects down to the array (`m[i][j]` has two).
                 let mut base = item;
@@ -316,15 +316,16 @@ pub fn concat_array_assign_parts(
                         span,
                     );
                     rhs_elems.push(Expression::new(
-                        ExprKind::SystemCall {
+                        ExprKind::SystemCall(Box::new(SystemCallData {
                             name: "$__xz_type_cast".to_string(),
                             args: vec![target, value.clone()],
-                        },
+                        })),
                         span,
                     ));
                 }
             }
-            ExprKind::AssignmentPattern(_) | ExprKind::MemberAccess { .. } => return None,
+            ExprKind::AssignmentPattern(_) => return None,
+            ExprKind::MemberAccess(_bx_member_access) => return None,
             // §10.10.3: nested braces are a self-determined concatenation
             // evaluated as one element, just like other scalar expressions.
             _ => rhs_elems.push(item.clone()),
@@ -417,7 +418,7 @@ fn slice_side_elems(
         const_eval_i64_with_params(x, Some(params))
     };
     match &e.kind {
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(bx_ident3) => { let h = &**bx_ident3;
             let name = name_of(h)?;
             let (left, right) = bounds(&name)?;
             let idx: Vec<i64> = if left >= right {
@@ -427,12 +428,7 @@ fn slice_side_elems(
             };
             Some(idx.into_iter().map(|i| index_expr(e.clone(), i)).collect())
         }
-        ExprKind::RangeSelect {
-            expr: base,
-            kind,
-            left: sl,
-            right: sr,
-        } => {
+        ExprKind::RangeSelect(bx_range_select1) => {let (base, kind, sl, sr) = (&bx_range_select1.expr, &bx_range_select1.kind, &bx_range_select1.left, &bx_range_select1.right);
             let ExprKind::Ident(h) = &base.kind else {
                 return None;
             };
@@ -648,10 +644,10 @@ impl ElaboratedModule {
             None
         };
         // Case 1: whole-array `assign dst = src;` (1-D, 2-D, or N-D).
-        if let (ExprKind::Ident(lh), ExprKind::Ident(rh)) = (&lhs.kind, &rhs.kind)
-            && dotted(lh)
-            && dotted(rh)
-        {
+        if let (ExprKind::Ident(bx_ident4), ExprKind::Ident(bx_ident5)) = (&lhs.kind, &rhs.kind)
+            && dotted(&**bx_ident4)
+            && dotted(&**bx_ident5)
+        { let lh = &**bx_ident4; let rh = &**bx_ident5;
             let ln = dotted_name(lh);
             let rn = dotted_name(rh);
             if is_plain_fixed(&ln)
@@ -664,12 +660,12 @@ impl ElaboratedModule {
             }
         }
         // Case 2: constant 1-D slice `assign dst[a:b] = src[c:d];` (or whole 1-D side).
-        if matches!(lhs.kind, ExprKind::RangeSelect { .. })
-            || matches!(rhs.kind, ExprKind::RangeSelect { .. })
+        if matches!(lhs.kind, ExprKind::RangeSelect(_))
+            || matches!(rhs.kind, ExprKind::RangeSelect(_))
         {
             let side_const_len = |e: &Expression| -> Option<(String, usize)> {
                 match &e.kind {
-                    ExprKind::Ident(h) if dotted(h) => {
+                    ExprKind::Ident(bx_ident6) if dotted(&**bx_ident6) => { let h = &**bx_ident6;
                         let n = dotted_name(h);
                         if !is_plain_fixed(&n) {
                             return None;
@@ -680,12 +676,7 @@ impl ElaboratedModule {
                         }
                         Some((n, (hi - lo + 1) as usize))
                     }
-                    ExprKind::RangeSelect {
-                        expr: base,
-                        kind,
-                        left,
-                        right,
-                    } => {
+                    ExprKind::RangeSelect(bx_range_select2) => {let (base, kind, left, right) = (&bx_range_select2.expr, &bx_range_select2.kind, &bx_range_select2.left, &bx_range_select2.right);
                         let ExprKind::Ident(h) = &base.kind else {
                             return None;
                         };
@@ -741,12 +732,12 @@ impl ElaboratedModule {
             }
         }
         // Case 3: constant row `assign dst = src[row];`.
-        if let (ExprKind::Ident(lh), ExprKind::Index { expr, index }) = (&lhs.kind, &rhs.kind)
-            && let ExprKind::Ident(rh) = &expr.kind
-            && let ([l], [r]) = (lh.path.as_slice(), rh.path.as_slice())
+        if let (ExprKind::Ident(bx_ident7), ExprKind::Index { expr, index }) = (&lhs.kind, &rhs.kind)
+            && let ExprKind::Ident(bx_ident8) = &expr.kind
+            && let ([l], [r]) = ((&**bx_ident7).path.as_slice(), (&**bx_ident8).path.as_slice())
             && l.selects.is_empty()
             && r.selects.is_empty()
-        {
+        { let _lh = &**bx_ident7; let _rh = &**bx_ident8;
             let (ln, rn) = (&l.name.name, &r.name.name);
             if is_plain_fixed(ln)
                 && is_plain_fixed(rn)
@@ -1073,8 +1064,8 @@ fn pattern_leaves(
         .all(|it| matches!(it, AssignmentPatternItem::Ordered(_)));
     if ordered {
         if let [AssignmentPatternItem::Ordered(only)] = items.as_slice()
-            && let ExprKind::Replication { count, exprs } = &only.kind
-        {
+            && let ExprKind::Replication(bx_replication) = &only.kind
+        {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
             let c = const_eval_i64_with_params(count, params)?;
             for _ in 0..c.max(0) {
                 flat.extend(exprs.iter());
@@ -1271,6 +1262,162 @@ fn make_multi_index_expr(name: &str, idx: &[i64]) -> Expression {
     e
 }
 
+/// Declared dimensions in left-to-right order and the packed element width.
+pub(super) fn fixed_array_shape(
+    elab: &ElaboratedModule,
+    name: &str,
+) -> Option<(Vec<(i64, i64)>, u32)> {
+    if elab.dynamic_arrays.contains(name)
+        || elab.queue_vars.contains(name)
+        || elab.associative_arrays.contains_key(name)
+    {
+        return None;
+    }
+    let (mut dims, width) = if let Some(&(lo, hi, width)) = elab.arrays.get(name) {
+        let bounds = if elab.descending_arrays.contains(name) { (hi, lo) } else { (lo, hi) };
+        (vec![bounds], width)
+    } else if let Some(&(outer, inner, width)) = elab.arrays_2d.get(name) {
+        (vec![outer, inner], width)
+    } else {
+        let (dims, width) = elab.arrays_nd.get(name)?;
+        (dims.clone(), *width)
+    };
+    if let Some(declared) = elab.unpacked_decl_dims.get(name)
+        && declared.len() == dims.len()
+    {
+        dims.copy_from_slice(declared);
+    }
+    Some((dims, width))
+}
+
+pub(super) fn fixed_array_indices(
+    elab: &ElaboratedModule,
+    expr: &Expression,
+) -> Option<(String, Vec<i64>)> {
+    let mut cur = expr;
+    let mut indices = Vec::new();
+    while let ExprKind::Index { expr, index } = &cur.kind {
+        if !is_const_expr(index, &elab.parameters) {
+            return None;
+        }
+        indices.push(eval_const_expr_val(index, &elab.parameters).to_index()?);
+        cur = expr;
+    }
+    indices.reverse();
+    Some((whole_net_ident_name(cur)?, indices))
+}
+
+type FixedSlice = (String, Vec<i64>, Vec<(i64, i64)>);
+
+fn fixed_slice_layout(elab: &ElaboratedModule, expr: &Expression) -> Option<FixedSlice> {
+    let range = if let ExprKind::RangeSelect(select) = &expr.kind { Some(select) } else { None };
+    let (name, indices) = fixed_array_indices(elab, range.map_or(expr, |r| &r.expr))?;
+    let (dims, _) = fixed_array_shape(elab, &name)?;
+    let remaining = dims.get(indices.len()..)?;
+    if remaining.is_empty()
+        || !indices.iter().zip(&dims).all(|(&i, &(l, r))| (l.min(r)..=l.max(r)).contains(&i))
+    {
+        return None;
+    }
+    let mut remaining = remaining.to_vec();
+    if let Some(select) = range {
+        let bound = |expr| {
+            is_const_expr(expr, &elab.parameters)
+                .then(|| eval_const_expr_val(expr, &elab.parameters))?
+                .to_index()
+        };
+        let (left, right) = (bound(&select.left)?, bound(&select.right)?);
+        let (dl, dr) = remaining[0];
+        let (l, r) = match select.kind {
+            RangeKind::Constant => (left, right),
+            RangeKind::IndexedUp | RangeKind::IndexedDown if right > 0 => {
+                let (lo, hi) = if matches!(select.kind, RangeKind::IndexedUp) {
+                    (left, left.checked_add(right - 1)?)
+                } else {
+                    (left.checked_sub(right - 1)?, left)
+                };
+                if dl <= dr { (lo, hi) } else { (hi, lo) }
+            }
+            _ => return None,
+        };
+        if l.min(r) < dl.min(dr) || l.max(r) > dl.max(dr) {
+            return None;
+        }
+        remaining[0] = (l, r);
+    }
+    Some((name, indices, remaining))
+}
+
+/// §7.4.6, §10.3.1 and §10.9.1: lower a fixed unpacked slice into
+/// independent element drivers before resolving nets. Otherwise a slice
+/// assignment can overwrite another driver's contribution to a shared cell.
+fn fixed_slice_assign_parts(
+    elab: &ElaboratedModule,
+    lhs: &Expression,
+    rhs: &Expression,
+    delay: u64,
+) -> Option<Vec<ContinuousAssignment>> {
+    if !matches!(lhs.kind, ExprKind::RangeSelect(_))
+        && !matches!(rhs.kind, ExprKind::RangeSelect(_))
+    {
+        return None;
+    }
+    let (name, prefix, dims) = fixed_slice_layout(elab, lhs)?;
+    let shape = |dims: &[(i64, i64)]| -> Option<Vec<u64>> {
+        let lengths: Vec<_> = dims.iter().map(|&(l, r)| l.abs_diff(r).checked_add(1)).collect::<Option<_>>()?;
+        let total = lengths.iter().try_fold(1u64, |a, &b| a.checked_mul(b))?;
+        (total <= 4096).then_some(lengths)
+    };
+    let dst_shape = shape(&dims)?;
+    let pattern = peel_unpacked_typed_pattern(rhs);
+    if matches!(pattern.kind, ExprKind::AssignmentPattern(_)) {
+        let element = elab.var_decl_types.get(&name);
+        let mut out = Vec::new();
+        pattern_leaves(pattern, &dims, &mut prefix.clone(), &mut out,
+            Some(&elab.parameters), element, Some(elab))?;
+        return Some(out.into_iter().map(|(indices, value, inherited)| {
+            let rhs = if inherited { packed_default_value(value, element) } else { value };
+            ContinuousAssignment::with_delay(make_multi_index_expr(&name, &indices), rhs, delay)
+        }).collect());
+    }
+    // Keep the existing 1-D bulk-copy lowering and its dynamic RHS handling.
+    let (src, src_prefix, src_dims) = fixed_slice_layout(elab, rhs)?;
+    if prefix.is_empty() && src_prefix.is_empty() && dims.len() == 1 && src_dims.len() == 1 {
+        return None;
+    }
+    if dst_shape != shape(&src_dims)? {
+        return None;
+    }
+    fn cells(
+        name: &str,
+        dims: &[(i64, i64)],
+        indices: &mut Vec<i64>,
+        out: &mut Vec<Expression>,
+    ) {
+        let Some((&(l, r), rest)) = dims.split_first() else {
+            out.push(make_multi_index_expr(name, indices));
+            return;
+        };
+        let mut visit = |i| {
+            indices.push(i);
+            cells(name, rest, indices, out);
+            indices.pop();
+        };
+        if l <= r {
+            (l..=r).for_each(&mut visit);
+        } else {
+            (r..=l).rev().for_each(&mut visit);
+        }
+    }
+    let mut targets = Vec::new();
+    let mut sources = Vec::new();
+    cells(&name, &dims, &mut prefix.clone(), &mut targets);
+    cells(&src, &src_dims, &mut src_prefix.clone(), &mut sources);
+    Some(targets.into_iter().zip(sources).map(|(lhs, rhs)| {
+        ContinuousAssignment::with_delay(lhs, rhs, delay)
+    }).collect())
+}
+
 /// Pure expansion of a whole-array, slice, or concat unpacked-array continuous
 /// assign into element assignments, preserving all driver metadata.
 pub(super) fn expanded_array_assign_parts(
@@ -1291,8 +1438,8 @@ pub(super) fn element_array_assign_parts(
     elab: &ElaboratedModule,
 ) -> Option<Vec<ContinuousAssignment>> {
     let (lhs, rhs, delay) = (driver.lhs_expr(), driver.rhs_expr(), driver.delay());
-    let mut parts = elab
-        .whole_array_driver_parts(&lhs, &rhs, delay, &elab.unpacked_decl_dims)
+    let mut parts = fixed_slice_assign_parts(elab, &lhs, &rhs, delay)
+        .or_else(|| elab.whole_array_driver_parts(&lhs, &rhs, delay, &elab.unpacked_decl_dims))
         .or_else(|| {
             slice_array_assign_parts(
                 &lhs,

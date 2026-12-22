@@ -9,10 +9,15 @@ pub fn elaborate_module_with_defs(
     seed_ooc_constraints: &[(String, String, Vec<crate::ast::decl::ConstraintItem>)],
 ) -> Result<ElaboratedModule, String> {
     PACKED_WIDTH_ERROR.with(|slot| slot.take());
+    clear_class_const_error();
     let _design_ast_blob_guard = DesignAstBlobGuard::enter();
     let _oom_trace = crate::oom_trace::session();
     let _oom_definition = crate::oom_trace::definition(module, "elaborate module", module.name());
     let _top_decl_types = crate::decl_types::top_decl_types_scope();
+    register_definition_params(
+        module.name(),
+        std::iter::once(&module).chain(all_defs.into_iter().flat_map(|d| d.values())),
+    );
     let mut elab = ElaboratedModule::new(module.name().to_string());
     elab.default_net_type = module.default_net_type();
     elab.default_automatic = matches!(module.lifetime(), Some(Lifetime::Automatic));
@@ -21,6 +26,11 @@ pub fn elaborate_module_with_defs(
     // apply to a name declared LATER). Check every data expression, including
     // call arguments and event/assertion expressions.
     validate_module_data_declarations(Some(module), all_defs, top_level_imports)?;
+    // §11.13 / issue #2029 #7: package-level `let` recursion (direct or
+    // mutual) is caught here, matching the reference simulator's
+    // reject-at-elaboration; module-scope lets are already rejected by the
+    // §23.11.1 forward-reference walk above.
+    validate_package_let_recursion(all_defs)?;
     // §20.6.2/§20.7: the module's declarations answer `$bits` and the array
     // queries in its constant expressions for the whole elaboration.
     DECL_SHAPES_CACHE.with(|c| c.borrow_mut().clear());
@@ -84,7 +94,7 @@ pub fn elaborate_module_with_defs(
         // parameter "resolved to -6" and five 7-bit fields clamping to 1 bit,
         // narrowing a struct port's testbench side by exactly 30 bits while
         // the DUT side (healed by the child fixpoint) stayed correct.
-        hoist_package_params(defs, &mut elab);
+        hoist_package_params(defs, &mut elab)?;
         // §8.23: class constants next, so a `cls::N` dimension sizes before
         // any class or module declaration is elaborated.
         hoist_class_consts(defs, &mut elab);
@@ -124,7 +134,7 @@ pub fn elaborate_module_with_defs(
                     if matches!(data_type, DataType::TypeReference { .. } | DataType::Struct(_))
                     && assignments.iter().any(|a| !a.dimensions.is_empty())))))
         }) {
-            hoist_package_params(defs, &mut elab);
+            hoist_package_params(defs, &mut elab)?;
         }
         for def in defs.values() {
             match def {
@@ -144,6 +154,11 @@ pub fn elaborate_module_with_defs(
                         c.name.name.clone(),
                         std::sync::Arc::new(elaborate_class_with_params(c, Some(&elab.parameters))),
                     );
+                    // Nested classes under their scoped keys too, so a
+                    // check that walks every class body (abstract `new`,
+                    // §8.21) reaches `Outer::Inner`'s methods even when
+                    // nothing instantiates the outer class.
+                    register_nested_classes(c, &c.name.name, &mut elab)?;
                     // §18.5.1: a `constraint Class::name {...}` written at
                     // $unit scope fills this class's extern prototype.
                     for (cn, nn, items) in seed_ooc_constraints {
@@ -217,13 +232,26 @@ pub fn elaborate_module_with_defs(
                                 );
                                 // Compute the elaborated class before taking
                                 // `&mut elab.classes`, so no parameter-snapshot
-                                // clone is needed.
-                                if !elab.classes.contains_key(&c.name.name) {
-                                    let cls = std::sync::Arc::new(elaborate_class_with_params(
-                                        c,
-                                        Some(&elab.parameters),
-                                    ));
-                                    elab.classes.insert(c.name.name.clone(), cls);
+                                // clone is needed. Always register the
+                                // qualified `pkg::Class` key — it is the
+                                // class's identity when another package (or
+                                // the compilation unit) declares a same-named
+                                // class, and checks keyed by it (abstract
+                                // `new`, §8.21) must not fall back to whichever
+                                // same-named class took the bare key. The bare
+                                // key keeps its first registration.
+                                let cls = std::sync::Arc::new(elaborate_class_with_params(
+                                    c,
+                                    Some(&elab.parameters),
+                                ));
+                                elab.classes
+                                    .insert(format!("{}::{}", p.name.name, c.name.name), cls.clone());
+                                elab.classes.entry(c.name.name.clone()).or_insert(cls);
+                                for key in register_nested_classes(c, &c.name.name, &mut elab)? {
+                                    let qualified = format!("{}::{}", p.name.name, key);
+                                    if let Some(existing) = elab.classes.get(&key).cloned() {
+                                        elab.classes.insert(qualified, existing);
+                                    }
                                 }
                             }
                             // Hoist package typedefs (loads enum members + typedef
@@ -274,7 +302,7 @@ pub fn elaborate_module_with_defs(
         // (`localparam cache_type_t T = config_pkg::WT`) folded to 0 — and a
         // struct parameter built from it (CVA6's `DCacheType`) picked the
         // wrong generate branch. Then the struct parameters themselves.
-        hoist_package_params(defs, &mut elab);
+        hoist_package_params(defs, &mut elab)?;
         hoist_package_struct_params(defs, &mut elab);
         // §6.19, §26.3: a `$unit` enum member initialized from a package
         // parameter that this hoist has just settled (`A = p::K`, with
@@ -509,6 +537,11 @@ pub fn elaborate_module_with_defs(
                     resolve_type_width(data_type, Some(&elab.parameters), Some(&elab.typedefs));
                 let base_signed = is_type_signed_resolved(data_type, &elab.typedef_types);
                 let base_is_real = is_type_real_resolved(data_type, &elab.typedef_types);
+                // §6.16: a `string` parameter's index selects a character
+                // in a constant expression (`names_string_param`).
+                if is_type_string_resolved(data_type, &elab.typedef_types) {
+                    tls_mark_scope_string_param(&assign.name.name);
+                }
 
                 // IEEE 1800-2017 §6.20: a struct/union-typed parameter whose
                 // value is an assignment pattern (`parameter cfg_t C = '{f:v}`)
@@ -521,6 +554,18 @@ pub fn elaborate_module_with_defs(
                     &elab.typedef_types,
                 );
                 let ov = param_overrides.get(&assign.name.name).cloned();
+                // §6.20.1 (issue #2029 #1): a tagged-union initializer for a
+                // data parameter is not a constant — the reference rejects it
+                // (`localparam u_t P = tagged V 3;`). Reject instead of
+                // folding the `tagged` constructor to 0.
+                if let Some(init) = &assign.init
+                    && param_init_is_tagged_value(init)
+                {
+                    return Err(format!(
+                        "Parameter value must be constant: parameter '{}' is initialized with a tagged union value, which cannot be a parameter (IEEE 1800-2023 §6.20)",
+                        assign.name.name
+                    ));
+                }
                 let res = resolve_param_decl_value(
                     &mut elab,
                     data_type,
@@ -550,7 +595,7 @@ pub fn elaborate_module_with_defs(
                     && param_overrides.get(&assign.name.name).is_none()
                 {
                     if let Some(init) = &assign.init {
-                        if let ExprKind::Number(NumberLiteral::UnbasedUnsized(c)) = &init.kind {
+                        if let ExprKind::Number(bx_number) = &init.kind && matches!(&**bx_number, NumberLiteral::UnbasedUnsized(_c)) { let NumberLiteral::UnbasedUnsized(c) = &**bx_number else { unreachable!() };
                             // §6.20.2 self-determined: 1-bit, unsigned, plain.
                             val = Value::fill_of(*c);
                             val.is_fill = false;
@@ -882,6 +927,17 @@ pub fn elaborate_module_with_defs(
                             DataType::Implicit { dimensions, .. } if dimensions.is_empty()
                         );
                         for assign in assignments {
+                            // §6.20 (issue #2029 #1): reject a package data
+                            // parameter initialized with a tagged-union value,
+                            // which is not a legal constant.
+                            if let Some(init) = &assign.init
+                                && param_init_is_tagged_value(init)
+                            {
+                                return Err(format!(
+                                    "Parameter value must be constant: parameter '{}' is initialized with a tagged union value, which cannot be a parameter (IEEE 1800-2023 §6.20)",
+                                    assign.name.name
+                                ));
+                            }
                             if register_visible_array_param(
                                 &mut elab,
                                 &p.name.name,
@@ -2048,12 +2104,7 @@ pub fn elaborate_module_with_defs(
                             if is_signed {
                                 existing.is_signed = true;
                             }
-                            register_net_type(
-                                &mut elab,
-                                &decl.name.name,
-                                nd.net_type,
-                                Some(&nd.data_type),
-                            );
+                            register_declared_net(&mut elab, &decl.name.name, nd);
                             // §10.3.1: the net declaration's initializer is a
                             // continuous assignment — it was dropped when the
                             // name was already declared as a port, leaving
@@ -2112,7 +2163,7 @@ pub fn elaborate_module_with_defs(
                     // §6.6.1: an undriven wire reads high-impedance — nets
                     // default to Z, not X (bits with drivers are overwritten
                     // at the first settle; bits nothing drives stay z).
-                    register_net_type(&mut elab, &decl.name.name, nd.net_type, Some(&nd.data_type));
+                    register_declared_net(&mut elab, &decl.name.name, nd);
                     let init_value = default_net_value(nd.net_type, w, is_real);
                     let sig = Signal {
                         is_const: false,
@@ -3527,15 +3578,13 @@ pub fn elaborate_module_with_defs(
                                         ExprKind::Index {
                                             expr: Box::new(make_ident_expr(&decl.name.name)),
                                             index: Box::new(Expression::new(
-                                                ExprKind::Number(
-                                                    crate::ast::expr::NumberLiteral::Integer {
+                                                ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                                                         size: None,
                                                         signed: false,
                                                         base: crate::ast::expr::NumberBase::Decimal,
                                                         value: idx_i.to_string(),
                                                         cached_val: crate::ast::cache::LiteralCache::new(None),
-                                                    },
-                                                ),
+                                                    })),
                                                 Span::dummy(),
                                             )),
                                         },
@@ -4446,6 +4495,18 @@ pub fn elaborate_module_with_defs(
                         // registry (package `let`s imported under bare names so
                         // far) before resolving this parameter's value.
                         crate::elaborate::set_let_fallback(&elab.lets);
+                        // §6.20 (issue #2029 #1): a body localparam/parameter
+                        // initialized with a tagged-union value is not a legal
+                        // constant; the reference rejects it. Reject rather
+                        // than folding the `tagged` constructor to 0.
+                        if let Some(init) = &assign.init
+                            && param_init_is_tagged_value(init)
+                        {
+                            return Err(format!(
+                                "Parameter value must be constant: localparam '{}' is initialized with a tagged union value, which cannot be a parameter (IEEE 1800-2023 §6.20)",
+                                assign.name.name
+                            ));
+                        }
                         let res = resolve_param_decl_value(
                             &mut elab,
                             data_type,
@@ -4481,9 +4542,9 @@ pub fn elaborate_module_with_defs(
                             && !elab.parameters.contains_key(&assign.name.name)
                         {
                             if let Some(init) = &assign.init {
-                                if let ExprKind::Number(NumberLiteral::UnbasedUnsized(c)) =
-                                    &init.kind
-                                {
+                                if let ExprKind::Number(bx_number1) =
+                                    &init.kind && matches!(&**bx_number1, NumberLiteral::UnbasedUnsized(_c))
+                                { let NumberLiteral::UnbasedUnsized(c) = &**bx_number1 else { unreachable!() };
                                     val = Value::fill_of(*c);
                                     val.is_fill = false; // materialize at 1 bit
                                     // The registered signal must match, or a
@@ -4863,7 +4924,7 @@ pub fn elaborate_module_with_defs(
                     // §10.3.1 / §21.2.1.5: record the drive strength pair on
                     // the target net so `%v` can report it (e.g. "Pu0").
                     if let Some(s) = &ca.strength {
-                        if let ExprKind::Ident(h) = &lhs.kind {
+                        if let ExprKind::Ident(bx_ident) = &lhs.kind { let h = &**bx_ident;
                             if h.path.len() == 1 {
                                 let mut s1 = String::new();
                                 let mut s0 = String::new();
@@ -5682,6 +5743,7 @@ pub fn elaborate_module_with_defs(
     });
 
     check_packed_widths()?;
+    check_class_const_error()?;
     Ok(elab)
 }
 
@@ -5707,7 +5769,7 @@ fn init_refers_to_deferred_pkg_let(
             return;
         }
         match &e.kind {
-            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+            ExprKind::Ident(bx_ident1) if (&**bx_ident1).path.len() == 1 && (&**bx_ident1).path[0].selects.is_empty() => { let h = &**bx_ident1;
                 let bare = h.path[0].name.name.as_str();
                 if !params.contains_key(bare)
                     && lets.keys().any(|k| {
@@ -5760,6 +5822,10 @@ fn preseed_param_fixpoint(
             let base_is_real = is_type_real_resolved(data_type, &elab.typedef_types);
             // §6.20.2: a typedef'd signed type gives the parameter its sign.
             let base_signed = is_type_signed_resolved(data_type, &elab.typedef_types);
+            // §6.16: see `names_string_param`.
+            if is_type_string_resolved(data_type, &elab.typedef_types) {
+                tls_mark_scope_string_param(name);
+            }
             let res = resolve_param_decl_value(
                 elab,
                 data_type,
@@ -5821,13 +5887,13 @@ fn real_cast_expr(e: Expression) -> Expression {
         span,
     };
     Expression::new(
-        ExprKind::SystemCall {
+        ExprKind::SystemCall(Box::new(SystemCallData {
             name: "$__xz_type_cast".to_string(),
             args: vec![
                 Expression::new(ExprKind::TypeLiteral(Box::new(real)), span),
                 e,
             ],
-        },
+        })),
         span,
     )
 }
@@ -5843,7 +5909,7 @@ fn names_any(e: &Expression) -> bool {
             then_expr,
             else_expr,
         } => names_any(condition) || names_any(then_expr) || names_any(else_expr),
-        ExprKind::SystemCall { args, .. } => args.iter().any(names_any),
+        ExprKind::SystemCall(bx_system_call) => { let args = &bx_system_call.args; args.iter().any(names_any) },
         _ => true,
     }
 }

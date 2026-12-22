@@ -10,7 +10,10 @@ pub(super) fn elaborate_items(
     // Classes declared in THIS body must be visible to each other's `extends`.
     let local_defs = defs_with_local_classes(items, all_defs);
     let cls_defs = local_defs.as_ref().or(all_defs);
-    for item in items {
+    // §8.24: `link_extern_methods` sees only the top's own items, not which
+    // generate blocks (§27.5) were taken.
+    let extern_bodies = ExternBodies::of(items);
+    for (item_at, item) in items.iter().enumerate() {
         match item {
             ModuleItem::PortDeclaration(pd) => {
                 if let Some(nt) = pd.net_type {
@@ -179,7 +182,7 @@ pub(super) fn elaborate_items(
                     if let Some(d) = net_delay_of(decl, nd, &elab.parameters) {
                         elab.net_delays.insert(decl.name.name.clone(), d);
                     }
-                    register_net_type(elab, &decl.name.name, nd.net_type, Some(&nd.data_type));
+                    register_declared_net(elab, &decl.name.name, nd);
                     let init_value = default_net_value(nd.net_type, width, is_real);
                     let sig = Signal {
                         is_const: false,
@@ -809,15 +812,13 @@ pub(super) fn elaborate_items(
                                         ExprKind::Index {
                                             expr: Box::new(make_ident_expr(&decl.name.name)),
                                             index: Box::new(Expression::new(
-                                                ExprKind::Number(
-                                                    crate::ast::expr::NumberLiteral::Integer {
+                                                ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                                                         size: None,
                                                         signed: false,
                                                         base: crate::ast::expr::NumberBase::Decimal,
                                                         value: idx_i.to_string(),
                                                         cached_val: crate::ast::cache::LiteralCache::new(None),
-                                                    },
-                                                ),
+                                                    })),
                                                 Span::dummy(),
                                             )),
                                         },
@@ -1046,6 +1047,8 @@ pub(super) fn elaborate_items(
                     if is_type_string_resolved(data_type, &elab.typedef_types) {
                         for a in assignments {
                             elab.string_signals.insert(a.name.name.clone());
+                            // §6.16: see `names_string_param`.
+                            tls_mark_scope_string_param(&a.name.name);
                         }
                     }
                     let implicit = matches!(data_type, DataType::Implicit { dimensions, .. } if dimensions.is_empty());
@@ -1103,9 +1106,9 @@ pub(super) fn elaborate_items(
                         if !elab.parameters.contains_key(&assign.name.name) {
                             if implicit
                                 && let Some(init) = &assign.init
-                                && let ExprKind::Number(NumberLiteral::UnbasedUnsized(c)) =
-                                    &init.kind
-                            {
+                                && let ExprKind::Number(bx_number) =
+                                    &init.kind && matches!(&**bx_number, NumberLiteral::UnbasedUnsized(_c))
+                            { let NumberLiteral::UnbasedUnsized(c) = &**bx_number else { unreachable!() };
                                 // §6.20.2 self-determined: 1-bit, unsigned, plain.
                                 let mut pv = Value::fill_of(*c);
                                 pv.is_fill = false;
@@ -1235,7 +1238,7 @@ pub(super) fn elaborate_items(
                     // §10.3.1 / §21.2.1.5: record the drive strength pair on
                     // the target net so `%v` can report it (e.g. "Pu0").
                     if let Some(s) = &ca.strength {
-                        if let ExprKind::Ident(h) = &lhs.kind {
+                        if let ExprKind::Ident(bx_ident) = &lhs.kind { let h = &**bx_ident;
                             if h.path.len() == 1 {
                                 let mut s1 = String::new();
                                 let mut s0 = String::new();
@@ -1473,6 +1476,7 @@ pub(super) fn elaborate_items(
                 // registered).
                 register_class_enum_members(cd, elab);
                 register_class_scoped_typedef_aliases(cd, None, elab);
+                let cd = &*extern_bodies.complete(item_at, cd, &elab.typedef_types)?;
                 let cls =
                     std::sync::Arc::new(elaborate_class_with_params(cd, Some(&elab.parameters)));
                 elab.classes.insert(cd.name.name.clone(), cls);

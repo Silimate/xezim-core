@@ -7,13 +7,13 @@ use super::*;
 pub(super) fn genvar_const_expr(value: i64) -> Expression {
     // §27.4: the implicit genvar localparam is a signed integer.
     Expression::new(
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(Box::new(NumberLiteral::Integer {
             size: Some(32),
             signed: true,
             base: NumberBase::Decimal,
             value: value.to_string(),
             cached_val: crate::ast::cache::LiteralCache::new(Some((value as u64, 0u64, 32u32))),
-        }),
+        })),
         Span::dummy(),
     )
 }
@@ -53,34 +53,51 @@ pub(super) fn visit_declared_enum_members(
     f: &mut dyn FnMut(&Identifier),
 ) {
     use crate::scope_tree::for_each_enum_member;
-    fn param(p: &ParameterDeclaration, f: &mut dyn FnMut(&Identifier)) {
+    // §6.19.2: header parameters and body `localparam`s bound the
+    // name ranges.
+    let scope = param_scope(
+        items.iter().filter_map(|it| match it {
+            ModuleItem::ParameterDeclaration(p) | ModuleItem::LocalparamDeclaration(p) => Some(p),
+            _ => None,
+        }),
+        &param_scope(params.iter(), &HashMap::default()),
+    );
+    fn param(
+        p: &ParameterDeclaration,
+        scope: &HashMap<String, Value>,
+        f: &mut dyn FnMut(&Identifier),
+    ) {
         if let ParameterKind::Data { data_type, .. } = &p.kind {
-            for_each_enum_member(data_type, f);
+            for_each_enum_member(data_type, scope, f);
         }
     }
-    fn body(items: &[ModuleItem], f: &mut dyn FnMut(&Identifier)) {
+    fn body(
+        items: &[ModuleItem],
+        scope: &HashMap<String, Value>,
+        f: &mut dyn FnMut(&Identifier),
+    ) {
         for item in items {
             match item {
-                ModuleItem::TypedefDeclaration(t) => for_each_enum_member(&t.data_type, f),
-                ModuleItem::DataDeclaration(d) => for_each_enum_member(&d.data_type, f),
-                ModuleItem::NetDeclaration(d) => for_each_enum_member(&d.data_type, f),
-                ModuleItem::PortDeclaration(d) => for_each_enum_member(&d.data_type, f),
-                ModuleItem::NettypeDeclaration(n) => for_each_enum_member(&n.data_type, f),
+                ModuleItem::TypedefDeclaration(t) => for_each_enum_member(&t.data_type, scope, f),
+                ModuleItem::DataDeclaration(d) => for_each_enum_member(&d.data_type, scope, f),
+                ModuleItem::NetDeclaration(d) => for_each_enum_member(&d.data_type, scope, f),
+                ModuleItem::PortDeclaration(d) => for_each_enum_member(&d.data_type, scope, f),
+                ModuleItem::NettypeDeclaration(n) => for_each_enum_member(&n.data_type, scope, f),
                 ModuleItem::ParameterDeclaration(p) | ModuleItem::LocalparamDeclaration(p) => {
-                    param(p, f)
+                    param(p, scope, f)
                 }
-                ModuleItem::GenerateRegion(g) => body(&g.items, f),
+                ModuleItem::GenerateRegion(g) => body(&g.items, scope, f),
                 _ => {}
             }
         }
     }
-    params.iter().for_each(|p| param(p, f));
+    params.iter().for_each(|p| param(p, &scope, f));
     if let PortList::Ansi(ps) = ports {
         for dt in ps.iter().filter_map(|p| p.data_type.as_ref()) {
-            for_each_enum_member(dt, f);
+            for_each_enum_member(dt, &scope, f);
         }
     }
-    body(items, f);
+    body(items, &scope, f);
 }
 
 /// The declarations a generate rename applies to: data, nets, parameters,
@@ -118,7 +135,20 @@ pub(super) fn visit_renamed_decls(
             }
             ModuleItem::ModuleInstantiation(mi) => {
                 for hi in &mi.instances {
-                    visit(&hi.name.name, hi.decl, DeclKind::Instance);
+                    // §29.8 (UDP) a primitive instance may omit its instance
+                    // name (`maj3 (z, a, b);`) — such an instance introduces no
+                    // identifier into the enclosing scope, so it gets no
+                    // declaration (`Bound::UNSET`), exactly like the
+                    // scope-tree builder skips empty names (`ScopeTree`
+                    // `declare` returns early on `name.is_empty()`). Only a
+                    // NAMED instance, whose `decl` wraps a real `DeclId`,
+                    // participates in generate-block renaming. Without this
+                    // guard a nameless UDP instance inside a generate-for /
+                    // generate-if / generate-case tripped the
+                    // `debug_assert!(stamp.as_decl().is_some())` below.
+                    if !hi.name.name.is_empty() {
+                        visit(&hi.name.name, hi.decl, DeclKind::Instance);
+                    }
                     for c in &hi.connections {
                         match c {
                             PortConnection::Named { expr: Some(e), .. }
@@ -253,9 +283,9 @@ fn visit_process_labels(
 /// concatenation (§6.10).
 fn visit_block_implicit_nets(e: &Expression, visit: &mut dyn FnMut(&str, Bound, DeclKind)) {
     match &e.kind {
-        ExprKind::Ident(h)
-            if h.root.is_none() && h.path.len() == 1 && h.bound.is_block_implicit_net() =>
-        {
+        ExprKind::Ident(bx_ident)
+            if (&**bx_ident).root.is_none() && (&**bx_ident).path.len() == 1 && (&**bx_ident).bound.is_block_implicit_net() =>
+        { let h = &**bx_ident;
             visit(&h.path[0].name.name, h.bound, DeclKind::ImplicitNet)
         }
         ExprKind::Concatenation(parts) => parts
@@ -385,6 +415,14 @@ pub(super) fn gen_in_class() -> bool {
             .last()
             .is_some_and(|f| f.class.get() && !f.genvar.is_empty())
     })
+}
+
+/// Run `f` on a part of the block that is, or is not, a class body.
+fn in_class_body(class: bool, f: impl FnOnce()) {
+    let set = |v| GEN_RENAME_TLS.with(|g| g.borrow().last().map(|t| t.class.set(v)));
+    set(class);
+    f();
+    set(false);
 }
 
 /// `f` with the genvar map of the substitution in progress.
@@ -617,9 +655,12 @@ fn rename_item_decls(item: &ModuleItem) -> ModuleItem {
         ModuleItem::FunctionDeclaration(fd) => {
             let mut new_fd = fd.clone();
             gen_rename(fd.decl, &mut new_fd.name.name.name);
-            new_fd.return_type = gen_type(&fd.return_type);
-            rename_subroutine_ports(&mut new_fd.ports);
-            new_fd.items = rename_subroutine_body(&fd.items, &fd.ports);
+            // §8.24: an out-of-block method body is its class's.
+            in_class_body(fd.name.has_scope(), || {
+                new_fd.return_type = gen_type(&fd.return_type);
+                rename_subroutine_ports(&mut new_fd.ports);
+                new_fd.items = rename_subroutine_body(&fd.items, &fd.ports);
+            });
             ModuleItem::FunctionDeclaration(new_fd)
         }
         ModuleItem::TaskDeclaration(td) => {
@@ -627,8 +668,10 @@ fn rename_item_decls(item: &ModuleItem) -> ModuleItem {
             if td.interface_port.is_none() {
                 gen_rename(td.decl, &mut new_td.name.name.name);
             }
-            rename_subroutine_ports(&mut new_td.ports);
-            new_td.items = rename_subroutine_body(&td.items, &td.ports);
+            in_class_body(td.name.has_scope(), || {
+                rename_subroutine_ports(&mut new_td.ports);
+                new_td.items = rename_subroutine_body(&td.items, &td.ports);
+            });
             ModuleItem::TaskDeclaration(new_td)
         }
         ModuleItem::DPIImport(di) => {
@@ -814,10 +857,7 @@ fn rename_item_refs(item: &ModuleItem) -> ModuleItem {
             c.items = c.items.iter().map(gen_stmt).collect();
         }
         ModuleItem::ClassDeclaration(c) => {
-            let in_class = |v| GEN_RENAME_TLS.with(|g| g.borrow().last().map(|t| t.class.set(v)));
-            in_class(true);
-            rename_class_refs(c);
-            in_class(false);
+            in_class_body(true, || rename_class_refs(c));
         }
         ModuleItem::OutOfClassConstraint { items, .. } => {
             *items = with_gen_part(constraint_takes, || {
@@ -1072,7 +1112,7 @@ pub(super) fn rewrite_unpacked_dims_scoped(
                         || gen_renamed(name.bound, &name.name.name, |_| true).is_some()) =>
                 {
                     let mut n = make_ident_expr(&name.name.name);
-                    if let ExprKind::Ident(h) = &mut n.kind {
+                    if let ExprKind::Ident(bx_ident1) = &mut n.kind { let h = &mut **bx_ident1;
                         h.bound = name.bound;
                     }
                     UnpackedDimension::Expression {
@@ -1294,7 +1334,16 @@ pub(super) fn prefix_gen_scope(items: &mut [ModuleItem], scope: &str, index: Opt
             }
             ModuleItem::ModuleInstantiation(inst) => {
                 for hi in &mut inst.instances {
-                    hi.name.name = format!("{}.{}", scope, hi.name.name);
+                    // A nameless instance (a UDP primitive per §29.8; §23.3.2
+                    // lets only gate/UDP instances omit the name) introduces no
+                    // identifier into the scope, so it must keep its empty name.
+                    // Rewriting "" to "{scope}." would (a) give it a bogus
+                    // trailing-dot diagnostic path, and (b) BYPASS the §23.3.2
+                    // rejection of a nameless MODULE instance inside a generate
+                    // block (instance_items.rs checks `hi.name.name.is_empty()`).
+                    if !hi.name.name.is_empty() {
+                        hi.name.name = format!("{}.{}", scope, hi.name.name);
+                    }
                     // Inner blocks were expanded first.
                     if let Some(i) = index {
                         hi.gen_indices.insert(0, i);
@@ -1343,10 +1392,13 @@ pub(super) fn prefix_gen_scope(items: &mut [ModuleItem], scope: &str, index: Opt
 /// scope of an inner block's instance, `inner.u`).
 fn prefix_defparam_target(target: &mut Expression, scope: &str, instances: &[String]) {
     match &mut target.kind {
-        ExprKind::MemberAccess { expr, .. } | ExprKind::Index { expr, .. } => {
+        ExprKind::MemberAccess(bx_member_access) => {let expr = &mut bx_member_access.expr;
             prefix_defparam_target(expr, scope, instances)
-        }
-        ExprKind::Ident(h) if h.root.is_none() => {
+         },
+            ExprKind::Index { expr, .. } => {
+            prefix_defparam_target(expr, scope, instances)
+         }
+        ExprKind::Ident(bx_ident2) if (&**bx_ident2).root.is_none() => { let h = &mut **bx_ident2;
             let Some(head) = h.path.first() else {
                 return;
             };
@@ -1432,22 +1484,20 @@ pub(super) fn fold_class_param_arg(
     arg: &Expression,
     params: &HashMap<String, Value>,
 ) -> Expression {
-    if let ExprKind::NamedArg {
-        name,
-        expr: Some(x),
-    } = &arg.kind
+    if let ExprKind::NamedArg(na) = &arg.kind
+        && let Some(x) = &na.expr
     {
         return Expression::new(
-            ExprKind::NamedArg {
-                name: name.clone(),
+            ExprKind::NamedArg(Box::new(NamedArgData {
+                name: na.name.clone(),
                 expr: Some(Box::new(fold_class_param_arg(x, params))),
-            },
+            })),
             arg.span,
         );
     }
     let mut reads_param = false;
     for_each_sub_expr(arg, &mut |e| {
-        if let ExprKind::Ident(h) = &e.kind {
+        if let ExprKind::Ident(bx_ident3) = &e.kind { let h = &**bx_ident3;
             if h.path.len() == 1 && params.contains_key(&h.path[0].name.name) {
                 reads_param = true;
             }
@@ -1459,13 +1509,13 @@ pub(super) fn fold_class_param_arg(
     match const_eval_i64_with_params(arg, Some(params)) {
         Some(n) => {
             let lit = Expression::new(
-                ExprKind::Number(NumberLiteral::Integer {
+                ExprKind::Number(Box::new(NumberLiteral::Integer {
                     size: None,
                     signed: false,
                     base: NumberBase::Decimal,
                     value: n.unsigned_abs().to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(None),
-                }),
+                })),
                 arg.span,
             );
             if n < 0 {

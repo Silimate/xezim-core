@@ -1,6 +1,7 @@
 //! Data type parsing (IEEE 1800-2017 §A.2.2)
 
 use super::{Parser, compact_syntax_list};
+use crate::ast::expr::NamedArgData;
 use crate::ast::types::*;
 use crate::diagnostics::Diagnostic;
 use crate::lexer::token::TokenKind;
@@ -32,6 +33,19 @@ impl<'a> Parser<'a> {
                 | TokenKind::KwUnsigned
                 | TokenKind::KwInterface
         )
+    }
+
+    /// §25.9: the current tokens start a virtual-interface type —
+    /// `virtual [interface] <iface> …`. The lookahead keeps `virtual
+    /// function` / `virtual class` (qualifiers, not types) out; that is
+    /// also why `KwVirtual` is not in `is_data_type_keyword`, whose other
+    /// callers probe declaration starts where those forms appear.
+    pub(super) fn starts_virtual_interface_type(&self) -> bool {
+        self.at(TokenKind::KwVirtual)
+            && matches!(
+                self.peek_kind(),
+                TokenKind::Identifier | TokenKind::KwInterface
+            )
     }
 
     #[allow(dead_code)]
@@ -353,10 +367,10 @@ impl<'a> Parser<'a> {
                                 };
                                 let sp = self.span_from(start);
                                 type_args.push(crate::ast::expr::Expression::new(
-                                    crate::ast::expr::ExprKind::NamedArg {
+                                    crate::ast::expr::ExprKind::NamedArg(Box::new(NamedArgData {
                                         name: pname,
                                         expr: Some(Box::new(value)),
-                                    },
+                                    })),
                                     sp,
                                 ));
                             }
@@ -420,7 +434,7 @@ impl<'a> Parser<'a> {
                                 bound: crate::ast::binding::Bound::UNSET,
                             };
                             type_args.push(crate::ast::expr::Expression::new(
-                                crate::ast::expr::ExprKind::Ident(hier),
+                                crate::ast::expr::ExprKind::Ident(Box::new(hier)),
                                 sp,
                             ));
                         } else {
@@ -509,7 +523,7 @@ impl<'a> Parser<'a> {
             cached_resolved_name: crate::ast::cache::NameCache::new(),
             bound: crate::ast::binding::Bound::UNSET,
         };
-        crate::ast::expr::Expression::new(crate::ast::expr::ExprKind::Ident(hier), sp)
+        crate::ast::expr::Expression::new(crate::ast::expr::ExprKind::Ident(Box::new(hier)), sp)
     }
 
     /// Parse a (possibly `::`-chained) type name: `T`, `pkg::T`,
@@ -697,15 +711,13 @@ impl<'a> Parser<'a> {
                     let span = self.span_from(start);
                     let num = |v: &str| {
                         crate::ast::expr::Expression::new(
-                            crate::ast::expr::ExprKind::Number(
-                                crate::ast::expr::NumberLiteral::Integer {
+                            crate::ast::expr::ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                                     size: None,
                                     signed: false,
                                     base: crate::ast::expr::NumberBase::Decimal,
                                     value: v.to_string(),
                                     cached_val: crate::ast::cache::LiteralCache::new(None),
-                                },
-                            ),
+                                })),
                             span,
                         )
                     };
@@ -963,33 +975,42 @@ impl<'a> Parser<'a> {
             // Normalize the count form `[N]` to the inclusive range `[0 : N-1]`
             // so downstream expansion is uniform.
             let range = if self.eat(TokenKind::LBracket).is_some() {
-                let first = self.parse_expression();
+                let parse_bound = |parser: &mut Self| {
+                    use crate::ast::expr::{ExprKind, NumberLiteral};
+                    let bound = parser.parse_expression();
+                    if !matches!(&bound.kind, ExprKind::Number(n)
+                        if matches!(&**n, NumberLiteral::Integer { .. }))
+                    {
+                        parser.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                            "enum name range requires an integral number (IEEE 1800-2023 A.2.4)",
+                            bound.span,
+                        ));
+                    }
+                    bound
+                };
+                let first = parse_bound(self);
                 let (lo, hi) = if self.eat(TokenKind::Colon).is_some() {
-                    (first, self.parse_expression())
+                    (first, parse_bound(self))
                 } else {
                     let sp = first.span;
                     let zero = crate::ast::expr::Expression::new(
-                        crate::ast::expr::ExprKind::Number(
-                            crate::ast::expr::NumberLiteral::Integer {
+                        crate::ast::expr::ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                                 size: None,
                                 signed: false,
                                 base: crate::ast::expr::NumberBase::Decimal,
                                 value: "0".to_string(),
                                 cached_val: crate::ast::cache::LiteralCache::new(None),
-                            },
-                        ),
+                            })),
                         sp,
                     );
                     let one = crate::ast::expr::Expression::new(
-                        crate::ast::expr::ExprKind::Number(
-                            crate::ast::expr::NumberLiteral::Integer {
+                        crate::ast::expr::ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                                 size: None,
                                 signed: false,
                                 base: crate::ast::expr::NumberBase::Decimal,
                                 value: "1".to_string(),
                                 cached_val: crate::ast::cache::LiteralCache::new(None),
-                            },
-                        ),
+                            })),
                         sp,
                     );
                     let nminus1 = crate::ast::expr::Expression::new(
@@ -1345,17 +1366,22 @@ fn is_two_state_base(dt: &DataType) -> bool {
 fn expr_has_xz_literal(e: &crate::ast::expr::Expression) -> bool {
     use crate::ast::expr::{ExprKind, NumberLiteral};
     match &e.kind {
-        ExprKind::Number(NumberLiteral::Integer { value, .. }) => value
-            .chars()
-            .any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?')),
-        ExprKind::Number(NumberLiteral::UnbasedUnsized(c)) => matches!(*c, 'x' | 'X' | 'z' | 'Z'),
+        ExprKind::Number(b) => {
+            match &**b {
+                NumberLiteral::Integer { value, .. } => value
+                    .chars()
+                    .any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?')),
+                NumberLiteral::UnbasedUnsized(c) => matches!(*c, 'x' | 'X' | 'z' | 'Z'),
+                _ => false,
+            }
+        }
         ExprKind::Unary { operand, .. } => expr_has_xz_literal(operand),
         ExprKind::Binary { left, right, .. } => {
             expr_has_xz_literal(left) || expr_has_xz_literal(right)
         }
         ExprKind::Paren(inner) => expr_has_xz_literal(inner),
         ExprKind::Concatenation(items) => items.iter().any(expr_has_xz_literal),
-        ExprKind::Replication { count, exprs } => {
+        ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
             expr_has_xz_literal(count) || exprs.iter().any(expr_has_xz_literal)
         }
         _ => false,
