@@ -232,3 +232,29 @@ module top; {decl} c u[3:0](.q({actual})); endmodule"
         }
     }
 }
+
+/// §7.4.6, §23.3.3.5: a slice of an unpacked array gives each instance one
+/// element, left to left, when its elements are what the formal takes. A
+/// formal of the slice's own shape takes it whole in every instance.
+#[test]
+fn instance_arrays_give_out_the_elements_of_an_unpacked_slice() {
+    for (decl, actual, first, last) in [
+        ("logic m [8];", "m[2 +: 4]", "m[5]", "m[2]"),
+        ("logic m [8];", "m[5 -: 4]", "m[5]", "m[2]"),
+        ("logic m [8];", "m[2:5]", "m[5]", "m[2]"),
+        ("logic m [7:0];", "m[2 +: 4]", "m[2]", "m[5]"),
+        ("logic m [2][8];", "m[1][2 +: 4]", "m[1][5]", "m[1][2]"),
+    ] {
+        let got = assigns(&format!(
+            "module c(input var logic d); endmodule
+module top; {decl} c u[3:0](.d({actual})); endmodule"
+        ));
+        for (i, element) in [(0, first), (3, last)] {
+            let want = (format!("u[{i}].d"), element.to_string());
+            assert!(
+                got.contains(&want),
+                "{decl} {actual}: no {want:?} in {got:?}"
+            );
+        }
+    }
+}
