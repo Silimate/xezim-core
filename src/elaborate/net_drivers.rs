@@ -956,6 +956,62 @@ fn pulled_tristate_gate(ca: &ContinuousAssignment) -> bool {
     }
 }
 
+/// §28.4, §28.7: a tristate primitive whose control is unknown drives `L`
+/// or `H`, which the fold tells from `x` by the control (`$__wres_tri`,
+/// `$__sres`). Where such a primitive with zero delays (`bufif1 #0`) gets a
+/// driver net of its own, the last continuous assignment (`<drv> = ctl ?
+/// data : 'z`), its control gets one too (`<drv>c`), updated with the value,
+/// and the fold reads `<drv>c ? <drv> : 'z` for the primitive. Returns that
+/// expression. A nonzero delay acts on the primitive's output as a whole,
+/// which two nets would not keep.
+fn split_tristate_stage(elab: &mut ElaboratedModule, drv: &str) -> Option<Expression> {
+    let stage = elab.continuous_assigns.last_mut()?;
+    let f = stage.make_full_mut();
+    if f.origin().is_some() {
+        return None;
+    }
+    let ExprKind::Conditional {
+        condition,
+        then_expr,
+        else_expr,
+    } = &f.rhs.kind
+    else {
+        return None;
+    };
+    if !is_unbased_z(else_expr) {
+        return None;
+    }
+    let span = f.rhs.span;
+    let ctl = Expression::new(
+        ExprKind::Unary {
+            op: UnaryOp::BitOr,
+            operand: condition.clone(),
+        },
+        span,
+    );
+    f.rhs = (**then_expr).clone();
+    let mut ctl_stage = stage.clone();
+    let drvc = format!("{drv}c");
+    let c = ctl_stage.make_full_mut();
+    c.lhs = make_ident_expr(&drvc);
+    c.rhs = ctl;
+    elab.continuous_assigns.push(ctl_stage);
+    elab.signals.insert(
+        drvc.clone(),
+        Signal {
+            name: drvc.clone().into(),
+            width: 1,
+            is_signed: false,
+            is_real: false,
+            is_const: false,
+            direction: None,
+            value: Value::all_z(1).into(),
+            type_name: None,
+        },
+    );
+    Some(make_tristate(make_ident_expr(&drvc), make_ident_expr(drv), span))
+}
+
 /// A `k`-bit all-z literal.
 fn make_z_fill(k: u32, span: Span) -> Expression {
     Expression::new(
@@ -2474,6 +2530,11 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
                 elab.signals.insert(drv.clone(), sig);
             }
             let rhs = make_ident_expr(&drv);
+            let zero_delays = ca.delay() == 0
+                && ca.delay_fall().unwrap_or(0) == 0
+                && ca.delay_off().unwrap_or(0) == 0
+                && ca.gate_delay_fall().unwrap_or(0) == 0
+                && ca.delay_exprs().is_none();
             let mut delayed = ca.clone();
             if delayed.origin().is_some() && delayed.delay_select().is_none() {
                 delayed.set_delay_select(continuous_assign_delay_select(&ca.lhs_expr(), elab, None));
@@ -2506,7 +2567,19 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
                 _ => None,
             };
             elab.continuous_assigns.push(delayed);
-            ca_full.rhs = marked.unwrap_or_else(|| Expression::new(rhs.kind, ca_full.rhs.span));
+            let drive = zero_delays
+                .then(|| split_tristate_stage(elab, &drv))
+                .flatten()
+                .unwrap_or_else(|| Expression::new(rhs.kind, ca_full.rhs.span));
+            ca_full.rhs = match marked {
+                Some(mut m) => {
+                    if let ExprKind::SystemCall(call) = &mut m.kind {
+                        call.args[0] = drive;
+                    }
+                    m
+                }
+                None => drive,
+            };
             ca_full.delay = 0;
             ca_full.set_delay_exprs(None);
             ca_full.set_delay_fall(None);
