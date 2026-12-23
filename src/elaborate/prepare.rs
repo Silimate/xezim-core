@@ -502,6 +502,7 @@ pub(super) fn ai_expand_instance_arrays(
         packed,
         unpacked: unpacked_shapes,
         params: local_params,
+        input: false,
     };
     for item in items.iter_mut() {
         if let ModuleItem::ModuleInstantiation(inst) = item {
@@ -520,8 +521,15 @@ pub(super) fn ai_expand_instance_arrays(
                     .map(|d| ai_module_port_shapes(d, header_params))
                     .unwrap_or_default();
                 let port_names = def.map(ai_module_port_names).unwrap_or_default();
-                inst.instances =
-                    ai_expand_instances(&inst.instances, &port_widths, &port_shapes, &port_names, cx);
+                let input_ports = def.map(ai_module_input_ports).unwrap_or_default();
+                inst.instances = ai_expand_instances(
+                    &inst.instances,
+                    &port_widths,
+                    &port_shapes,
+                    &port_names,
+                    &input_ports,
+                    cx,
+                );
             }
         }
     }

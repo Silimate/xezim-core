@@ -286,6 +286,8 @@ pub(super) struct AiCtx<'a> {
     pub(super) packed: &'a HashMap<String, (Vec<(i64, i64)>, u32)>,
     pub(super) unpacked: &'a HashMap<String, Vec<(i64, i64)>>,
     pub(super) params: &'a HashMap<String, Value>,
+    /// The formal being connected is an input: its actual is only read.
+    pub(super) input: bool,
 }
 
 impl AiCtx<'_> {
@@ -337,6 +339,47 @@ impl AiCtx<'_> {
     }
 }
 
+/// §11.5.1: how many bits, or elements of a packed array, `rs` selects. The
+/// base of an indexed part-select (`[b +: w]`) need not be constant.
+fn ai_part_count(
+    rs: &crate::ast::expr::RangeSelectData,
+    params: &HashMap<String, Value>,
+) -> Option<u32> {
+    let right = const_eval_i64_with_params(&rs.right, Some(params))?;
+    match rs.kind {
+        crate::ast::expr::RangeKind::Constant => {
+            let left = const_eval_i64_with_params(&rs.left, Some(params))?;
+            u32::try_from(left.abs_diff(right)).ok()?.checked_add(1)
+        }
+        _ => u32::try_from(right).ok().filter(|&w| w > 0),
+    }
+}
+
+/// §11.5.1: the range `[left:right]` that `rs` names when its bounds are
+/// constant. An indexed part-select covers `b..=b+w-1` or `b-w+1..=b` in the
+/// declared direction of its vector. When `cx` does not know that (a struct
+/// member, a hierarchical name), an input has no such range and any other
+/// port, whose actual must stay an lvalue, takes the vector as descending.
+fn ai_part_bounds(rs: &crate::ast::expr::RangeSelectData, cx: AiCtx<'_>) -> Option<(i64, i64)> {
+    use crate::ast::expr::RangeKind;
+    let left = const_eval_i64_with_params(&rs.left, Some(cx.params))?;
+    let right = const_eval_i64_with_params(&rs.right, Some(cx.params))?;
+    let (low, high) = match rs.kind {
+        RangeKind::Constant => return Some((left, right)),
+        _ if right <= 0 => return None,
+        RangeKind::IndexedUp => (left, left.checked_add(right - 1)?),
+        RangeKind::IndexedDown => (left.checked_sub(right - 1)?, left),
+    };
+    let descends = cx
+        .packed_view(&rs.expr)
+        .map(|(dims, _)| dims.first().is_none_or(|(l, r)| l >= r));
+    match descends {
+        None if cx.input && low != high => None,
+        Some(false) => Some((low, high)),
+        _ => Some((high, low)),
+    }
+}
+
 /// §23.3.2 arrayed-instance connection width in the parent scope.
 fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
     let (widths, params) = (cx.widths, cx.params);
@@ -360,12 +403,8 @@ fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
                 .copied()
                 .or_else(|| params.get(&name).map(|v| v.width))
         }
-        EK::RangeSelect(rs) if matches!(
-            &**rs,
-            crate::ast::expr::RangeSelectData { kind: crate::ast::expr::RangeKind::Constant, .. }
-        ) => {
-            let l = const_eval_i64_with_params(&rs.left, Some(params))?;
-            let r = const_eval_i64_with_params(&rs.right, Some(params))?;
+        EK::RangeSelect(rs) => {
+            let count = ai_part_count(rs, params)?;
             // §7.4.3: a part-select of a packed array selects ELEMENTS of
             // its outermost dimension.
             let elem = match cx.packed_view(&rs.expr) {
@@ -374,7 +413,7 @@ fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
                 }
                 _ => 1,
             };
-            Some((((l - r).unsigned_abs() as u32) + 1) * elem)
+            count.checked_mul(elem)
         }
         EK::Index { .. } => {
             // §27.6: `g[1]` names an indexed SCOPE, `g[1].w` a net inside
@@ -845,7 +884,6 @@ fn ai_num_expr(n: i64, span: crate::ast::Span) -> Expression {
 /// §23.3.3.5 / §11.5.1: preserve writable leaves when splitting a
 /// concatenation. Selecting the concatenation itself is not an lvalue.
 fn ai_slice_expr(expr: &Expression, offset: u32, width: u32, cx: AiCtx<'_>) -> Expression {
-    let params = cx.params;
     if let ExprKind::Paren(inner) = &expr.kind {
         return ai_slice_expr(inner, offset, width, cx);
     }
@@ -884,16 +922,13 @@ fn ai_slice_expr(expr: &Expression, offset: u32, width: u32, cx: AiCtx<'_>) -> E
             return ai_packed_bits(expr, &dims, total, offset, width);
         }
     }
+    let bounds = match &expr.kind {
+        ExprKind::RangeSelect(rs) => ai_part_bounds(rs, cx),
+        _ => None,
+    };
     if let ExprKind::RangeSelect(rs) = &expr.kind
-        && matches!(
-            &**rs,
-            crate::ast::expr::RangeSelectData { kind: crate::ast::expr::RangeKind::Constant, .. }
-        )
         && let Some((dims, total)) = cx.packed_view(&rs.expr).filter(|(d, _)| !d.is_empty())
-        && let (Some(left), Some(right)) = (
-            const_eval_i64_with_params(&rs.left, Some(params)),
-            const_eval_i64_with_params(&rs.right, Some(params)),
-        )
+        && let Some((left, right)) = bounds
     {
         let (l, r) = dims[0];
         let elem = total / (l.abs_diff(r) + 1) as u32;
@@ -907,20 +942,20 @@ fn ai_slice_expr(expr: &Expression, offset: u32, width: u32, cx: AiCtx<'_>) -> E
     let mut low = offset as i64;
     let mut high = low + width as i64 - 1;
     if let ExprKind::RangeSelect(rs) = &expr.kind
-        && matches!(
-            &**rs,
-            crate::ast::expr::RangeSelectData { kind: crate::ast::expr::RangeKind::Constant, .. }
-        )
+        && let Some((left, right)) = bounds
     {
-        if let (Some(left), Some(right)) = (
-            const_eval_i64_with_params(&rs.left, Some(params)),
-            const_eval_i64_with_params(&rs.right, Some(params)),
-        ) {
-            base = &rs.expr;
-            let direction = if left >= right { 1 } else { -1 };
-            low = right + direction * offset as i64;
-            high = low + direction * (width as i64 - 1);
-        }
+        base = &rs.expr;
+        let direction = if left >= right { 1 } else { -1 };
+        low = right + direction * offset as i64;
+        high = low + direction * (width as i64 - 1);
+    }
+    // §11.5.1: with no such range (the base of `d[s +: 8]` is a run-time
+    // value of its own width), select from the value the part-select gives,
+    // as `{d[s +: 8]}[k]`.
+    let whole;
+    if matches!(expr.kind, ExprKind::RangeSelect(_)) && bounds.is_none() {
+        whole = Expression::new(ExprKind::Concatenation(vec![expr.clone()]), expr.span);
+        base = &whole;
     }
     let kind = if width == 1 {
         ExprKind::Index {
@@ -1108,6 +1143,7 @@ pub(super) fn ai_expand_instances(
     port_widths: &[u32],
     port_shapes: &[Vec<(i64, i64)>],
     port_names: &[String],
+    input_ports: &[bool],
     cx: AiCtx<'_>,
 ) -> Vec<crate::ast::decl::HierarchicalInstance> {
     let params = cx.params;
@@ -1172,7 +1208,10 @@ pub(super) fn ai_expand_instances(
                         n,
                         port_shapes.get(port_idx).map(Vec::as_slice),
                         &dims,
-                        cx,
+                        AiCtx {
+                            input: input_ports.get(port_idx).copied().unwrap_or(false),
+                            ..cx
+                        },
                     )
                 })
                 .collect();
@@ -1346,6 +1385,43 @@ pub(super) fn ai_module_port_names(def: &Definition) -> Vec<String> {
     match def.ports() {
         PortList::Ansi(ps) => ps.iter().map(|p| p.name.name.clone()).collect(),
         PortList::NonAnsi(names) => names.iter().map(|n| n.name.clone()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Which ports of a module are inputs, parallel to `ai_module_port_names`.
+/// §23.2.2.3: an ANSI port without a direction has that of the one before it,
+/// and the first is an inout.
+pub(super) fn ai_module_input_ports(def: &Definition) -> Vec<bool> {
+    use crate::ast::types::PortDirection::Input;
+    match def.ports() {
+        PortList::Ansi(ps) => ps
+            .iter()
+            .scan(false, |input, p| {
+                if let Some(direction) = &p.direction {
+                    *input = matches!(direction, Input);
+                }
+                Some(*input)
+            })
+            .collect(),
+        PortList::NonAnsi(names) => {
+            let inputs: HashSet<&str> = def
+                .items()
+                .iter()
+                .filter_map(|item| match item {
+                    ModuleItem::PortDeclaration(pd) if matches!(pd.direction, Input) => {
+                        Some(&pd.declarators)
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .map(|d| d.name.name.as_str())
+                .collect();
+            names
+                .iter()
+                .map(|n| inputs.contains(n.name.as_str()))
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
