@@ -106,3 +106,33 @@ endmodule
     .expect("two delays on a user nettype are rejected");
     assert!(err.contains("at most one delay value"), "{err}");
 }
+
+/// §28.4, §28.7: a tristate primitive with a zero delay on a net with other
+/// drivers gets a driver net for its value and one for its control, with the
+/// same delays, and the net resolves them as the primitive does, so an
+/// unknown control still drives `L` or `H`.
+#[test]
+fn a_zero_delay_tristate_primitive_keeps_its_control() {
+    let m = elab(
+        r#"
+module top;
+  reg c, d;
+  wire [3:0] u;
+  bufif1 #0 (u[1], d, c);
+  bufif0 #0 (u[1], d, c);
+  assign #0 u[3] = d;
+endmodule
+"#,
+    );
+    for drv in ["u$drv0", "u$drv1"] {
+        assert_eq!(delays(&m, &format!("{drv}c")), delays(&m, drv));
+        assert_eq!(delays(&m, drv), (0, None, None, Some(0)));
+    }
+    // The fold resolves each control with its value.
+    let net = format!("{:?}", assign_to(&m, "u").rhs_expr());
+    assert!(
+        net.contains("$__sres") || net.contains("$__wres_tri"),
+        "{net}"
+    );
+    assert!(net.contains("u$drv0c") && net.contains("u$drv1c"), "{net}");
+}
