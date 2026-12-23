@@ -399,3 +399,23 @@ module top; {decl} c u[3:0](.d({actual})); endmodule"
         }
     }
 }
+
+/// §6.6.1, §23.3.3.5: a slice of a net of another scope drives known bits of
+/// it, in the net's direction, so its drivers resolve with the net's others.
+#[test]
+fn instance_arrays_share_a_net_of_another_scope() {
+    for (dims, bit) in [("[15:0]", 2), ("[0:15]", 5)] {
+        for direction in ["output", "inout"] {
+            let drivers = |other: i32| {
+                let got = assigns(&format!(
+                    "module c({direction} wire q); assign q = 1'bz; endmodule
+module n; wire {dims} x; endmodule
+module top; n u(); c a[3:0](.q(u.x[2 +: 4])); assign u.x[{other}] = 1'b0; endmodule"
+                ));
+                got.iter().filter(|(l, _)| l == "u.x").count()
+            };
+            assert_eq!(drivers(bit), 1, "{direction} {dims}: one resolved driver");
+            assert_eq!(drivers(9), 0, "{direction} {dims}: disjoint drivers");
+        }
+    }
+}
