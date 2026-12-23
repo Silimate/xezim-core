@@ -337,6 +337,26 @@ impl AiCtx<'_> {
         }
         Some((dims[packed_indexes..].to_vec(), width))
     }
+
+    /// §7.4.2: the unpacked dimensions that `e`, a declared unpacked array
+    /// or an indexed part of one, still has. `None` when it has none.
+    fn unpacked_view(&self, e: &Expression) -> Option<&[(i64, i64)]> {
+        let mut indexes = 0usize;
+        let mut root = e;
+        while let ExprKind::Index { expr, .. } = &root.kind {
+            indexes += 1;
+            root = expr;
+        }
+        let ExprKind::Ident(h) = &root.kind else {
+            return None;
+        };
+        if h.root.is_some() || h.path.len() != 1 {
+            return None;
+        }
+        indexes += h.path[0].selects.len();
+        let dims = self.unpacked.get(h.path[0].name.name.as_str())?;
+        dims.get(indexes..).filter(|rest| !rest.is_empty())
+    }
 }
 
 /// §11.5.1: how many bits, or elements of a packed array, `rs` selects. The
@@ -357,24 +377,24 @@ fn ai_part_count(
 
 /// §11.5.1: the range `[left:right]` that `rs` names when its bounds are
 /// constant. An indexed part-select covers `b..=b+w-1` or `b-w+1..=b` in the
-/// declared direction of its vector. When `cx` does not know that (a struct
-/// member, a hierarchical name), an input has no such range and any other
-/// port, whose actual must stay an lvalue, takes the vector as descending.
-fn ai_part_bounds(rs: &crate::ast::expr::RangeSelectData, cx: AiCtx<'_>) -> Option<(i64, i64)> {
+/// direction of the dimension it selects from (`descends`); it has no such
+/// range when that is not known and matters.
+fn ai_part_bounds(
+    rs: &crate::ast::expr::RangeSelectData,
+    params: &HashMap<String, Value>,
+    descends: Option<bool>,
+) -> Option<(i64, i64)> {
     use crate::ast::expr::RangeKind;
-    let left = const_eval_i64_with_params(&rs.left, Some(cx.params))?;
-    let right = const_eval_i64_with_params(&rs.right, Some(cx.params))?;
+    let left = const_eval_i64_with_params(&rs.left, Some(params))?;
+    let right = const_eval_i64_with_params(&rs.right, Some(params))?;
     let (low, high) = match rs.kind {
         RangeKind::Constant => return Some((left, right)),
         _ if right <= 0 => return None,
         RangeKind::IndexedUp => (left, left.checked_add(right - 1)?),
         RangeKind::IndexedDown => (left.checked_sub(right - 1)?, left),
     };
-    let descends = cx
-        .packed_view(&rs.expr)
-        .map(|(dims, _)| dims.first().is_none_or(|(l, r)| l >= r));
     match descends {
-        None if cx.input && low != high => None,
+        None if low != high => None,
         Some(false) => Some((low, high)),
         _ => Some((high, low)),
     }
@@ -404,6 +424,10 @@ fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
                 .or_else(|| params.get(&name).map(|v| v.width))
         }
         EK::RangeSelect(rs) => {
+            // §7.4.6: a slice of an unpacked array is no vector.
+            if cx.unpacked_view(&rs.expr).is_some() {
+                return None;
+            }
             let count = ai_part_count(rs, params)?;
             // §7.4.3: a part-select of a packed array selects ELEMENTS of
             // its outermost dimension.
@@ -923,7 +947,17 @@ fn ai_slice_expr(expr: &Expression, offset: u32, width: u32, cx: AiCtx<'_>) -> E
         }
     }
     let bounds = match &expr.kind {
-        ExprKind::RangeSelect(rs) => ai_part_bounds(rs, cx),
+        ExprKind::RangeSelect(rs) => {
+            // The direction of a struct member or a hierarchical name is not
+            // known here. An input reads such a select whole, below; the
+            // actual of any other port must stay an lvalue, and is taken as
+            // descending.
+            let descends = cx
+                .packed_view(&rs.expr)
+                .map(|(dims, _)| dims.first().is_none_or(|(l, r)| l >= r))
+                .or((!cx.input).then_some(true));
+            ai_part_bounds(rs, cx.params, descends)
+        }
         _ => None,
     };
     if let ExprKind::RangeSelect(rs) = &expr.kind
@@ -1050,6 +1084,28 @@ fn ai_packed_bits(
     Expression::new(ExprKind::Concatenation(pieces), span)
 }
 
+/// `conn` with `actual` as the expression it connects.
+fn ai_with_actual(
+    conn: &crate::ast::decl::PortConnection,
+    actual: Expression,
+) -> crate::ast::decl::PortConnection {
+    use crate::ast::decl::PortConnection as PC;
+    match conn {
+        PC::Ordered(_) => PC::Ordered(Some(Box::new(actual))),
+        PC::Named { name, implicit, .. } => PC::Named {
+            name: name.clone(),
+            expr: Some(Box::new(actual)),
+            implicit: *implicit,
+        },
+        PC::NamedIdent { name, .. } => PC::Named {
+            name: name.clone(),
+            expr: Some(Box::new(actual)),
+            implicit: false,
+        },
+        _ => conn.clone(),
+    }
+}
+
 fn ai_slice_conn(
     conn: &crate::ast::decl::PortConnection,
     p: u32,
@@ -1099,43 +1155,33 @@ fn ai_slice_conn(
                     }
                     indices.reverse();
                     let sliced = ai_append_indices(expr.clone(), &indices);
-                    return match conn {
-                        PC::Ordered(_) => PC::Ordered(Some(Box::new(sliced))),
-                        PC::Named { name, implicit, .. } => PC::Named {
-                            name: name.clone(),
-                            expr: Some(Box::new(sliced)),
-                            implicit: *implicit,
-                        },
-                        PC::NamedIdent { name, .. } => PC::Named {
-                            name: name.clone(),
-                            expr: Some(Box::new(sliced)),
-                            implicit: false,
-                        },
-                        _ => conn.clone(),
-                    };
+                    return ai_with_actual(conn, sliced);
                 }
             }
         }
+    }
+    // §7.4.6: so does a slice of an unpacked array with one element per
+    // instance, `bus[2 +: 4]`.
+    if let ExprKind::RangeSelect(rs) = &expr.kind
+        && let Some((&(l, r), rest)) = cx.unpacked_view(&rs.expr).and_then(<[_]>::split_first)
+        && rest == port_shape.unwrap_or_default()
+        && let Some((left, right)) = ai_part_bounds(rs, cx.params, Some(l > r))
+        && left.abs_diff(right) + 1 == u64::from(n)
+    {
+        let direction = if left <= right { 1 } else { -1 };
+        let index = left + direction * i64::from(n - 1 - k);
+        return ai_with_actual(conn, ai_append_indices((*rs.expr).clone(), &[index]));
+    }
+    // Any other actual of an unpacked formal goes to every instance whole.
+    if port_shape.is_some_and(|shape| !shape.is_empty()) {
+        return conn.clone();
     }
     let distribute = matches!(ai_conn_expr_width(expr, cx), Some(w) if w == p * n && w != p);
     if !distribute {
         return conn.clone();
     }
     let sliced = ai_slice_expr(expr, p * k, p, cx);
-    match conn {
-        PC::Ordered(_) => PC::Ordered(Some(Box::new(sliced))),
-        PC::Named { name, implicit, .. } => PC::Named {
-            name: name.clone(),
-            expr: Some(Box::new(sliced)),
-            implicit: *implicit,
-        },
-        PC::NamedIdent { name, .. } => PC::Named {
-            name: name.clone(),
-            expr: Some(Box::new(sliced)),
-            implicit: false,
-        },
-        _ => conn.clone(),
-    }
+    ai_with_actual(conn, sliced)
 }
 
 pub(super) fn ai_expand_instances(
