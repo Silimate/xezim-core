@@ -3,6 +3,7 @@
 //! delay applies to every transition, so `#0` reaches the simulator as
 //! `#(0, 0)`: a zero rise delay and a zero fall delay.
 
+use xezim_core::ast::expr::ExprKind;
 use xezim_core::elaborate::{ContinuousAssignment, ElaboratedModule};
 
 fn elab(src: &str) -> ElaboratedModule {
@@ -135,4 +136,60 @@ endmodule
         "{net}"
     );
     assert!(net.contains("u$drv0c") && net.contains("u$drv1c"), "{net}");
+}
+
+/// Calls of the resolution function `f` that have at least one driver.
+fn driven_resolutions(m: &ElaboratedModule, f: &str) -> usize {
+    m.continuous_assigns
+        .iter()
+        .filter(|ca| {
+            let rhs = ca.rhs_expr();
+            let ExprKind::Call(cd) = &rhs.kind else {
+                return false;
+            };
+            matches!(&cd.func.kind, ExprKind::Ident(h) if h.path.last().is_some_and(|s| s.name.name == f))
+                && cd
+                    .args
+                    .iter()
+                    .any(|a| matches!(&a.kind, ExprKind::AssignmentPattern(items) if !items.is_empty()))
+        })
+        .count()
+}
+
+/// §6.6.7, §7.6: `assign #0` to a whole unpacked array of a user-defined
+/// nettype drives each element, as the same assignment without a delay
+/// does: a copy of an array, of a slice, and of a port in a module below.
+#[test]
+fn explicit_zero_delay_to_a_resolved_array_drives_each_element() {
+    let src = r#"
+function automatic real rs(input real d[]);
+  rs = 0.0;
+  foreach (d[k]) rs += d[k];
+endfunction
+nettype real rr with rs;
+module sub(output rr o[0:1], input rr i[0:1]);
+  assign o = i;
+endmodule
+module top;
+  rr a[0:1], b[0:1], c[0:1], d[0:1];
+  real r0, r1;
+  assign a[0] = r0;
+  assign a[1] = r1;
+  assign b = a;
+  assign c = a[0:1];
+  sub u (.o(d), .i(a));
+endmodule
+"#;
+    let undelayed = driven_resolutions(&elab(src), "rs");
+    for target in ["b", "c", "o"] {
+        let zero = src.replace(
+            &format!("assign {target} "),
+            &format!("assign #0 {target} "),
+        );
+        assert_eq!(
+            driven_resolutions(&elab(&zero), "rs"),
+            undelayed,
+            "assign #0 {target}"
+        );
+    }
 }
