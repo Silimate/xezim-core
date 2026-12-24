@@ -1001,8 +1001,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                         && net_resolver.get(n).is_some_and(|r| !r.is_empty())
                 });
                 if is_resolved_array
-                    && ca.delay_fall().is_none()
-                    && ca.delay_off().is_none()
+                    && has_one_delay_value(&ca)
                     && let Some(parts) = element_array_assign_parts(&ca, elab)
                     && parts.iter().all(|part| {
                         driver_net(elab, &part.lhs_expr(), ca.origin().map_or("", |(_, scope)| scope.as_ref()))
@@ -1249,8 +1248,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
         // parts so they enter per-element resolution and `<elem>$drv<k>` staging.
         let whole_parts: Option<Vec<ContinuousAssignment>> = if elab.arrays.contains_key(&lhs_name)
             && net_resolver.get(&lhs_name).is_some_and(|r| !r.is_empty())
-            && ca.delay_fall().is_none()
-            && ca.delay_off().is_none()
+            && has_one_delay_value(&ca)
             && !matches!(ca.lhs_expr().kind, ExprKind::Index { .. })
         {
             element_array_assign_parts(&ca, elab)
@@ -2115,6 +2113,15 @@ fn unmarked_driver(rhs: &Expression) -> Option<&Expression> {
         ExprKind::SystemCall(bx_system_call) if is_strength_marker(&bx_system_call.name) => bx_system_call.args.first(),
         _ => Some(rhs),
     }
+}
+
+/// §10.3.3: a driver of a user-defined nettype carries at most one delay
+/// value. An explicit zero delay (`#0`) elaborates as a zero rise and a zero
+/// fall delay and is still that one value. The resolver path keeps only the
+/// rise delay, so it resolves the elements of such a driver undelayed, as it
+/// does a scalar net's.
+fn has_one_delay_value(ca: &ContinuousAssignment) -> bool {
+    ca.delay_off().is_none() && ca.delay_fall().is_none_or(|f| f == 0 && ca.delay() == 0)
 }
 
 fn is_strength_marker(name: &str) -> bool {
