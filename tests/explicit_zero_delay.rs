@@ -5,7 +5,8 @@
 
 use xezim_core::ast::expr::ExprKind;
 use xezim_core::elaborate::{
-    ContinuousAssignment, ElaboratedModule, set_vpi_net_drivers, vpi_net_drivers,
+    ContinuousAssignment, ElaboratedModule, is_delay_stage_net, set_vpi_net_drivers,
+    vpi_net_drivers,
 };
 
 fn elab(src: &str) -> ElaboratedModule {
@@ -234,5 +235,35 @@ endmodule
     for (net, stage) in &stages {
         assert_eq!(delays(&m, stage), (0, None, None, None), "{stage}");
         assert_eq!(delays(&m, net), (0, Some(0), None, None), "{net}");
+    }
+}
+
+/// The driver nets of a zero-delay tristate primitive, its control's
+/// included, are stages, not design objects: dumps, scope listings and
+/// toggle coverage leave them out.
+#[test]
+fn zero_delay_tristate_driver_nets_are_stages() {
+    let m = elab(
+        r#"
+module top;
+  reg a, b, c, d;
+  wire u;
+  wire #2 n;
+  bufif1 #0 (u, a, c);
+  bufif1 #0 (u, b, d);
+  bufif1 #0 (n, a, c);
+  bufif1 #0 (n, b, d);
+endmodule
+"#,
+    );
+    let drivers: Vec<String> = m
+        .signals
+        .keys()
+        .filter(|k| k.contains("$drv"))
+        .map(|k| k.to_string())
+        .collect();
+    assert!(drivers.iter().any(|k| k.ends_with('c')), "{drivers:?}");
+    for k in &drivers {
+        assert!(is_delay_stage_net(k), "{k}");
     }
 }
