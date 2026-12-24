@@ -23,11 +23,14 @@
 //!   isolation-enable check).
 //! * `set_retention` (§6.49): selected storage survives power-down. Save
 //!   and restore events transfer values to and from retention storage.
-//! * `add_port_state`, `create_pst`, `add_pst_state`: resolve the current PST
-//!   state as its supply nets change. Elaboration reports invalid state and
-//!   supply references, state-entry counts and duplicate state names.
-//! * `add_power_state`: evaluate power domain and supply-set states, including
-//!   predicates that refer to a supply-set handle such as `PD.primary.power`.
+//! * `add_port_state`, `add_supply_state`, `create_pst`, `add_pst_state`:
+//!   resolve FULL_ON/PARTIAL_ON/OFF supply states and the current PST as the
+//!   supply nets change, including nominal-voltage and reference validation.
+//! * `add_power_state`: evaluate power domain, supply-set and power-state-group
+//!   states, including predicates that refer to handles such as
+//!   `PD.primary.power` and legal combinations of other objects' states.
+//! * `add_state_transition` and legacy `describe_state_transition`: check named
+//!   legal/illegal transitions and `-complete` transition sets at runtime.
 //! * `set_level_shifter`: transparent to logic values. Report an input rail
 //!   above its output rail while both are powered.
 //! * `load_upf` (relative to the including file), `set_design_top`,
@@ -300,7 +303,7 @@ fn unwrap_braces(text: &str) -> String {
 /// take it as their value; the rest are flags. Positional words are kept.
 struct Args {
     positional: Vec<String>,
-    opts: HashMap<String, String>,
+    opts: std::collections::BTreeMap<String, String>,
     flags: Vec<String>,
 }
 
@@ -362,10 +365,12 @@ fn parse_state_options(
         let option = token.trim_start_matches('-');
         match option {
             "legal" => {
+                decl.legality = Some(false);
                 decl.illegal = false;
                 k += 1;
             }
             "illegal" => {
+                decl.legality = Some(true);
                 decl.illegal = true;
                 k += 1;
             }
@@ -453,37 +458,60 @@ const SIMSTATES: &[&str] = &[
 /// checked here and the states are kept in declaration order for §9.3.
 fn declare_power_states(model: &mut Model, name: &str, words: &[String]) {
     let object_key = model.scoped(name);
-    let (kind, object) = match model.domain_named(&object_key, None) {
-        Some(domain) => (StateKind::Domain, domain.name.clone()),
-        None => match model.resolve_supply_set(name) {
-            Some(set) => (StateKind::SupplySet, set),
-            None => {
-                model.warnings.push(format!(
-                    "add_power_state: '{}' is neither a power domain nor a supply set or supply set handle",
-                    name
-                ));
-                return;
-            }
-        },
-    };
     let mut messages: Vec<String> = Vec::new();
-    // The optional selector names the object kind explicitly
-    // (§6.5.1 Arguments). Groups, models and instances are not part of this
-    // subset, so states declared on them are reported only.
+    // IEEE 1801-2009 §6.8 has only `-state NAME {...}` and `-update`: the
+    // supply/domain selectors and `-complete` came in IEEE 1801-2013 (UPF
+    // 2.1), and group/model/instance targets in IEEE 1801-2015 (UPF 3.0).
+    let version = model.std_version;
     let selector = words.iter().find_map(|w| match w.as_str() {
-        "-supply" => Some(StateKind::SupplySet),
-        "-domain" => Some(StateKind::Domain),
-        "-group" | "-model" | "-instance" => Some(StateKind::Domain),
+        "-supply" if version.is_none_or(|v| v >= V2_1) => Some(StateKind::SupplySet),
+        "-domain" if version.is_none_or(|v| v >= V2_1) => Some(StateKind::Domain),
+        "-group" if version.is_none_or(|v| v >= V3_0) => Some(StateKind::Group),
+        // Model and instance targets are still report-only. Domain is used as
+        // a placeholder selector solely to preserve the existing diagnostic.
+        "-model" | "-instance" if version.is_none_or(|v| v >= V3_0) => Some(StateKind::Domain),
         _ => None,
     });
-    if words.iter().any(|w| matches!(w.as_str(), "-group" | "-model" | "-instance")) {
+    let group_target = selector == Some(StateKind::Group)
+        || (selector.is_none() && model.state_groups.iter().any(|g| *g == object_key));
+    let (kind, object) = if group_target {
+        if !model.state_groups.iter().any(|g| *g == object_key) {
+            model.warnings.push(format!(
+                "add_power_state: '{name}' is not a power state group created by create_power_state_group"
+            ));
+            return;
+        }
+        (StateKind::Group, object_key)
+    } else {
+        match model.domain_named(&object_key, None) {
+            Some(domain) => (StateKind::Domain, domain.name.clone()),
+            None => match model.resolve_supply_set(name) {
+                Some(set) => (StateKind::SupplySet, set),
+                None => {
+                    model.warnings.push(format!(
+                        "add_power_state: '{}' is neither a power domain nor a supply set or supply set handle; it is not a power state group either",
+                        name
+                    ));
+                    return;
+                }
+            },
+        }
+    };
+    if version.is_none_or(|v| v >= V3_0)
+        && words
+            .iter()
+            .any(|w| matches!(w.as_str(), "-model" | "-instance"))
+    {
         messages.push(format!(
-            "add_power_state '{}': -group/-model/-instance targets are not modelled; the states are kept on '{}'",
+            "add_power_state '{}': -model/-instance targets are not modelled; the states are kept on '{}'",
             name, object
         ));
     }
     if let Some(selector) = selector
         && selector != kind
+        && !words
+            .iter()
+            .any(|w| matches!(w.as_str(), "-model" | "-instance"))
     {
         messages.push(format!(
             "add_power_state '{}': the object is a {}, not a {}",
@@ -491,15 +519,17 @@ fn declare_power_states(model: &mut Model, name: &str, words: &[String]) {
             match kind {
                 StateKind::Domain => "power domain",
                 StateKind::SupplySet => "supply set",
+                StateKind::Group => "power state group",
             },
             match selector {
                 StateKind::Domain => "power domain (-domain)",
                 StateKind::SupplySet => "supply set (-supply)",
+                StateKind::Group => "power state group (-group)",
             }
         ));
     }
     let update = words.iter().any(|w| w == "-update");
-    let complete = words.iter().any(|w| w == "-complete");
+    let complete = version.is_none_or(|v| v >= V2_1) && words.iter().any(|w| w == "-complete");
     let mut decls: Vec<(String, StateDecl)> = Vec::new();
     let mut i = 1;
     while i < words.len() {
@@ -508,14 +538,30 @@ fn declare_power_states(model: &mut Model, name: &str, words: &[String]) {
             continue;
         }
         let (mut text, mut next) = option_value(&words, i + 1);
-        // `-state NAME {...}` keeps the options in a following group,
-        // `-state {NAME ...}` puts them inside the block. Both spellings of the
-        // clause parse the same way.
+        // `-state NAME {...}` keeps the options in a following group (IEEE
+        // 1801-2009 §6.8), `-state {NAME ...}` puts them inside the block
+        // (IEEE 1801-2013 §6.4 onwards). The tokenizer removes the outer
+        // braces of a group, so the options that follow a bare state name
+        // arrive as one word starting with a state option. Both spellings of
+        // the clause parse the same way.
         if next < words.len() && words[next].starts_with('{') {
             let (group, after) = option_value(&words, next);
             text.push(' ');
             text.push_str(&group);
             next = after;
+        } else if next < words.len() {
+            let head = split_block(&words[next])
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if let Some(option) = head.strip_prefix('-')
+                && STATE_OPTIONS.contains(&option)
+            {
+                let (group, after) = option_value(&words, next);
+                text.push(' ');
+                text.push_str(&group);
+                next = after;
+            }
         }
         i = next;
         let st = split_block(&text);
@@ -547,6 +593,20 @@ fn declare_power_states(model: &mut Model, name: &str, words: &[String]) {
                 "add_power_state '{}': -simstate {} on the domain state '{}' is not allowed by IEEE 1801 §6.5.6 f); -simstate qualifies a supply set state",
                 name, simstate, state
             ));
+        }
+        if kind == StateKind::Group {
+            if let Some(expr) = decl.supply_expr.take() {
+                messages.push(format!(
+                    "add_power_state '{}': -supply_expr {{{}}} on group state '{}' ignored; group states use -logic_expr",
+                    name, expr, state
+                ));
+            }
+            if let Some(simstate) = decl.simstate.take() {
+                messages.push(format!(
+                    "add_power_state '{}': -simstate {} on group state '{}' ignored; -simstate qualifies a supply set state",
+                    name, simstate, state
+                ));
+            }
         }
         if let Some(simstate) = &decl.simstate
             && !SIMSTATES.contains(&simstate.as_str())
@@ -607,7 +667,9 @@ fn declare_power_states(model: &mut Model, name: &str, words: &[String]) {
                 if decl.simstate.is_some() {
                     existing.simstate = decl.simstate;
                 }
-                existing.illegal = decl.illegal;
+                if let Some(illegal) = decl.legality {
+                    existing.illegal = illegal;
+                }
             }
             None => {
                 // §6.5.6 o): after -complete only refinements may be added.
@@ -616,6 +678,7 @@ fn declare_power_states(model: &mut Model, name: &str, words: &[String]) {
                         "add_power_state '{}': state '{}' is a new fundamental state after -complete, which IEEE 1801 §6.5.6 o) forbids",
                         name, state
                     ));
+                    continue;
                 }
                 entry.states.push((state, decl));
             }
@@ -627,17 +690,367 @@ fn declare_power_states(model: &mut Model, name: &str, words: &[String]) {
     model.warnings.extend(messages);
 }
 
+/// Resolve the object named by a transition command. Explicit selectors are
+/// checked against the actual object kind; an omitted selector accepts a
+/// supply set, power domain or (for the modern command) power-state group.
+fn transition_object(
+    model: &Model,
+    name: &str,
+    selector: Option<StateKind>,
+    allow_group: bool,
+) -> Option<String> {
+    let key = model.scoped(name);
+    match selector {
+        Some(StateKind::Group) if allow_group => {
+            model.state_groups.iter().any(|g| *g == key).then_some(key)
+        }
+        Some(StateKind::Group) => None,
+        Some(StateKind::Domain) => model.domain_named(&key, None).map(|d| d.name.clone()),
+        Some(StateKind::SupplySet) => model.resolve_supply_set(name),
+        None => {
+            let mut matches = Vec::new();
+            if allow_group && model.state_groups.iter().any(|g| *g == key) {
+                matches.push(key.clone());
+            }
+            if let Some(domain) = model.domain_named(&key, None) {
+                matches.push(domain.name.clone());
+            }
+            if let Some(set) = model.resolve_supply_set(name) {
+                matches.push(set);
+            }
+            if matches.len() == 1 {
+                matches.pop()
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Parse `-from`/`-to` and `-paired` into from/to pairs. An empty list is kept
+/// as an empty state name and expanded to all legal named states during
+/// validation, after all `add_power_state` commands have been executed.
+fn transition_pairs(
+    tokens: &[String],
+    command: &str,
+    transition: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<(String, String)> {
+    let mut from: Option<Vec<String>> = None;
+    let mut to: Option<Vec<String>> = None;
+    let mut pairs = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i].trim_start_matches('-') {
+            "from" | "to" => {
+                let (value, next) = option_value(tokens, i + 1);
+                let values = split_block(&value);
+                if tokens[i].trim_start_matches('-') == "from" {
+                    from = Some(values);
+                } else {
+                    to = Some(values);
+                }
+                i = next;
+            }
+            "paired" => {
+                let (value, next) = option_value(tokens, i + 1);
+                let entries = split_block(&value);
+                // The Tcl reader may remove both the outer list and the inner
+                // pair braces before this function sees a single `-paired`
+                // value. Preserve that published spelling as one (or several)
+                // pairs instead of interpreting each state as a separate pair.
+                if entries.len() >= 2
+                    && entries.len() % 2 == 0
+                    && entries
+                        .iter()
+                        .all(|entry| !entry.contains('{') && !entry.contains('}'))
+                {
+                    for pair in entries.chunks_exact(2) {
+                        pairs.push((pair[0].clone(), pair[1].clone()));
+                    }
+                } else {
+                    for pair in entries {
+                        let pair = split_block(&pair);
+                        if pair.len() == 2 {
+                            pairs.push((pair[0].clone(), pair[1].clone()));
+                        } else {
+                            warnings.push(format!(
+                                "{command} '{transition}': -paired entry must contain exactly a from-state and a to-state"
+                            ));
+                        }
+                    }
+                }
+                i = next;
+            }
+            _ => i += 1,
+        }
+    }
+    match (from, to) {
+        (Some(from), Some(to)) => {
+            let from = if from.is_empty() {
+                vec![String::new()]
+            } else {
+                from
+            };
+            let to = if to.is_empty() {
+                vec![String::new()]
+            } else {
+                to
+            };
+            for f in &from {
+                for t in &to {
+                    pairs.push((f.clone(), t.clone()));
+                }
+            }
+        }
+        (None, None) => {}
+        _ => warnings.push(format!(
+            "{command} '{transition}': -from and -to must be specified together"
+        )),
+    }
+    pairs
+}
+
+/// IEEE 1801-2015 §6.7 `add_state_transition` and IEEE 1801-2009/2013 §6.24
+/// `describe_state_transition`. The legacy command is one transition per
+/// invocation; the modern command groups repeated `-transition` blocks and
+/// adds `-update` and `-complete`.
+fn declare_state_transitions(model: &mut Model, name: &str, words: &[String], legacy: bool) {
+    let args = parse_args(words);
+    let (object_name, selector) = if legacy {
+        let Some(object) = args.opts.get("object") else {
+            model.warnings.push(format!(
+                "describe_state_transition '{name}': required -object is missing"
+            ));
+            return;
+        };
+        (object.as_str(), None)
+    } else {
+        let selector = words.iter().find_map(|w| match w.as_str() {
+            "-supply" => Some(StateKind::SupplySet),
+            "-domain" => Some(StateKind::Domain),
+            "-group" => Some(StateKind::Group),
+            _ => None,
+        });
+        if words
+            .iter()
+            .any(|w| matches!(w.as_str(), "-model" | "-instance"))
+        {
+            model.warnings.push(format!(
+                "add_state_transition '{name}': -model/-instance targets are not modelled"
+            ));
+            return;
+        }
+        (name, selector)
+    };
+    let Some(object) = transition_object(model, object_name, selector, !legacy) else {
+        model.warnings.push(format!(
+            "{} '{}': unknown or ambiguous power-state object '{}'",
+            if legacy {
+                "describe_state_transition"
+            } else {
+                "add_state_transition"
+            },
+            name,
+            object_name
+        ));
+        return;
+    };
+    let update = !legacy && args.flags.iter().any(|f| f == "update");
+    let existing = model
+        .state_transitions
+        .iter()
+        .position(|t| t.object == object);
+    if update && existing.is_none() {
+        model.warnings.push(format!(
+            "add_state_transition '{name}': -update requires a previous declaration for '{object}'"
+        ));
+        return;
+    }
+    if !legacy && existing.is_some() && !update {
+        model.warnings.push(format!(
+            "add_state_transition '{name}': transitions for '{object}' already exist; refinement requires -update"
+        ));
+        return;
+    }
+    let mut declarations = Vec::new();
+    if legacy {
+        let mut tokens = Vec::new();
+        let mut i = 1;
+        while i < words.len() {
+            if matches!(words[i].as_str(), "-object") {
+                i += 2;
+            } else {
+                tokens.push(words[i].clone());
+                i += 1;
+            }
+        }
+        let mut pairs = transition_pairs(
+            &tokens,
+            "describe_state_transition",
+            name,
+            &mut model.warnings,
+        );
+        if pairs.is_empty() {
+            model.warnings.push(format!(
+                "describe_state_transition '{name}': one of -from/-to or -paired is required"
+            ));
+        }
+        let illegal = args.flags.iter().any(|f| f == "illegal");
+        declarations.push(StateTransition {
+            name: name.to_string(),
+            pairs: std::mem::take(&mut pairs),
+            illegal,
+        });
+    } else {
+        let mut i = 1;
+        while i < words.len() {
+            if words[i] != "-transition" {
+                i += 1;
+                continue;
+            }
+            let (block, next) = option_value(&words, i + 1);
+            i = next;
+            let tokens = split_block(&block);
+            let Some(transition_name) = tokens.first() else {
+                model.warnings.push(format!(
+                    "add_state_transition '{name}': empty -transition block"
+                ));
+                continue;
+            };
+            let pairs = transition_pairs(
+                &tokens[1..],
+                "add_state_transition",
+                transition_name,
+                &mut model.warnings,
+            );
+            if pairs.is_empty() {
+                model.warnings.push(format!(
+                    "add_state_transition '{name}': transition '{transition_name}' needs -from/-to or -paired"
+                ));
+            }
+            declarations.push(StateTransition {
+                name: transition_name.clone(),
+                pairs,
+                illegal: tokens.iter().any(|t| t == "-illegal"),
+            });
+        }
+    }
+    let complete = !legacy && args.flags.iter().any(|f| f == "complete");
+    let index = existing.unwrap_or_else(|| {
+        model.state_transitions.push(StateTransitionSet {
+            object,
+            transitions: Vec::new(),
+            complete: false,
+        });
+        model.state_transitions.len() - 1
+    });
+    let set = &mut model.state_transitions[index];
+    for declaration in declarations {
+        if declaration.pairs.is_empty() {
+            continue;
+        }
+        if set.transitions.iter().any(|t| t.name == declaration.name) {
+            model.warnings.push(format!(
+                "{} '{}': transition '{}' is already declared",
+                if legacy {
+                    "describe_state_transition"
+                } else {
+                    "add_state_transition"
+                },
+                name,
+                declaration.name
+            ));
+            continue;
+        }
+        set.transitions.push(declaration);
+    }
+    if complete {
+        set.complete = true;
+    }
+}
+
+/// IEEE 1801-2015 §6.8 `add_supply_state`. Named states are resolved against
+/// the actual supply net so both PST and add_power_state expressions use the
+/// same FULL_ON/PARTIAL_ON/OFF and nominal-voltage semantics.
+fn declare_supply_states(model: &mut Model, name: &str, words: &[String]) {
+    let key = model.scoped(name);
+    let resolved =
+        if model.nets.iter().any(|n| *n == key) || model.ports.iter().any(|(p, _)| *p == key) {
+            Some(key)
+        } else if let Some((handle, function)) = name.rsplit_once('.')
+            && matches!(function, "power" | "ground")
+        {
+            model
+                .resolve_supply_set(handle)
+                .and_then(|set| model.supply_set_rail(&set, function == "power"))
+        } else {
+            None
+        };
+    let Some(supply) = resolved else {
+        model.warnings.push(format!(
+            "add_supply_state '{name}': object is not an existing supply port, supply net, or supply set function"
+        ));
+        return;
+    };
+    let mut states = Vec::new();
+    let mut i = 1;
+    while i < words.len() {
+        if words[i] != "-state" {
+            i += 1;
+            continue;
+        }
+        let (block, next) = option_value(&words, i + 1);
+        i = next;
+        let tokens = split_block(&block);
+        let Some(state) = tokens.first() else {
+            model.warnings.push(format!(
+                "add_supply_state '{name}': -state without a state name"
+            ));
+            continue;
+        };
+        let Some(raw_value) = tokens.get(1) else {
+            model.warnings.push(format!(
+                "add_supply_state '{name}': state '{state}' has no voltage or off value"
+            ));
+            continue;
+        };
+        let value = split_block(raw_value);
+        let normalized = if value.len() == 2 && value[0].eq_ignore_ascii_case("PARTIAL_ON") {
+            format!("PARTIAL_ON@{}", value[1])
+        } else if value.len() == 2 && value[0].eq_ignore_ascii_case("FULL_ON") {
+            value[1].clone()
+        } else {
+            unwrap_braces(raw_value)
+        };
+        states.push((state.clone(), normalized));
+    }
+    if let Some((_, existing)) = model.supply_states.iter_mut().find(|(s, _)| *s == supply) {
+        existing.extend(states);
+    } else {
+        model.supply_states.push((supply, states));
+    }
+}
+
 fn parse_args(words: &[String]) -> Args {
     let mut a = Args {
         positional: Vec::new(),
-        opts: HashMap::new(),
+        opts: Default::default(),
         flags: Vec::new(),
     };
     let mut i = 0;
     while i < words.len() {
         let w = &words[i];
         if let Some(opt) = w.strip_prefix('-') {
-            if !opt.is_empty() && !opt.chars().next().unwrap().is_ascii_digit() {
+            // A braced group starts with `{` in the source and is handed to
+            // this function as one word without its outer braces; when its
+            // first token is an option (IEEE 1801-2009 §6.8
+            // `-state NAME {...}`) the whole word contains whitespace and is
+            // a state block, never an option name.
+            let is_name = !opt.is_empty()
+                && !opt.chars().next().unwrap().is_ascii_digit()
+                && !opt.chars().any(|c| c.is_whitespace() || c == '{' || c == '}');
+            if is_name {
                 if i + 1 < words.len() && !is_option_word(&words[i + 1]) {
                     a.opts.insert(opt.to_string(), words[i + 1].clone());
                     i += 2;
@@ -655,7 +1068,10 @@ fn parse_args(words: &[String]) -> Args {
 }
 
 fn is_option_word(w: &str) -> bool {
-    w.starts_with('-') && w.len() > 1 && !w.as_bytes()[1].is_ascii_digit()
+    w.starts_with('-')
+        && w.len() > 1
+        && !w.as_bytes()[1].is_ascii_digit()
+        && !w.chars().any(|c| c.is_whitespace() || c == '{' || c == '}')
 }
 
 // ---------------------------------------------------------------------------
@@ -694,6 +1110,17 @@ struct Switch {
     error_states: Vec<String>,
 }
 
+/// IEEE 1801 §6.41/§6.44: one positional tuple formed from the
+/// `-isolation_signal`, `-isolation_sense`, `-clamp_value` and
+/// `-isolation_supply` lists. The right-most active tuple wins.
+#[derive(Debug, Clone)]
+struct IsoRequirement {
+    signal: String,
+    sense: String,
+    clamp: String,
+    supply_set: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct Isolation {
     name: String,
@@ -703,10 +1130,7 @@ struct Isolation {
     applies_to: Option<String>,
     elements: Vec<String>,
     exclude_elements: Vec<String>,
-    clamp: String,
-    signal: Option<String>,
-    sense: String,
-    supply_set: Option<String>,
+    requirements: Vec<IsoRequirement>,
     power: Option<String>,
     ground: Option<String>,
 }
@@ -729,6 +1153,22 @@ struct Retention {
     save_condition: Option<String>,
     restore_condition: Option<String>,
     retention_condition: Option<String>,
+    /// IEEE 1801-2024 §6.53: continuous power-down and restore-period gates.
+    powerdown_period_condition: Option<String>,
+    restore_period_condition: Option<String>,
+}
+
+/// IEEE 1801 §6.56 `set_simstate_behavior`. Rules select models and/or
+/// instances; `-domain` is retained only as a compatibility extension for the
+/// old xezim subset and is expanded to that domain's elements.
+#[derive(Debug, Clone)]
+struct SimstateBehavior {
+    behavior: String,
+    lib: Option<String>,
+    models: Vec<String>,
+    elements: Vec<String>,
+    exclude_elements: Vec<String>,
+    domain: Option<String>,
 }
 
 /// IEEE 1801 §6.45 `set_level_shifter`. The subset keeps level shifters
@@ -748,6 +1188,42 @@ struct LevelShifter {
     applies_to: Option<String>,
     applies_to_boundary: Option<String>,
     location: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Repeater {
+    name: String,
+    domain: String,
+    elements: Vec<String>,
+    exclude_elements: Vec<String>,
+    supply_set: String,
+    source: Option<String>,
+    sink: Option<String>,
+    applies_to: Option<String>,
+}
+
+/// IEEE 1801 clause 7 library metadata. Keeping the options, rather than only
+/// cell names, lets mapping validation check cell type and implementation
+/// constraints without pretending to replace a Liberty reader.
+#[derive(Debug, Clone)]
+struct PmuCellDefinition {
+    kind: String,
+    cells: Vec<String>,
+    options: HashMap<String, String>,
+    flags: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CellMapping {
+    kind: String,
+    names: Vec<String>,
+    domain: Option<String>,
+    elements: Vec<String>,
+    exclude_elements: Vec<String>,
+    lib_cells: Vec<String>,
+    lib_cell_type: Option<String>,
+    lib_model_name: Option<String>,
+    port_map: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -781,6 +1257,9 @@ struct StateDecl {
     logic_expr: Option<String>,
     power_expr: bool,
     simstate: Option<String>,
+    /// `Some` when the command explicitly wrote `-legal` or `-illegal`, so
+    /// `-update` only changes legality when it was actually specified.
+    legality: Option<bool>,
     illegal: bool,
 }
 
@@ -790,6 +1269,7 @@ struct StateDecl {
 enum StateKind {
     Domain,
     SupplySet,
+    Group,
 }
 
 /// The states one `add_power_state` object carries (IEEE 1801 §6.5). States
@@ -801,6 +1281,26 @@ struct PowerStateObj {
     kind: StateKind,
     object: String,
     states: Vec<(String, StateDecl)>,
+    complete: bool,
+}
+
+/// One `add_state_transition -transition {...}` clause, or one legacy
+/// `describe_state_transition` command. Both spellings have the same
+/// from/to/paired and legality semantics (IEEE 1801-2013 §6.24 and
+/// IEEE 1801-2024 §6.7).
+#[derive(Debug, Clone)]
+struct StateTransition {
+    name: String,
+    pairs: Vec<(String, String)>,
+    illegal: bool,
+}
+
+/// Transition declarations belonging to one power-state object. `-complete`
+/// makes every undeclared transition illegal; `-update` adds to the same set.
+#[derive(Debug, Clone)]
+struct StateTransitionSet {
+    object: String,
+    transitions: Vec<StateTransition>,
     complete: bool,
 }
 
@@ -889,7 +1389,15 @@ impl VersionedOption {
 /// Every revision-dependent option of the commands this subset models, taken
 /// from the published syntax and Annex D of IEEE 1801-2013/2015/2018/2024.
 const VERSIONED_OPTIONS: &[VersionedOption] = &[
-    // ---- add_power_state (§6.5 in 2015/2024; §6.4 in 2013) ----
+    // ---- add_power_state (§6.5 in 2015/2024; §6.8 in 2009; §6.4 in 2013) ----
+    VersionedOption::new("add_power_state", "supply", V2_1, None, OptionStatus::Current,
+        "added in IEEE 1801-2013 (UPF 2.1)"),
+    VersionedOption::new("add_power_state", "domain", V2_1, None, OptionStatus::Current,
+        "added in IEEE 1801-2013 (UPF 2.1)"),
+    VersionedOption::new("add_power_state", "complete", V2_1, None, OptionStatus::Current,
+        "added in IEEE 1801-2013 (UPF 2.1)"),
+    VersionedOption::new("add_power_state", "group", V3_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2015 (UPF 3.0)"),
     VersionedOption::new("add_power_state", "model", V3_0, None, OptionStatus::Current,
         "added in IEEE 1801-2015 (UPF 3.0)"),
     VersionedOption::new("add_power_state", "instance", V3_0, None, OptionStatus::Current,
@@ -980,6 +1488,14 @@ const VERSIONED_OPTIONS: &[VersionedOption] = &[
         "use -retention_supply (legacy in IEEE 1801-2018 (UPF 3.1), Annex D.2.3.9)"),
     VersionedOption::new("set_retention", "retention_ground_net", V3_1, None, OptionStatus::Legacy,
         "use -retention_supply (legacy in IEEE 1801-2018 (UPF 3.1), Annex D.2.3.9)"),
+    VersionedOption::new("set_repeater", "repeater_supply_set", V2_1, Some(V2_1), OptionStatus::Current,
+        "-repeater_supply in IEEE 1801-2015 (UPF 3.0)"),
+    VersionedOption::new("set_repeater", "repeater_supply", V3_0, None, OptionStatus::Current,
+        "-repeater_supply_set in IEEE 1801-2013 (UPF 2.1)"),
+    VersionedOption::new("set_repeater", "use_equivalence", V2_1, Some(V3_0), OptionStatus::Current,
+        "-use_functional_equivalence in IEEE 1801-2018 (UPF 3.1)"),
+    VersionedOption::new("set_repeater", "use_functional_equivalence", V3_1, None, OptionStatus::Current,
+        "-use_equivalence in IEEE 1801-2015 (UPF 3.0)"),
 ];
 
 /// The options each modelled command has in IEEE 1801-2015, with the clause
@@ -992,6 +1508,18 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
         "add_power_state",
         "6.5",
         &["supply", "domain", "group", "model", "instance", "update", "complete", "state"],
+    ),
+    (
+        "add_state_transition",
+        "6.7",
+        &["supply", "domain", "group", "model", "instance", "update", "transition", "complete"],
+    ),
+    ("add_supply_state", "6.8", &["state"]),
+    ("create_power_state_group", "6.22", &[]),
+    (
+        "describe_state_transition",
+        "6.24",
+        &["object", "from", "to", "paired", "legal", "illegal"],
     ),
     (
         "add_port_state",
@@ -1113,6 +1641,14 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
         &[],
     ),
     (
+        "query_upf",
+        "6.48",
+        &["object_type", "transitive", "non_leaf", "leaf_only", "regexp", "exact", "ignore_case"],
+    ),
+    ("upf_query_object_type", "A.12.1", &[]),
+    ("upf_query_object_pathname", "A.12.1", &[]),
+    ("upf_query_object_properties", "A.12.1", &[]),
+    (
         "upf_version",
         "6.54",
         &[],
@@ -1124,6 +1660,7 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
             "domain",
             "elements",
             "exclude_elements",
+            "applies_to",
             "retention_supply",
             "no_retention",
             "save_signal",
@@ -1131,6 +1668,11 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
             "save_condition",
             "restore_condition",
             "retention_condition",
+            "save_event_condition",
+            "restore_event_condition",
+            "powerdown_period_condition",
+            "restore_period_condition",
+            "async_set_reset_effect",
             "use_retention_as_primary",
             "parameters",
             "instance",
@@ -1174,6 +1716,11 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     (
+        "set_retention_elements",
+        "6.54",
+        &["elements", "applies_to"],
+    ),
+    (
         "set_retention_control",
         "6.49",
         &[
@@ -1213,6 +1760,36 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
             "update",
         ],
     ),
+    (
+        "set_repeater",
+        "6.48",
+        &["domain", "elements", "exclude_elements", "source", "sink", "use_equivalence", "use_functional_equivalence", "applies_to", "applies_to_boundary", "repeater_supply", "repeater_supply_set", "name_prefix", "name_suffix", "instance", "update"],
+    ),
+    ("map_power_switch", "6.34", &["lib_cells", "port_map"]),
+    ("map_power_switch_cell", "6.34", &["domain", "lib_cells", "port_map"]),
+    ("map_repeater_cell", "6.35", &["domain", "elements", "exclude_elements", "lib_cells"]),
+    ("map_retention_cell", "6.36", &["domain", "elements", "exclude_elements", "lib_cells", "lib_cell_type", "lib_model_name", "port_map"]),
+    ("map_isolation_cell", "6.30", &["domain", "lib_cells", "port_map"]),
+    ("map_level_shifter_cell", "6.31", &["domain", "lib_cells", "port_map"]),
+    ("use_interface_cell", "6.59", &["strategy", "domain", "lib_cells", "port_map"]),
+    ("define_always_on_cell", "7.2", &["cells", "power", "ground", "power_switchable", "ground_switchable", "isolated_pins", "enable"]),
+    ("define_diode_clamp", "7.3", &["cells", "data_pins", "type", "power", "ground"]),
+    ("define_isolation_cell", "7.4", &["cells", "power", "ground", "enable", "clamp_cell", "pin_groups", "no_enable", "always_on_pins", "aux_enables", "power_switchable", "ground_switchable", "valid_location", "non_dedicated"]),
+    ("define_level_shifter_cell", "7.5", &["cells", "input_voltage_range", "output_voltage_range", "ground_input_voltage_range", "ground_output_voltage_range", "direction", "input_power_pin", "output_power_pin", "input_ground_pin", "output_ground_pin", "ground", "power", "enable", "pin_groups", "valid_location", "bypass_enable", "multi_stage"]),
+    ("define_power_switch_cell", "7.6", &["cells", "type", "stage_1_enable", "stage_1_output", "stage_2_enable", "stage_2_output", "power_switchable", "power", "ground_switchable", "ground", "always_on_pins", "gate_bias_pin"]),
+    ("define_retention_cell", "7.7", &["cells", "power", "ground", "cell_type", "always_on_pins", "restore_function", "save_function", "restore_check", "save_check", "retention_check", "hold_check", "always_on_components", "power_switchable", "ground_switchable"]),
+];
+
+/// Options published inside an `add_power_state -state {...}` block
+/// (IEEE 1801 §6.5.1). These are state options, not command options, so they
+/// are checked against this set rather than the command's top-level option set.
+const STATE_OPTIONS: &[&str] = &[
+    "logic_expr",
+    "supply_expr",
+    "power_expr",
+    "simstate",
+    "legal",
+    "illegal",
 ];
 
 /// Report every option that no IEEE 1801 revision lists for this command,
@@ -1275,9 +1852,9 @@ fn option_warnings(
                 continue;
             }
             let rule = version_of_option(command, option);
-            if !known.contains(&option) && rule.is_none() {
+            if !STATE_OPTIONS.contains(&option) && rule.is_none() {
                 out.push(format!(
-                    "'{command}' {name}: -{option} is not an option of the command in IEEE 1801-2015 (§{clause})"
+                    "'{command}' {name}: -{option} is not an option of a -state block in IEEE 1801-2015 (§{clause})"
                 ));
                 continue;
             }
@@ -1310,6 +1887,44 @@ fn option_warnings(
             ));
         }
     }
+    // IEEE 1801-2024 §6.48/§6.53: command refinement with -update is limited
+    // to the options that may be added incrementally; the required -domain
+    // selector and the additive -elements/-exclude_elements remain valid.
+    if let Some(version) = version
+        && version >= V4_0
+        && args.flags.iter().any(|flag| flag == "update")
+    {
+        let allowed: Option<&[&str]> = match command {
+            "set_isolation" => Some(&[
+                "domain",
+                "elements",
+                "exclude_elements",
+                "location",
+                "isolation_supply",
+                "instance",
+                "force_isolation",
+            ]),
+            "set_retention" => Some(&["domain", "instance", "retention_supply"]),
+            _ => None,
+        };
+        if let Some(allowed) = allowed {
+            let mut rejected: Vec<&str> = args
+                .opts
+                .keys()
+                .map(String::as_str)
+                .chain(args.flags.iter().map(String::as_str))
+                .filter(|option| *option != "update" && !allowed.contains(option))
+                .collect();
+            rejected.sort_unstable();
+            rejected.dedup();
+            for option in rejected {
+                out.push(format!(
+                    "'{command}' {name}: option -{option} cannot be combined with -update in IEEE 1801-2024 (UPF 4.0); allowed: -{}",
+                    allowed.join(", -")
+                ));
+            }
+        }
+    }
     out
 }
 
@@ -1335,6 +1950,7 @@ fn option_spelling<'a>(
 const COMMAND_STATUS: &[(&str, StdVersion, &str)] = &[
     ("set_isolation_control", V2_1, "merged into set_isolation in IEEE 1801-2013 (UPF 2.1)"),
     ("set_retention_control", V2_1, "merged into set_retention in IEEE 1801-2013 (UPF 2.1)"),
+    ("describe_state_transition", V3_0, "deprecated by add_state_transition in IEEE 1801-2015 (UPF 3.0)"),
     ("add_port_state", V4_0, "legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.2"),
     ("add_pst_state", V4_0, "legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.3"),
     ("create_pst", V4_0, "legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.7"),
@@ -1421,7 +2037,6 @@ const UNMODELLED_OPTIONS: &[(&str, &[&str])] = &[
             "name_prefix",
             "name_suffix",
             "instance",
-            "update",
             "exclude_elements",
         ],
     ),
@@ -1431,12 +2046,9 @@ const UNMODELLED_OPTIONS: &[(&str, &[&str])] = &[
             "use_retention_as_primary",
             "parameters",
             "instance",
-            "update",
-            "exclude_elements",
             // IEEE 1801-2024 §6.53: targets and async set/reset behaviour
             // are published options this four-state subset does not model.
             "applies_to",
-            "restore_period_condition",
             "async_set_reset_effect",
         ],
     ),
@@ -1485,7 +2097,7 @@ struct Model {
     ports: Vec<(String, String)>,
     low_supply_connections: HashMap<String, String>,
     high_supply_connections: HashMap<String, String>,
-    logic_connections: HashMap<String, String>,
+    logic_connections: std::collections::BTreeMap<String, String>,
     /// IEEE 1801 §6.18 `create_logic_net` / `create_logic_port`: declared
     /// connection points that model interconnect, not a runtime effect.
     logic_nets: Vec<String>,
@@ -1500,13 +2112,28 @@ struct Model {
     /// names, in declaration order. Supply sets and power domains share the
     /// list because the command allows both and only the legal options differ.
     state_objects: Vec<PowerStateObj>,
-    simstate_behaviors: Vec<(String, Option<String>)>,
+    /// IEEE 1801-2015 §6.22: groups whose states describe legal combinations
+    /// of power states of other objects.
+    state_groups: Vec<String>,
+    /// IEEE 1801-2015 §6.7 and legacy §6.24: legal/illegal state transitions.
+    state_transitions: Vec<StateTransitionSet>,
+    simstate_behaviors: Vec<SimstateBehavior>,
+    /// IEEE 1801 §6.54: named lists usable from retention element selectors.
+    retention_element_lists: HashMap<String, Vec<String>>,
+    /// Values returned by Tcl information-model query commands.
+    query_results: Vec<String>,
     partial_on_translation: Option<bool>,
     switches: Vec<Switch>,
     isolations: Vec<Isolation>,
     retentions: Vec<Retention>,
     level_shifters: Vec<LevelShifter>,
+    repeaters: Vec<Repeater>,
+    pmu_cells: Vec<PmuCellDefinition>,
+    cell_mappings: Vec<CellMapping>,
     port_states: Vec<(String, Vec<(String, String)>)>,
+    /// IEEE 1801-2015 §6.8: supply-object states. Separate from port states
+    /// because this command additionally permits `{PARTIAL_ON voltage}`.
+    supply_states: Vec<(String, Vec<(String, String)>)>,
     psts: Vec<Pst>,
     associations: Vec<Association>,
     warnings: Vec<String>,
@@ -1594,9 +2221,21 @@ impl Model {
         fn same_name(a: &str, b: &str) -> bool {
             a == b || base(a) == base(b)
         }
+        // IEEE 1801 §6.10: a supply-set handle such as `<domain>.primary`
+        // resolves to the domain's primary supply set, implicitly created with
+        // the domain (and populated by `set_domain_supply_net` or
+        // `associate_supply_set`).
+        fn set_known(model: &Model, key: &str) -> bool {
+            key.is_empty()
+                || model.supply_sets.keys().any(|k| same_name(k, key))
+                || model.resolve_supply_set(key).is_some()
+        }
 
         let mut known_supplies: Vec<String> = self.nets.clone();
         for (supply, _) in &self.port_states {
+            known_supplies.push(supply.clone());
+        }
+        for (supply, _) in &self.supply_states {
             known_supplies.push(supply.clone());
         }
         for sw in &self.switches {
@@ -1621,9 +2260,10 @@ impl Model {
                 || self.port_states.iter().any(|(s, states)| {
                     same_name(s, supply) && states.iter().any(|(name, _)| name == state)
                 })
+                || self.supply_states.iter().any(|(s, states)| {
+                    same_name(s, supply) && states.iter().any(|(name, _)| name == state)
+                })
         };
-        let set_known =
-            |key: &str| key.is_empty() || self.supply_sets.keys().any(|k| same_name(k, key));
 
         for pst in &self.psts {
             for supply in &pst.supplies {
@@ -1668,7 +2308,7 @@ impl Model {
 
         for domain in &self.domains {
             if let Some(set) = &domain.primary_supply_set
-                && !set_known(set)
+                && !set_known(self, set)
             {
                 self.warnings.push(format!(
                     "supply set '{}' referenced by domain '{}' is not created",
@@ -1677,7 +2317,7 @@ impl Model {
             }
         }
         for assoc in &self.associations {
-            if !set_known(&assoc.supply_set) {
+            if !set_known(self, &assoc.supply_set) {
                 self.warnings.push(format!(
                     "supply set '{}' referenced by associate_supply_set is not created",
                     assoc.supply_set
@@ -1707,18 +2347,28 @@ impl Model {
             }
         }
         for isolation in &self.isolations {
-            if let Some(set) = &isolation.supply_set
-                && !set_known(set)
-            {
+            for requirement in &isolation.requirements {
+                if let Some(set) = &requirement.supply_set
+                    && !set_known(self, set)
+                {
+                    self.warnings.push(format!(
+                        "supply set '{}' referenced by isolation strategy '{}' is not created",
+                        set, isolation.name
+                    ));
+                }
+            }
+        }
+        for repeater in &self.repeaters {
+            if !set_known(self, &repeater.supply_set) {
                 self.warnings.push(format!(
-                    "supply set '{}' referenced by isolation strategy '{}' is not created",
-                    set, isolation.name
+                    "supply set '{}' referenced by repeater strategy '{}' is not created",
+                    repeater.supply_set, repeater.name
                 ));
             }
         }
         for retention in &self.retentions {
             if let Some(set) = &retention.supply_set
-                && !set_known(set)
+                && !set_known(self, set)
             {
                 self.warnings.push(format!(
                     "supply set '{}' referenced by retention strategy '{}' is not created",
@@ -1762,6 +2412,98 @@ impl Model {
                         supply, state, value
                     ));
                 }
+            }
+        }
+        // IEEE 1801-2015 §6.8 `add_supply_state`: values are OFF, a nominal
+        // voltage, or PARTIAL_ON/FULL_ON together with a nominal voltage.
+        for (supply, states) in &self.supply_states {
+            let mut seen = HashSet::new();
+            for (state, value) in states {
+                if state.is_empty() {
+                    self.warnings.push(format!(
+                        "add_supply_state '{supply}': state without a name ignored"
+                    ));
+                    continue;
+                }
+                if !seen.insert(state.clone()) {
+                    self.warnings.push(format!(
+                        "add_supply_state '{supply}': duplicate state '{state}'"
+                    ));
+                }
+                let valid = value.eq_ignore_ascii_case("off")
+                    || value.parse::<f64>().is_ok_and(|v: f64| v.is_finite())
+                    || value.split_once('@').is_some_and(|(kind, voltage)| {
+                        kind.eq_ignore_ascii_case("PARTIAL_ON")
+                            && voltage.parse::<f64>().is_ok_and(|v: f64| v.is_finite())
+                    });
+                if !valid {
+                    self.warnings.push(format!(
+                        "add_supply_state '{supply}': state '{state}' has invalid net state or voltage '{value}'"
+                    ));
+                }
+            }
+        }
+        // IEEE 1801 §6.7: expand empty from/to lists after all power states
+        // are known, reject self-transitions, and diagnose references to states
+        // that the selected object does not declare.
+        let state_names: HashMap<String, Vec<String>> = self
+            .state_objects
+            .iter()
+            .map(|object| {
+                let mut names = object
+                    .states
+                    .iter()
+                    .filter(|(_, decl)| !decl.illegal)
+                    .map(|(name, _)| name.clone())
+                    .collect::<Vec<_>>();
+                if object.kind == StateKind::SupplySet && !names.iter().any(|n| n == "OFF") {
+                    names.push("OFF".to_string());
+                }
+                (object.object.clone(), names)
+            })
+            .collect();
+        for set in &mut self.state_transitions {
+            let Some(legal_names) = state_names.get(&set.object) else {
+                self.warnings.push(format!(
+                    "state transitions '{}': object has no declared power states",
+                    set.object
+                ));
+                continue;
+            };
+            for transition in &mut set.transitions {
+                let mut expanded = Vec::new();
+                for (from, to) in std::mem::take(&mut transition.pairs) {
+                    let from_list = if from.is_empty() {
+                        legal_names.clone()
+                    } else {
+                        vec![from]
+                    };
+                    let to_list = if to.is_empty() {
+                        legal_names.clone()
+                    } else {
+                        vec![to]
+                    };
+                    for from in from_list {
+                        for to in &to_list {
+                            if !legal_names.contains(&from) || !legal_names.contains(to) {
+                                self.warnings.push(format!(
+                                    "state transition '{}' on '{}': unknown state in pair {{{} {}}}",
+                                    transition.name, set.object, from, to
+                                ));
+                                continue;
+                            }
+                            if from == *to {
+                                self.warnings.push(format!(
+                                    "state transition '{}' on '{}': self-transition '{{{} {}}}' cannot be detected and is not allowed",
+                                    transition.name, set.object, from, to
+                                ));
+                                continue;
+                            }
+                            expanded.push((from.clone(), to.clone()));
+                        }
+                    }
+                }
+                transition.pairs = expanded;
             }
         }
         // IEEE 1801 §6.14: `connect_supply_net` names a net that must have
@@ -1826,14 +2568,36 @@ impl Model {
                 }
             }
         }
-        // IEEE 1801 §6.52: the behaviour applies to a declared domain.
-        for (behavior, domain) in &self.simstate_behaviors {
-            if let Some(domain) = domain
+        // IEEE 1801 §6.56: simstate behavior applies to models and instances,
+        // not to a power domain. Keep the old -domain extension loadable while
+        // diagnosing an unknown domain and enforcing the published behavior.
+        for rule in &self.simstate_behaviors {
+            if !matches!(
+                rule.behavior.as_str(),
+                "ENABLE" | "SIMSTATE_ONLY" | "PORT_CORR_ONLY" | "DISABLE"
+            ) {
+                self.warnings.push(format!(
+                    "set_simstate_behavior '{}': expected ENABLE, SIMSTATE_ONLY, PORT_CORR_ONLY or DISABLE",
+                    rule.behavior
+                ));
+            }
+            if let Some(domain) = &rule.domain
                 && !self.domains.iter().any(|d| same_name(&d.name, domain))
             {
                 self.warnings.push(format!(
                     "set_simstate_behavior '{}': unknown power domain '{}'",
-                    behavior, domain
+                    rule.behavior, domain
+                ));
+            }
+            if !rule.exclude_elements.is_empty()
+                && rule.models.is_empty()
+                && rule.elements.is_empty()
+                && rule.lib.is_none()
+                && rule.domain.is_none()
+            {
+                self.warnings.push(format!(
+                    "set_simstate_behavior '{}': -exclude_elements requires -models, -elements or -lib",
+                    rule.behavior
                 ));
             }
         }
@@ -1886,6 +2650,114 @@ impl Model {
             Ok(format!("{scope}/{name}"))
         }
     }
+}
+
+/// IEEE 1801 §6.41/§6.44/§6.48: `-clamp_value`, `-isolation_signal`,
+/// `-isolation_sense` and `-isolation_supply` are each a single value or a
+/// list. When any is a list, all specified lists have the same length and
+/// single values are broadcast to that length. Positional entries form the
+/// isolation requirements in order; the right-most active one wins.
+fn isolation_requirements(model: &mut Model, a: &Args, strat: &str) -> Vec<IsoRequirement> {
+    let signals = list(a.opts.get("isolation_signal").map_or("", String::as_str));
+    let senses = a
+        .opts
+        .get("isolation_sense")
+        .map(|v| list(v))
+        .unwrap_or_default();
+    let clamps = a
+        .opts
+        .get("clamp_value")
+        .map(|v| list(v))
+        .unwrap_or_default();
+    let supplies = option_spelling(
+        a,
+        model.std_version,
+        "isolation_supply_set",
+        "isolation_supply",
+        V3_0,
+    )
+    .map(list)
+    .unwrap_or_default();
+
+    let len = signals
+        .len()
+        .max(senses.len())
+        .max(clamps.len())
+        .max(supplies.len());
+    if len == 0 {
+        return Vec::new();
+    }
+    // IEEE 1801-2009 §6.40: only the isolation supply, sense and clamp lists
+    // may hold a single item that applies to every tuple; the isolation
+    // signal list must match every multi-value list. IEEE 1801-2013 §6.44
+    // relaxed this so a single value in any of the lists is broadcast.
+    if model.std_version.is_some_and(|v| v < V2_1) && signals.len() == 1 && len > 1 {
+        model.warnings.push(format!(
+            "set_isolation '{strat}': -isolation_signal has 1 entry but the other positional lists have {len}; IEEE 1801-2009 (UPF 2.0) requires the isolation signal list to match every multi-value list"
+        ));
+    }
+    let mut expand = |values: &[String], option: &str, default: &str| -> Vec<String> {
+        if values.is_empty() {
+            vec![default.to_string(); len]
+        } else if values.len() == 1 {
+            vec![values[0].clone(); len]
+        } else if values.len() == len {
+            values.to_vec()
+        } else {
+            model.warnings.push(format!(
+                "set_isolation '{strat}': -{option} has {} entries but the positional lists have {len} (IEEE 1801 §6.44)",
+                values.len()
+            ));
+            (0..len)
+                .map(|i| values.get(i).cloned().unwrap_or_else(|| default.to_string()))
+                .collect()
+        }
+    };
+    let supply_option = match model.std_version {
+        Some(v) if v < V3_0 => "isolation_supply_set",
+        Some(_) => "isolation_supply",
+        None if a.opts.contains_key("isolation_supply") => "isolation_supply",
+        None => "isolation_supply_set",
+    };
+    let signals = expand(&signals, "isolation_signal", "");
+    let senses = expand(&senses, "isolation_sense", "high");
+    let clamps = expand(&clamps, "clamp_value", "0");
+    let supplies = expand(&supplies, supply_option, "");
+    signals
+        .into_iter()
+        .zip(senses)
+        .zip(clamps)
+        .zip(supplies)
+        .map(|(((signal, sense), clamp), supply)| {
+            let sense = if sense.eq_ignore_ascii_case("low") {
+                "low"
+            } else {
+                if !sense.eq_ignore_ascii_case("high") {
+                    model.warnings.push(format!(
+                        "set_isolation '{strat}': invalid -isolation_sense '{sense}' (expected high or low); treated as high"
+                    ));
+                }
+                "high"
+            };
+            IsoRequirement {
+                // IEEE 1801-2013 §6.47: UPF 2.1 attaches the control signal in
+                // a separate `set_isolation_control`; an empty signal here is
+                // filled by that command, or reported at elaboration.
+                signal: if signal.is_empty() {
+                    String::new()
+                } else {
+                    model.scoped(&signal)
+                },
+                sense: sense.to_string(),
+                clamp,
+                supply_set: (!supply.is_empty()).then(|| {
+                    model
+                        .resolve_supply_set(&supply)
+                        .unwrap_or_else(|| model.scoped(&supply))
+                }),
+            }
+        })
+        .collect()
 }
 
 fn parse_upf_file(
@@ -2047,6 +2919,14 @@ fn parse_upf_file(
                     }
                     continue;
                 }
+                // IEEE 1801 §6.20/§6.21: a domain name may only be defined
+                // once in a scope; subsequent changes require -update.
+                if model.domains.iter().any(|d| d.name == dom_key) {
+                    model.warnings.push(format!(
+                        "create_power_domain '{name}': already created; -update is required to modify it"
+                    ));
+                    continue;
+                }
                 model.domains.push(Domain {
                     name: dom_key,
                     elements,
@@ -2054,7 +2934,7 @@ fn parse_upf_file(
                     power: None,
                     ground: None,
                     primary_supply_set,
-                        scope: model.scope.clone(),
+                    scope: model.scope.clone(),
                     file: file_label.clone(),
                 });
             }
@@ -2286,6 +3166,48 @@ fn parse_upf_file(
                 model.partial_on_translation = Some(translation);
             }
             "add_power_state" => declare_power_states(model, &name, &words),
+            "add_state_transition" => {
+                if model.std_version.is_some_and(|v| v < V3_0) {
+                    model.warnings.push(format!(
+                        "add_state_transition '{name}': requires IEEE 1801-2015 (UPF 3.0) or later; use describe_state_transition for this revision"
+                    ));
+                } else {
+                    declare_state_transitions(model, &name, &words, false);
+                }
+            }
+            "describe_state_transition" => {
+                if model.std_version == Some(V4_0) {
+                    model.warnings.push(format!(
+                        "describe_state_transition '{name}': removed from IEEE 1801-2024 (UPF 4.0); accepted for backward compatibility, use add_state_transition"
+                    ));
+                }
+                declare_state_transitions(model, &name, &words, true);
+            }
+            "add_supply_state" => {
+                if model.std_version.is_some_and(|v| v < V3_0) {
+                    model.warnings.push(format!(
+                        "add_supply_state '{name}': requires IEEE 1801-2015 (UPF 3.0) or later; use add_port_state for this revision"
+                    ));
+                } else {
+                    declare_supply_states(model, &name, &words);
+                }
+            }
+            "create_power_state_group" => {
+                if model.std_version.is_some_and(|v| v < V3_0) {
+                    model.warnings.push(format!(
+                        "create_power_state_group '{name}': requires IEEE 1801-2015 (UPF 3.0) or later"
+                    ));
+                } else {
+                    let key = model.scoped(&name);
+                    if model.state_groups.iter().any(|g| *g == key) {
+                        model
+                            .warnings
+                            .push(format!("create_power_state_group: '{name}' declared twice"));
+                    } else {
+                        model.state_groups.push(key);
+                    }
+                }
+            }
             "upf_version" => {
                 // IEEE 1801 §6.54: `upf_version` states which standard revision
                 // the file is written against. The revision changes the option
@@ -2319,12 +3241,28 @@ fn parse_upf_file(
                 }
             }
             "set_simstate_behavior" => {
-                // IEEE 1801 §6.52: policy for how a domain's state is
-                // corrupted; only the metadata is kept.
-                model.simstate_behaviors.push((
-                    name.clone(),
-                    a.opts.get("domain").map(|d| model.scoped(d)),
-                ));
+                model.simstate_behaviors.push(SimstateBehavior {
+                    behavior: name.clone(),
+                    lib: a.opts.get("lib").cloned(),
+                    models: lst("models"),
+                    elements: lst("elements")
+                        .iter()
+                        .map(|element| model.scoped(element))
+                        .collect(),
+                    exclude_elements: lst("exclude_elements")
+                        .iter()
+                        .map(|element| model.scoped(element))
+                        .collect(),
+                    domain: a.opts.get("domain").map(|domain| model.scoped(domain)),
+                });
+            }
+            "set_retention_elements" => {
+                let key = model.scoped(&name);
+                let elements = lst("elements")
+                    .iter()
+                    .map(|element| model.scoped(element))
+                    .collect();
+                model.retention_element_lists.insert(key, elements);
             }
             "set_port_attributes" | "set_design_attributes" => {
                 model
@@ -2435,17 +3373,6 @@ fn parse_upf_file(
                         }
                     }
                 }
-                // IEEE 1801 §6.44: -isolation_sense publishes only high/low.
-                // An invalid value used to be silently treated as "high", which
-                // inverted the clamp polarity without any diagnostic.
-                if let Some(sense) = a.opts.get("isolation_sense")
-                    && !sense.eq_ignore_ascii_case("high")
-                    && !sense.eq_ignore_ascii_case("low")
-                {
-                    model.warnings.push(format!(
-                        "set_isolation '{strat}': invalid -isolation_sense '{sense}' (expected high or low); treated as high"
-                    ));
-                }
                 // IEEE 1801 §6.44: -applies_to_boundary publishes only
                 // lower/upper/both.
                 if let Some(boundary) = a.opts.get("applies_to_boundary")
@@ -2455,18 +3382,7 @@ fn parse_upf_file(
                         "set_isolation '{strat}': invalid -applies_to_boundary '{boundary}' (expected lower, upper or both)"
                     ));
                 }
-                let opt_signal = a.opts.get("isolation_signal").map(|v| model.scoped(v));
-                // IEEE 1801 §6.41/§6.44/§6.48: the supply set reference was
-                // spelled -isolation_supply_set in UPF 2.1 and -isolation_supply
-                // from UPF 3.0 onwards.
-                let supply_set = option_spelling(
-                    &a,
-                    model.std_version,
-                    "isolation_supply_set",
-                    "isolation_supply",
-                    V3_0,
-                )
-                .map(|v| model.resolve_supply_set(v).unwrap_or_else(|| model.scoped(v)));
+                let requirements = isolation_requirements(model, &a, &strat);
                 let opt_power = a.opts.get("isolation_power_net").map(|v| model.scoped(v));
                 let opt_ground = a.opts.get("isolation_ground_net").map(|v| model.scoped(v));
                 if a.flags.iter().any(|f| f == "update") {
@@ -2478,7 +3394,8 @@ fn parse_upf_file(
                         if let Some(v) = a.opts.get("applies_to") {
                             st.applies_to = Some(v.clone());
                         }
-                        // IEEE 1801 §6.41: -update adds to the selection.
+                        // IEEE 1801 §6.41: -update adds to the selection and
+                        // merges positional requirements by control signal.
                         for element in elements {
                             if !st.elements.contains(&element) {
                                 st.elements.push(element);
@@ -2489,19 +3406,61 @@ fn parse_upf_file(
                                 st.exclude_elements.push(element);
                             }
                         }
-                        if let Some(v) = a.opts.get("clamp_value") {
-                            st.clamp = v.clone();
-                        }
-                        if let Some(v) = &opt_signal {
-                            st.signal = Some(v.clone());
-                        }
-                        if let Some(v) = a.opts.get("isolation_sense") {
-                            st.sense = v.clone();
+                        let signal_given = a.opts.contains_key("isolation_signal");
+                        let has_clamp = a.opts.contains_key("clamp_value");
+                        let has_sense = a.opts.contains_key("isolation_sense");
+                        let has_supply = option_spelling(
+                            &a,
+                            model.std_version,
+                            "isolation_supply_set",
+                            "isolation_supply",
+                            V3_0,
+                        )
+                        .is_some();
+                        let apply = |existing: &mut IsoRequirement, new: IsoRequirement| {
+                            if has_clamp {
+                                existing.clamp = new.clamp;
+                            }
+                            if has_sense {
+                                existing.sense = new.sense;
+                            }
+                            if has_supply {
+                                existing.supply_set = new.supply_set;
+                            }
+                        };
+                        if !signal_given && !requirements.is_empty() {
+                            // `-update` may change clamp/sense/supply without
+                            // restating the control signal; pair the lists with
+                            // the existing requirements positionally.
+                            if requirements.len() == st.requirements.len() {
+                                for (existing, new) in st
+                                    .requirements
+                                    .iter_mut()
+                                    .zip(requirements.into_iter())
+                                {
+                                    apply(existing, new);
+                                }
+                            } else if requirements.len() == 1 {
+                                let new = requirements.into_iter().next().unwrap();
+                                for existing in &mut st.requirements {
+                                    apply(existing, new.clone());
+                                }
+                            }
+                        } else {
+                            for req in requirements {
+                                if req.signal.is_empty() {
+                                    continue;
+                                }
+                                if let Some(existing) =
+                                    st.requirements.iter_mut().find(|r| r.signal == req.signal)
+                                {
+                                    apply(existing, req);
+                                } else {
+                                    st.requirements.push(req);
+                                }
+                            }
                         }
                         st.disabled |= disabled;
-                        if supply_set.is_some() {
-                            st.supply_set = supply_set;
-                        }
                         if let Some(v) = &opt_power {
                             st.power = Some(v.clone());
                         }
@@ -2510,6 +3469,12 @@ fn parse_upf_file(
                         }
                         continue;
                     }
+                    // IEEE 1801 §6.41: -update may only modify an existing
+                    // strategy; silently creating one hides a missing definition.
+                    model.warnings.push(format!(
+                        "set_isolation '{strat}': -update names an isolation strategy that was not previously created"
+                    ));
+                    continue;
                 }
                 model.isolations.push(Isolation {
                     name: strat,
@@ -2518,18 +3483,7 @@ fn parse_upf_file(
                     applies_to: a.opts.get("applies_to").cloned(),
                     elements,
                     exclude_elements,
-                    clamp: a
-                        .opts
-                        .get("clamp_value")
-                        .cloned()
-                        .unwrap_or_else(|| "0".into()),
-                    signal: opt_signal,
-                    sense: a
-                        .opts
-                        .get("isolation_sense")
-                        .cloned()
-                        .unwrap_or_else(|| "high".into()),
-                    supply_set,
+                    requirements,
                     power: opt_power,
                     ground: opt_ground,
                 });
@@ -2538,6 +3492,9 @@ fn parse_upf_file(
                 let strat = model.scoped(&name);
                 let domain = a.opts.get("domain").map(|d| model.scoped(d)).unwrap_or_default();
                 let sig = a.opts.get("isolation_signal").map(|v| model.scoped(v));
+                let sense = a.opts.get("isolation_sense").map(|sense| {
+                    if sense.eq_ignore_ascii_case("low") { "low" } else { "high" }
+                });
                 match model
                     .isolations
                     .iter_mut()
@@ -2545,10 +3502,35 @@ fn parse_upf_file(
                 {
                     Some(s) => {
                         if let Some(sig) = sig {
-                            s.signal = Some(sig);
-                        }
-                        if let Some(sense) = a.opts.get("isolation_sense") {
-                            s.sense = sense.clone();
+                            // UPF 2.1: `set_isolation_control` supplies the
+                            // control signal for a strategy declared without
+                            // one; fill placeholder requirements first.
+                            let mut filled = false;
+                            for req in &mut s.requirements {
+                                if req.signal.is_empty() {
+                                    req.signal = sig.clone();
+                                    if let Some(sense) = sense {
+                                        req.sense = sense.to_string();
+                                    }
+                                    filled = true;
+                                }
+                            }
+                            if let Some(req) = s.requirements.iter_mut().find(|r| r.signal == sig) {
+                                if let Some(sense) = sense {
+                                    req.sense = sense.to_string();
+                                }
+                            } else if !filled {
+                                s.requirements.push(IsoRequirement {
+                                    signal: sig.clone(),
+                                    sense: sense.unwrap_or("high").to_string(),
+                                    clamp: "0".to_string(),
+                                    supply_set: None,
+                                });
+                            }
+                        } else if let Some(sense) = sense {
+                            for req in &mut s.requirements {
+                                req.sense = sense.to_string();
+                            }
                         }
                     }
                     None => model.warnings.push(format!(
@@ -2627,14 +3609,12 @@ fn parse_upf_file(
                         V4_0,
                     )
                     .map(str::to_owned),
-                    retention_condition: option_spelling(
-                        &a,
-                        model.std_version,
-                        "retention_condition",
-                        "powerdown_period_condition",
-                        V4_0,
-                    )
-                    .map(str::to_owned),
+                    retention_condition: a.opts.get("retention_condition").cloned(),
+                    powerdown_period_condition: a
+                        .opts
+                        .get("powerdown_period_condition")
+                        .cloned(),
+                    restore_period_condition: a.opts.get("restore_period_condition").cloned(),
                 };
                 let control = cmd == "set_retention_control";
                 if (control || a.flags.iter().any(|f| f == "update"))
@@ -2672,14 +3652,179 @@ fn parse_upf_file(
                     if strategy.retention_condition.is_some() {
                         existing.retention_condition = strategy.retention_condition;
                     }
+                    if strategy.powerdown_period_condition.is_some() {
+                        existing.powerdown_period_condition = strategy.powerdown_period_condition;
+                    }
+                    if strategy.restore_period_condition.is_some() {
+                        existing.restore_period_condition = strategy.restore_period_condition;
+                    }
                 } else if control {
                     model.warnings.push(format!(
                         "set_retention_control: unknown strategy '{}'",
                         name
                     ));
+                } else if a.flags.iter().any(|f| f == "update") {
+                    // IEEE 1801 §6.49: -update may only modify an existing
+                    // strategy; do not create an implicit one when the name
+                    // was never defined.
+                    model.warnings.push(format!(
+                        "set_retention '{}': -update names a retention strategy that was not previously created",
+                        name
+                    ));
                 } else {
                     model.retentions.push(strategy);
                 }
+            }
+            "set_repeater" => {
+                if model.std_version.is_some_and(|v| v < V2_1) {
+                    model.warnings.push(format!(
+                        "set_repeater '{name}': command is not part of IEEE 1801-2009; added in IEEE 1801-2013 (UPF 2.1)"
+                    ));
+                    continue;
+                }
+                let domain = a.opts.get("domain").map(|d| model.scoped(d)).unwrap_or_default();
+                if !model.domains.iter().any(|d| d.name == domain) {
+                    model.warnings.push(format!("set_repeater '{name}': unknown power domain '{domain}'"));
+                    continue;
+                }
+                if let Some(value) = a.opts.get("applies_to")
+                    && !matches!(value.as_str(), "inputs" | "outputs" | "both")
+                {
+                    model.warnings.push(format!("set_repeater '{name}': invalid -applies_to '{value}'"));
+                }
+                let supply = option_spelling(&a, model.std_version, "repeater_supply_set", "repeater_supply", V3_0)
+                    .map(|v| model.resolve_supply_set(v).unwrap_or_else(|| model.scoped(v)))
+                    .unwrap_or_else(|| format!("{domain}.primary"));
+                let mut strategy = Repeater {
+                    name: model.scoped(&name), domain: domain.clone(),
+                    elements: lst("elements").iter().map(|e| model.scoped(e)).collect(),
+                    exclude_elements: lst("exclude_elements").iter().map(|e| model.scoped(e)).collect(),
+                    supply_set: supply,
+                    source: a.opts.get("source").cloned(), sink: a.opts.get("sink").cloned(),
+                    applies_to: a.opts.get("applies_to").cloned(),
+                };
+                if a.flags.iter().any(|f| f == "update") {
+                    if let Some(old) = model.repeaters.iter_mut().find(|r| r.name == strategy.name && r.domain == strategy.domain) {
+                        old.elements.append(&mut strategy.elements);
+                        old.exclude_elements.append(&mut strategy.exclude_elements);
+                        old.supply_set = strategy.supply_set;
+                    } else {
+                        model.warnings.push(format!("set_repeater '{name}': -update names no existing strategy"));
+                    }
+                } else if model.repeaters.iter().any(|r| r.name == strategy.name && r.domain == strategy.domain) {
+                    model.warnings.push(format!("set_repeater '{name}': duplicate strategy; use -update"));
+                } else {
+                    model.repeaters.push(strategy);
+                }
+            }
+            "define_always_on_cell" | "define_diode_clamp" | "define_isolation_cell"
+            | "define_level_shifter_cell" | "define_power_switch_cell" | "define_retention_cell" => {
+                if model.std_version.is_some_and(|v| v < V2_1) {
+                    model.warnings.push(format!("{cmd}: power-management cell definitions were added in IEEE 1801-2013 (UPF 2.1)"));
+                    continue;
+                }
+                let cells = lst("cells");
+                if cells.is_empty() {
+                    model.warnings.push(format!("{cmd}: -cells must not be empty"));
+                }
+                match cmd.as_str() {
+                    "define_diode_clamp" => {
+                        let kind = a.opts.get("type").map(String::as_str).unwrap_or("power");
+                        if !matches!(kind, "power" | "ground" | "both") {
+                            model.warnings.push(format!("{cmd}: invalid -type '{kind}'"));
+                        }
+                        if a.opts.get("power").is_none() && a.opts.get("ground").is_none() {
+                            model.warnings.push(format!("{cmd}: at least one of -power/-ground is required"));
+                        }
+                    }
+                    "define_power_switch_cell" => {
+                        let kind = a.opts.get("type").map(String::as_str).unwrap_or("");
+                        if !matches!(kind, "header" | "footer") {
+                            model.warnings.push(format!("{cmd}: -type must be header or footer"));
+                        }
+                        let header = a.opts.contains_key("power") && a.opts.contains_key("power_switchable");
+                        let footer = a.opts.contains_key("ground") && a.opts.contains_key("ground_switchable");
+                        if header == footer || (kind == "header" && !header) || (kind == "footer" && !footer) {
+                            model.warnings.push(format!("{cmd}: supply pins do not match the declared switch type"));
+                        }
+                    }
+                    "define_isolation_cell" => {
+                        let modes = ["enable", "pin_groups", "no_enable"].iter().filter(|o| a.opts.contains_key(**o)).count();
+                        if modes != 1 { model.warnings.push(format!("{cmd}: exactly one of -enable/-pin_groups/-no_enable is required")); }
+                        if let Some(clamp) = a.opts.get("clamp_cell") {
+                            if (clamp == "high" && a.opts.contains_key("ground")) || (clamp == "low" && a.opts.contains_key("power")) {
+                                model.warnings.push(format!("{cmd}: incompatible supply for -clamp_cell {clamp}"));
+                            }
+                        }
+                    }
+                    "define_level_shifter_cell" => {
+                        if a.opts.contains_key("input_voltage_range") != a.opts.contains_key("output_voltage_range")
+                            || a.opts.contains_key("ground_input_voltage_range") != a.opts.contains_key("ground_output_voltage_range")
+                        { model.warnings.push(format!("{cmd}: input and output voltage ranges must be paired")); }
+                    }
+                    "define_retention_cell" => {
+                        if a.opts.get("save_function").is_some() && a.opts.get("save_function") == a.opts.get("restore_function") {
+                            model.warnings.push(format!("{cmd}: save and restore functions must not be identical"));
+                        }
+                    }
+                    _ => {}
+                }
+                model.pmu_cells.push(PmuCellDefinition { kind: cmd.clone(), cells, options: a.opts.clone().into_iter().collect(), flags: a.flags.clone() });
+            }
+            "map_power_switch" | "map_power_switch_cell" | "map_repeater_cell" | "map_retention_cell"
+            | "map_isolation_cell" | "map_level_shifter_cell" | "use_interface_cell" => {
+                let names = if cmd == "use_interface_cell" { lst("strategy") } else { a.positional.clone() };
+                if names.is_empty() { model.warnings.push(format!("{cmd}: no strategy or switch names specified")); }
+                let lib_cells = lst("lib_cells");
+                let lib_cell_type = a.opts.get("lib_cell_type").cloned();
+                let lib_model_name = a.opts.get("lib_model_name").cloned();
+                if lib_cells.is_empty() && lib_cell_type.is_none() && lib_model_name.is_none() {
+                    model.warnings.push(format!("{cmd} {}: at least one implementation cell, cell type or model is required", names.join(" ")));
+                }
+                let domain = a.opts.get("domain").map(|d| model.scoped(d));
+                if let Some(domain) = &domain && !model.domains.iter().any(|d| d.name == *domain) {
+                    model.warnings.push(format!("{cmd}: unknown power domain '{domain}'"));
+                }
+                for target in &names {
+                    let target = model.scoped(target);
+                    let exists = match cmd.as_str() {
+                        "map_power_switch" | "map_power_switch_cell" => model.switches.iter().any(|s| s.name == target),
+                        "map_repeater_cell" => model.repeaters.iter().any(|r| r.name == target && domain.as_ref().is_none_or(|d| *d == r.domain)),
+                        "map_retention_cell" => model.retentions.iter().any(|r| r.name == target && domain.as_ref().is_none_or(|d| *d == r.domain)),
+                        "map_isolation_cell" => model.isolations.iter().any(|s| s.name == target),
+                        "map_level_shifter_cell" => model.level_shifters.iter().any(|s| s.name == target),
+                        "use_interface_cell" => model.isolations.iter().any(|s| s.name == target) || model.level_shifters.iter().any(|s| s.name == target),
+                        _ => true,
+                    };
+                    if !exists { model.warnings.push(format!("{cmd}: strategy or switch '{target}' does not exist")); }
+                }
+                let required_kind = match cmd.as_str() {
+                    "map_power_switch" | "map_power_switch_cell" => Some("define_power_switch_cell"),
+                    "map_retention_cell" => Some("define_retention_cell"),
+                    "map_isolation_cell" => Some("define_isolation_cell"),
+                    "map_level_shifter_cell" | "use_interface_cell" => None,
+                    _ => None,
+                };
+                for cell in &lib_cells {
+                    let definition = model.pmu_cells.iter().find(|d| d.cells.contains(cell) && required_kind.is_none_or(|k| d.kind == k));
+                    if required_kind.is_some() && definition.is_none() {
+                        model.warnings.push(format!("{cmd}: cell '{cell}' has no compatible UPF power-management definition"));
+                    }
+                    if let (Some(wanted), Some(def)) = (&lib_cell_type, definition)
+                        && def.options.get("cell_type") != Some(wanted)
+                    { model.warnings.push(format!("{cmd}: cell '{cell}' does not have retention type '{wanted}'")); }
+                }
+                let port_map_words = a.opts.get("port_map").map(|v| v.split(|c: char| c.is_whitespace() || c == '{' || c == '}')
+                    .filter(|w| !w.is_empty()).map(str::to_owned).collect::<Vec<_>>()).unwrap_or_default();
+                let port_map = port_map_words.chunks_exact(2)
+                    .map(|p| (p[0].clone(), p[1].clone())).collect::<Vec<_>>();
+                if port_map_words.len() % 2 != 0 {
+                    model.warnings.push(format!("{cmd}: -port_map must contain port/net pairs"));
+                }
+                model.cell_mappings.push(CellMapping { kind: cmd.clone(), names, domain,
+                    elements: lst("elements").iter().map(|e| model.scoped(e)).collect(),
+                    exclude_elements: lst("exclude_elements").iter().map(|e| model.scoped(e)).collect(),
+                    lib_cells, lib_cell_type, lib_model_name, port_map });
             }
             "set_level_shifter" => {
                 // IEEE 1801 §6.45: -no_shift is mutually exclusive with the
@@ -2802,6 +3947,69 @@ fn parse_upf_file(
                         .push(format!("add_pst_state: unknown PST '{}'", pst)),
                 }
             }
+            "query_upf" => {
+                let object_type = a.opts.get("object_type").map(String::as_str).unwrap_or("");
+                let scoped = model.scoped(&name);
+                let mut matches = Vec::new();
+                let mut add = |class: &str, object: &String| {
+                    if (object_type.is_empty() || object_type == class)
+                        && (name.is_empty() || name == "*" || *object == scoped)
+                    {
+                        matches.push(object.clone());
+                    }
+                };
+                for object in &model.domains { add("upfPowerDomain", &object.name); }
+                for object in &model.state_groups { add("upfPowerStateGroup", object); }
+                for object in model.supply_sets.keys() { add("upfSupplySet", object); }
+                for object in &model.psts { add("upfPowerStateTable", &object.name); }
+                for object in &model.nets { add("upfSupplyNet", object); }
+                matches.sort();
+                model.query_results.push(format!(
+                    "query_upf '{}': result {{{}}}",
+                    name,
+                    matches.join(" ")
+                ));
+            }
+            "upf_query_object_type" | "upf_query_object_pathname" => {
+                let object = model.scoped(&name);
+                let class = if model.domains.iter().any(|candidate| candidate.name == object) {
+                    Some("upfPowerDomain")
+                } else if model.state_groups.contains(&object) {
+                    Some("upfPowerStateGroup")
+                } else if model.supply_sets.contains_key(&object) {
+                    Some("upfSupplySet")
+                } else if model.psts.iter().any(|candidate| candidate.name == object) {
+                    Some("upfPowerStateTable")
+                } else if model.nets.contains(&object) {
+                    Some("upfSupplyNet")
+                } else {
+                    None
+                };
+                if let Some(class) = class {
+                    if cmd == "upf_query_object_type" {
+                        model.query_results.push(format!("upf_query_object_type '{name}': result {class}"));
+                    } else {
+                        model.query_results.push(format!(
+                            "upf_query_object_pathname '{name}': result /{}/{}",
+                            model.design_top.as_deref().unwrap_or("top"),
+                            object.trim_start_matches('/')
+                        ));
+                    }
+                } else {
+                    model.warnings.push(format!("{cmd}: unknown UPF object '{name}'"));
+                }
+            }
+            "upf_query_object_properties" => {
+                let property = a.positional.get(1).map(String::as_str).unwrap_or("");
+                let supported = matches!(
+                    property,
+                    "UPF_NAME" | "UPF_CREATION_SCOPE" | "UPF_CURRENT_VALUE" | "UPF_POWER_STATES" | "UPF_VOLTAGE"
+                );
+                model.query_results.push(format!(
+                    "upf_query_object_properties '{name}' {property}: {}",
+                    if supported { "property is available through the HDL information model" } else { "unsupported property" }
+                ));
+            }
             other => {
                 if !other.starts_with("query_") {
                     model
@@ -2860,14 +4068,20 @@ fn unpacked_elem_names_with_params(
     Some(names)
 }
 
+#[derive(Clone)]
 struct CorruptSignal {
     path: String,
+    /// HDL model that declared this storage, used by §6.56 behavior rules.
+    model: String,
     value: CorruptValue,
     indices: Vec<ArrayIndex>,
     snapshot_width: u32,
     retention_storage: bool,
+    /// Whole continuous assignment from a local variable, e.g. assign q = r.
+    pass_through: Option<String>,
 }
 
+#[derive(Clone)]
 enum CorruptValue {
     Scalar(&'static str),
     Sequence,
@@ -2985,6 +4199,7 @@ fn corrupt_decl<'a>(
     scope: TypedefScope<'a>,
     params: Option<&UpfParams>,
     path: &str,
+    model: &str,
     dims: &[UnpackedDimension],
     dt: Option<&'a DataType>,
     skip: &[String],
@@ -3038,10 +4253,12 @@ fn corrupt_decl<'a>(
         if !out.iter().any(|signal| signal.path == path) {
             out.push(CorruptSignal {
                 path: path.to_string(),
+                model: model.to_string(),
                 value,
                 indices: indices.to_vec(),
                 snapshot_width: 0,
                 retention_storage: true,
+                pass_through: None,
             });
         }
         return;
@@ -3066,6 +4283,7 @@ fn corrupt_decl<'a>(
                     scope,
                     params,
                     &element,
+                    model,
                     rest_dims,
                     dt,
                     skip,
@@ -3087,6 +4305,7 @@ fn corrupt_decl<'a>(
                 scope,
                 params,
                 &resolved_path,
+                model,
                 rest_dims,
                 dt,
                 skip,
@@ -3108,6 +4327,7 @@ fn corrupt_decl<'a>(
                     declaring_scope,
                     params,
                     path,
+                    model,
                     &td.dimensions,
                     Some(&td.data_type),
                     skip,
@@ -3143,6 +4363,7 @@ fn corrupt_decl<'a>(
                             scope,
                             params,
                             &field,
+                            model,
                             &decl.dimensions,
                             Some(&member.data_type),
                             skip,
@@ -3164,10 +4385,12 @@ fn corrupt_decl<'a>(
     if !out.iter().any(|signal| signal.path == path) {
         out.push(CorruptSignal {
             path: path.to_string(),
+            model: model.to_string(),
             value: CorruptValue::Scalar(value),
             indices: indices.to_vec(),
             snapshot_width: dt.map_or(1, |dt| design.snapshot_width(scope, dt, params, 0)),
             retention_storage: true,
+            pass_through: None,
         });
     }
 }
@@ -3278,6 +4501,35 @@ fn within_element(signal: &str, element: &str) -> bool {
     element.is_empty()
         || signal == element
         || signal.strip_prefix(element).is_some_and(|tail| tail.starts_with(['.', '[']))
+}
+
+/// Expand §6.54 named retention lists before hierarchical include/exclude
+/// selection. A bounded recursion keeps a malformed cyclic list loadable.
+fn expand_retention_selectors(
+    elements: &[String],
+    lists: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    fn expand(
+        element: &str,
+        lists: &HashMap<String, Vec<String>>,
+        depth: usize,
+        out: &mut Vec<String>,
+    ) {
+        if let Some(elements) = lists.get(element)
+            && depth <= lists.len()
+        {
+            for element in elements {
+                expand(element, lists, depth + 1, out);
+            }
+        } else if !out.iter().any(|existing| existing == element) {
+            out.push(element.to_string());
+        }
+    }
+    let mut out = Vec::new();
+    for element in elements {
+        expand(element, lists, 0, &mut out);
+    }
+    out
 }
 
 /// Whether `child` is a strict hierarchical descendant of `parent` in the
@@ -3950,6 +5202,7 @@ impl<'a> Design<'a> {
             TypedefScope::Module(m),
             None,
             path,
+            &m.name.name,
             dims,
             dt,
             &[],
@@ -3971,10 +5224,12 @@ impl<'a> Design<'a> {
     ) -> Vec<CorruptSignal> {
         let make_target = |path: String| CorruptSignal {
             path: format!("{path}{select}"),
+            model: String::new(),
             value: CorruptValue::Scalar("'x"),
             indices: Vec::new(),
             snapshot_width: 1,
             retention_storage: false,
+            pass_through: None,
         };
         let Some((instance_scope, _)) = instance.rsplit_once('.') else {
             let path = Self::child_path(owner_path, actual);
@@ -4025,6 +5280,7 @@ impl<'a> Design<'a> {
                 TypedefScope::Module(module),
                 Some(params),
                 &path,
+                &module.name.name,
                 dims,
                 Some(data_type),
                 &[],
@@ -4122,6 +5378,7 @@ impl<'a> Design<'a> {
                     TypedefScope::Module(m),
                     Some(params),
                     &path,
+                    &m.name.name,
                     dims,
                     dt,
                     skip,
@@ -4162,6 +5419,10 @@ impl<'a> Design<'a> {
                             &Self::child_path(prefix, scope),
                             &d.name.name,
                         ));
+                        // IEEE 1800 §6.7. A net initializer is a continuous driver.
+                        if let Some(rhs) = &d.init {
+                            continuous.push((scope.to_owned(), d.name.name.to_string(), whole_name(rhs)));
+                        }
                         push_decl(
                             params,
                             scope,
@@ -4185,8 +5446,11 @@ impl<'a> Design<'a> {
                     }
                 }
                 ModuleItem::ContinuousAssign(assign) => {
-                    for (lhs, _) in &assign.assignments {
-                        visit_targets(lhs, &mut |name| continuous.push((scope.to_owned(), name)));
+                    for (lhs, rhs) in &assign.assignments {
+                        let source = whole_name(lhs).and_then(|_| whole_name(rhs));
+                        visit_targets(lhs, &mut |name| {
+                            continuous.push((scope.to_owned(), name, source.clone()));
+                        });
                     }
                 }
                 ModuleItem::PortDeclaration(pd) if pd.direction == PortDirection::Output => {
@@ -4223,12 +5487,17 @@ impl<'a> Design<'a> {
                 _ => {}
             }
         });
-        for (mut scope, name) in continuous {
+        let mut sources = HashMap::new();
+        for (mut scope, name, source) in continuous {
+            let source = source.map(|name| Self::child_path(&Self::child_path(prefix, &scope), &name));
             let root = name.split('.').next().unwrap_or(&name);
             loop {
                 let qualified_scope = Self::child_path(prefix, &scope);
                 if declared.contains(&Self::child_path(&qualified_scope, root)) {
-                    driven.insert(Self::child_path(&qualified_scope, &name));
+                    let path = Self::child_path(&qualified_scope, &name);
+                    // Multiple drivers are not a transparent connection.
+                    sources.entry(path.clone()).and_modify(|s| *s = None).or_insert(source);
+                    driven.insert(path);
                     break;
                 }
                 if scope.is_empty() {
@@ -4240,6 +5509,9 @@ impl<'a> Design<'a> {
         // Driven signals can still be corrupted while power is off. Once
         // power returns their drivers compute the value (IEEE 1801 §6.49).
         for target in &mut out[first_target..] {
+            if target.model.is_empty() {
+                target.model = m.name.name.clone();
+            }
             let path = &target.path;
             if driven.contains(path)
                 || path
@@ -4247,6 +5519,9 @@ impl<'a> Design<'a> {
                     .any(|(end, _)| driven.contains(&path[..end]))
             {
                 target.retention_storage = false;
+                if let Some(source) = sources.remove(path) {
+                    target.pass_through = source;
+                }
             }
         }
     }
@@ -4512,6 +5787,7 @@ fn normalize_state_values(expr: &str) -> String {
 fn supply_expr_predicate(
     expr: &str,
     operand: &impl Fn(&str) -> Option<String>,
+    simple: &impl Fn(&str) -> Result<String, String>,
     condition: &impl Fn(&str, &str) -> Result<String, String>,
 ) -> Result<String, String> {
     // A supply value may be written as a bare state name, as `{STATE, VOLTAGE}`
@@ -4528,6 +5804,10 @@ fn supply_expr_predicate(
         } else if c == '(' || c == ')' {
             tokens.push(c.to_string());
             i += 1;
+        } else if c == '~' {
+            // IEEE 1801 §5.4 accepts `!` or `~` as the negation operator.
+            tokens.push("!".to_string());
+            i += 1;
         } else if c == '=' || c == '!' || c == '&' || c == '|' {
             let mut op = c.to_string();
             i += 1;
@@ -4540,7 +5820,7 @@ fn supply_expr_predicate(
             let mut word = String::new();
             while i < chars.len()
                 && !chars[i].is_whitespace()
-                && !"()=!&|".contains(chars[i])
+                && !"()=!&|~".contains(chars[i])
             {
                 word.push(chars[i]);
                 i += 1;
@@ -4553,12 +5833,13 @@ fn supply_expr_predicate(
         tokens: &[String],
         pos: &mut usize,
         operand: &impl Fn(&str) -> Option<String>,
+        simple: &impl Fn(&str) -> Result<String, String>,
         condition: &impl Fn(&str, &str) -> Result<String, String>,
     ) -> Result<String, String> {
-        let mut parts = vec![parse_and(tokens, pos, operand, condition)?];
+        let mut parts = vec![parse_and(tokens, pos, operand, simple, condition)?];
         while tokens.get(*pos).map(String::as_str) == Some("||") {
             *pos += 1;
-            parts.push(parse_and(tokens, pos, operand, condition)?);
+            parts.push(parse_and(tokens, pos, operand, simple, condition)?);
         }
         Ok(if parts.len() == 1 {
             parts.remove(0)
@@ -4571,12 +5852,13 @@ fn supply_expr_predicate(
         tokens: &[String],
         pos: &mut usize,
         operand: &impl Fn(&str) -> Option<String>,
+        simple: &impl Fn(&str) -> Result<String, String>,
         condition: &impl Fn(&str, &str) -> Result<String, String>,
     ) -> Result<String, String> {
-        let mut parts = vec![parse_unary(tokens, pos, operand, condition)?];
+        let mut parts = vec![parse_unary(tokens, pos, operand, simple, condition)?];
         while tokens.get(*pos).map(String::as_str) == Some("&&") {
             *pos += 1;
-            parts.push(parse_unary(tokens, pos, operand, condition)?);
+            parts.push(parse_unary(tokens, pos, operand, simple, condition)?);
         }
         Ok(if parts.len() == 1 {
             parts.remove(0)
@@ -4585,23 +5867,42 @@ fn supply_expr_predicate(
         })
     }
 
+    /// IEEE 1801 §5.4: a simple expression is an optional `!`/`~` followed by
+    /// a single object name, or a parenthesized Boolean expression.
     fn parse_unary(
         tokens: &[String],
         pos: &mut usize,
         operand: &impl Fn(&str) -> Option<String>,
+        simple: &impl Fn(&str) -> Result<String, String>,
         condition: &impl Fn(&str, &str) -> Result<String, String>,
     ) -> Result<String, String> {
         match tokens.get(*pos).map(String::as_str) {
             Some("!") => {
                 *pos += 1;
-                Ok(format!(
-                    "!({})",
-                    parse_unary(tokens, pos, operand, condition)?
-                ))
+                let negated_simple = match (
+                    tokens.get(*pos).map(String::as_str),
+                    tokens.get(*pos + 1).map(String::as_str),
+                ) {
+                    (Some(word), Some(op))
+                        if word != "(" && word != "!" && word != ")" && op != "==" && op != "!=" =>
+                    {
+                        let word = tokens[*pos].clone();
+                        *pos += 1;
+                        Some(simple(&word)?)
+                    }
+                    _ => None,
+                };
+                Ok(match negated_simple {
+                    Some(pred) => format!("!({pred})"),
+                    None => format!(
+                        "!({})",
+                        parse_unary(tokens, pos, operand, simple, condition)?
+                    ),
+                })
             }
             Some("(") => {
                 *pos += 1;
-                let inner = parse_or(tokens, pos, operand, condition)?;
+                let inner = parse_or(tokens, pos, operand, simple, condition)?;
                 if tokens.get(*pos).map(String::as_str) != Some(")") {
                     return Err("unbalanced parentheses".into());
                 }
@@ -4612,31 +5913,32 @@ fn supply_expr_predicate(
             Some(_) => {
                 let left = tokens[*pos].clone();
                 *pos += 1;
-                let Some(op) = tokens.get(*pos).cloned() else {
-                    return Err(format!("missing operator after '{left}'"));
-                };
-                if op != "==" && op != "!=" {
-                    return Err(format!("unsupported operator '{op}' after '{left}'"));
+                match tokens.get(*pos).map(String::as_str) {
+                    Some("==") | Some("!=") => {
+                        let op = tokens[*pos].as_str();
+                        *pos += 1;
+                        let Some(right) = tokens.get(*pos).cloned() else {
+                            return Err(format!("missing value after '{left}{op}'"));
+                        };
+                        *pos += 1;
+                        let net = operand(&left)
+                            .ok_or_else(|| format!("cannot resolve supply reference '{left}'"))?;
+                        let cond = condition(&net, &right)?;
+                        Ok(if op == "!=" {
+                            format!("!({cond})")
+                        } else {
+                            cond
+                        })
+                    }
+                    None => simple(&left),
+                    Some(other) => Err(format!("unsupported operator '{other}' after '{left}'")),
                 }
-                *pos += 1;
-                let Some(right) = tokens.get(*pos).cloned() else {
-                    return Err(format!("missing value after '{left}{op}'"));
-                };
-                *pos += 1;
-                let net = operand(&left)
-                    .ok_or_else(|| format!("cannot resolve supply reference '{left}'"))?;
-                let cond = condition(&net, &right)?;
-                Ok(if op == "!=" {
-                    format!("!({cond})")
-                } else {
-                    cond
-                })
             }
         }
     }
 
     let mut pos = 0;
-    let predicate = parse_or(&tokens, &mut pos, operand, condition)?;
+    let predicate = parse_or(&tokens, &mut pos, operand, simple, condition)?;
     if pos != tokens.len() {
         return Err(format!("unexpected '{}'", tokens[pos]));
     }
@@ -4765,6 +6067,216 @@ struct Glue {
     isolated_ports: crate::hasher::HashSet<String>,
 }
 
+/// IEEE 1801-2024 Annex A.12/A.12.1: a compact native HDL information
+/// model. Handles are stable integers, so object properties and iterator
+/// state work without a simulator-specific class ABI.
+fn information_model_package(model: &Model, top_name: &str, emitted: &[String]) -> String {
+    const NAME: i64 = 1;
+    const CREATION_SCOPE: i64 = 2;
+    const CURRENT_VALUE: i64 = 3;
+    const VOLTAGE: i64 = 11;
+    let mut objects: Vec<(i64, &str, String, String)> = Vec::new();
+    let mut states: Vec<(i64, i64, String, String)> = Vec::new();
+    let mut type_cases = String::new();
+    let mut path_cases = String::new();
+    let mut string_cases = String::new();
+    let mut real_cases = String::new();
+    let mut int_cases = String::new();
+    let mut state_counts = String::new();
+    let mut next_id = 1000_i64;
+    let mut add_object = |class: &'static str,
+                          upf_name: &str,
+                          current: Option<String>,
+                          state_names: Vec<String>,
+                          objects: &mut Vec<(i64, &'static str, String, String)>,
+                          states: &mut Vec<(i64, i64, String, String)>,
+                          type_cases: &mut String,
+                          path_cases: &mut String,
+                          string_cases: &mut String,
+                          int_cases: &mut String,
+                          state_counts: &mut String| {
+        let id = next_id;
+        next_id += 1000;
+        let pathname = format!("/{}/{}", top_name, upf_name.trim_start_matches('/'));
+        objects.push((id, class, upf_name.to_string(), pathname.clone()));
+        type_cases.push_str(&format!("      {id}: return {class};\n"));
+        path_cases.push_str(&format!("      {id}: return \"{}\";\n", sv_str(&pathname)));
+        string_cases.push_str(&format!(
+            "      {}: return \"{}\";\n      {}: return \"{}\";\n",
+            id * 1000 + NAME,
+            sv_str(upf_name),
+            id * 1000 + CREATION_SCOPE,
+            sv_str(&format!("/{top_name}"))
+        ));
+        if let Some(current) = current {
+            string_cases.push_str(&format!(
+                "      {}: return {current};\n",
+                id * 1000 + CURRENT_VALUE
+            ));
+        }
+        state_counts.push_str(&format!(
+            "      {}: upf_iter_count = {};\n",
+            id,
+            state_names.len()
+        ));
+        for (index, state) in state_names.into_iter().enumerate() {
+            let handle = id * 100 + index as i64 + 1;
+            states.push((id, handle, state.clone(), upf_name.to_string()));
+            type_cases.push_str(&format!("      {handle}: return upfPowerState;\n"));
+            path_cases.push_str(&format!(
+                "      {handle}: return \"{}::{}\";\n",
+                sv_str(&pathname),
+                sv_str(&state)
+            ));
+            string_cases.push_str(&format!(
+                "      {}: return \"{}\";\n      {}: return \"{}\";\n",
+                handle * 1000 + NAME,
+                sv_str(&state),
+                handle * 1000 + CREATION_SCOPE,
+                sv_str(&pathname)
+            ));
+            if let Some(current) = emitted.iter().position(|name| name == upf_name).map(|index| {
+                format!("({top_name}.upf_ps__{index} == \"{}\")", sv_str(&state))
+            }) {
+                int_cases.push_str(&format!(
+                    "      {}: return {current};\n",
+                    handle * 1000 + CURRENT_VALUE
+                ));
+            }
+        }
+        id
+    };
+    for domain in &model.domains {
+        let object = &domain.name;
+        let current = emitted.iter().position(|name| name == object).map(|index| {
+            format!("{top_name}.upf_ps__{index}")
+        });
+        let names = model
+            .state_objects
+            .iter()
+            .find(|candidate| candidate.object == *object)
+            .map(|object| object.states.iter().map(|(name, _)| name.clone()).collect())
+            .unwrap_or_else(Vec::new);
+        add_object("upfPowerDomain", object, current, names, &mut objects, &mut states, &mut type_cases, &mut path_cases, &mut string_cases, &mut int_cases, &mut state_counts);
+    }
+    for group in &model.state_groups {
+        let current = emitted.iter().position(|name| name == group).map(|index| format!("{top_name}.upf_ps__{index}"));
+        let names = model
+            .state_objects
+            .iter()
+            .find(|candidate| candidate.object == *group)
+            .map(|object| object.states.iter().map(|(name, _)| name.clone()).collect())
+            .unwrap_or_else(Vec::new);
+        add_object("upfPowerStateGroup", group, current, names, &mut objects, &mut states, &mut type_cases, &mut path_cases, &mut string_cases, &mut int_cases, &mut state_counts);
+    }
+    for supply in model.supply_sets.keys() {
+        let current = emitted.iter().position(|name| name == supply).map(|index| format!("{top_name}.upf_ps__{index}"));
+        let names = model
+            .state_objects
+            .iter()
+            .find(|candidate| candidate.object == *supply)
+            .map(|object| object.states.iter().map(|(name, _)| name.clone()).collect())
+            .unwrap_or_else(Vec::new);
+        add_object("upfSupplySet", supply, current, names, &mut objects, &mut states, &mut type_cases, &mut path_cases, &mut string_cases, &mut int_cases, &mut state_counts);
+    }
+    for pst in &model.psts {
+        let names = pst.states.iter().map(|(name, _)| name.clone()).collect();
+        let current = pst
+            .supplies
+            .iter()
+            .all(|supply| model.nets.contains(supply))
+            .then(|| format!("UPF::get_pst_state(\"{}\")", sv_str(&pst.name)));
+        add_object("upfPowerStateTable", &pst.name, current, names, &mut objects, &mut states, &mut type_cases, &mut path_cases, &mut string_cases, &mut int_cases, &mut state_counts);
+    }
+    for net_name in &model.nets {
+        let id = add_object("upfSupplyNet", net_name, None, Vec::new(), &mut objects, &mut states, &mut type_cases, &mut path_cases, &mut string_cases, &mut int_cases, &mut state_counts);
+        let native = format!("{top_name}.upf__{}", mangle(net_name));
+        real_cases.push_str(&format!(
+            "      {}: return {native}_v;\n",
+            id * 1000 + VOLTAGE
+        ));
+        string_cases.push_str(&format!(
+            "      {}: return $sformatf(\"%0.6f\", {native}_v);\n",
+            id * 1000 + CURRENT_VALUE
+        ));
+    }
+    let _ = objects;
+    let _ = states;
+    format!(r#"
+  typedef longint upfHandleT;
+  typedef enum int {{ upfPowerDomain = 1, upfPowerStateGroup = 2, upfSupplySet = 3, upfPowerStateTable = 4, upfSupplyNet = 5, upfPowerState = 6 }} upfClassIdE;
+  typedef enum int {{ UPF_NAME = 1, UPF_CREATION_SCOPE = 2, UPF_CURRENT_VALUE = 3, UPF_POWER_STATES = 10, UPF_VOLTAGE = 11 }} upfPropertyIdE;
+  const upfHandleT upf_null = 0;
+  // Each traversal owns a cursor, even for the same object and property.
+  longint upf_iter_serial = 0;
+  longint upf_iter_object[longint];
+  longint upf_iter_cursor[longint];
+  function automatic upfClassIdE upf_query_object_type(upfHandleT handle);
+    case (handle)
+{type_cases}      default: begin $error("[UPF] invalid object handle %0d", handle); return upfClassIdE'(0); end
+    endcase
+  endfunction
+  function automatic string upf_query_object_pathname(upfHandleT handle);
+    case (handle)
+{path_cases}      default: begin $error("[UPF] invalid object handle %0d", handle); return ""; end
+    endcase
+  endfunction
+  function automatic bit upf_object_in_class(upfHandleT handle, upfClassIdE class_id);
+    return upf_query_object_type(handle) == class_id;
+  endfunction
+  function automatic upfHandleT upf_query_object_properties(upfHandleT handle, upfPropertyIdE property_id);
+    upfHandleT property_handle;
+    property_handle = handle * 1000 + property_id;
+    if (property_id == UPF_POWER_STATES) begin
+      upf_iter_serial = upf_iter_serial + 1;
+      property_handle = 64'd4294967296 + upf_iter_serial;
+      upf_iter_object[property_handle] = handle;
+      upf_iter_cursor[property_handle] = 0;
+    end
+    return property_handle;
+  endfunction
+  function automatic string upf_get_value_str(upfHandleT property_handle);
+    case (property_handle)
+{string_cases}      default: begin $error("[UPF] invalid or non-string property handle %0d", property_handle); return ""; end
+    endcase
+  endfunction
+  function automatic int upf_get_value_int(upfHandleT property_handle);
+    case (property_handle)
+{int_cases}      default: begin $error("[UPF] invalid or non-integer property handle %0d", property_handle); return 0; end
+    endcase
+  endfunction
+  function automatic real upf_get_value_real(upfHandleT property_handle);
+    case (property_handle)
+{real_cases}      default: begin $error("[UPF] invalid or non-real property handle %0d", property_handle); return 0.0; end
+    endcase
+  endfunction
+  function automatic upfHandleT upf_iter_get_next(upfHandleT iter_handle);
+    longint object_handle;
+    longint cursor;
+    longint upf_iter_count;
+    if (!upf_iter_cursor.exists(iter_handle)) begin
+      if (iter_handle > 64'd4294967296 && iter_handle <= 64'd4294967296 + upf_iter_serial)
+        return upf_null;
+      $error("[UPF] invalid iterator handle %0d", iter_handle);
+      return upf_null;
+    end
+    object_handle = upf_iter_object[iter_handle];
+    cursor = upf_iter_cursor[iter_handle];
+    upf_iter_count = 0;
+    case (object_handle)
+{state_counts}      default: upf_iter_count = 0;
+    endcase
+    if (cursor >= upf_iter_count) begin
+      upf_iter_cursor.delete(iter_handle);
+      upf_iter_object.delete(iter_handle);
+      return upf_null;
+    end
+    upf_iter_cursor[iter_handle] = cursor + 1;
+    return object_handle * 100 + cursor + 1;
+  endfunction
+"#)
+}
+
 fn generate(
     model: &Model,
     design: &Design,
@@ -4815,6 +6327,67 @@ fn generate(
         } else {
             format!("{}{}", scope_dot, r)
         }
+    };
+    // IEEE 1801 §6.56: element rules are more specific than model rules,
+    // which in turn are more specific than library/global defaults. Dynamic
+    // array selectors stay as simulation predicates until their indices run.
+    let mut behavior_rules = model.simstate_behaviors.clone();
+    for rule in &mut behavior_rules {
+        if let Some(domain) = &rule.domain
+            && let Some(domain) = model.domains.iter().find(|d| d.name == *domain)
+        {
+            rule.elements.extend(domain.elements.iter().cloned());
+            rule.exclude_elements.extend(domain.exclude_elements.iter().cloned());
+        }
+    }
+    let simstate_enabled = |target: &CorruptSignal| -> String {
+        let mut selected = "1'b1".to_string();
+        let mut precedence = -1;
+        for rule in &behavior_rules {
+            let model_matches = rule.models.is_empty()
+                || rule.models.iter().any(|name| *name == target.model);
+            let lib_matches = rule.lib.as_ref().is_none_or(|lib| {
+                target.model.strip_prefix(lib).is_some_and(|tail| tail.starts_with('.'))
+            });
+            if !model_matches || !lib_matches {
+                continue;
+            }
+            let includes: Vec<String> = rule.elements.iter().map(|e| hier(e)).collect();
+            let excludes: Vec<String> = rule.exclude_elements.iter().map(|e| hier(e)).collect();
+            let included = if includes.is_empty() {
+                Some("1'b1".to_string())
+            } else {
+                target.matches_any(&includes)
+            };
+            let Some(included) = included else { continue };
+            if target.matches_any(&excludes).as_deref() == Some("1'b1") {
+                continue;
+            }
+            let included = match target.matches_any(&excludes) {
+                Some(excluded) => format!("(({included}) && !({excluded}))"),
+                None => included,
+            };
+            let specificity = if !includes.is_empty() {
+                3
+            } else if !rule.models.is_empty() {
+                2
+            } else if rule.lib.is_some() {
+                1
+            } else {
+                0
+            };
+            if specificity >= precedence {
+                precedence = specificity;
+                selected = if matches!(rule.behavior.as_str(), "ENABLE" | "SIMSTATE_ONLY") {
+                    included
+                } else if included == "1'b1" {
+                    "1'b0".to_string()
+                } else {
+                    format!("!({included})")
+                };
+            }
+        }
+        selected
     };
     let slash_path = |rel: &str| -> String {
         let mut p = format!("/{}", top_name);
@@ -4886,6 +6459,14 @@ fn generate(
         }
     }
 
+    for repeater in &model.repeaters {
+        if let Some(set) = model.supply_sets.get(&repeater.supply_set) {
+            for net in [set.power.as_ref(), set.ground.as_ref()].into_iter().flatten() {
+                if !nets.contains(net) { nets.push(net.clone()); }
+            }
+        }
+    }
+
     let mut glue_names = crate::hasher::HashSet::default();
     let supply_names: HashMap<_, _> = nets
         .iter()
@@ -4941,7 +6522,7 @@ fn generate(
     };
 
     let mut items = String::new();
-    let mut report = Vec::new();
+    let mut report = model.query_results.clone();
     items.push_str("  // ---- IEEE 1801 power intent (generated by xezim from UPF) ----\n");
     for n in &nets {
         let name = &supply_names[n.as_str()];
@@ -5092,8 +6673,13 @@ fn generate(
             } else {
                 r.elements.clone()
             };
+            let selected = expand_retention_selectors(&selected, &model.retention_element_lists);
+            let excluded = expand_retention_selectors(
+                &r.exclude_elements,
+                &model.retention_element_lists,
+            );
             let includes: Vec<_> = selected.iter().map(|e| hier(e)).collect();
-            let excludes: Vec<_> = r.exclude_elements.iter().map(|e| hier(e)).collect();
+            let excludes: Vec<_> = excluded.iter().map(|e| hier(e)).collect();
             (r, includes, excludes)
         })
         .collect();
@@ -5108,14 +6694,18 @@ fn generate(
         Const(&'static str),
         Latch,
     }
+    #[derive(Clone)]
+    struct IsoRule {
+        signal: String,
+        active: &'static str,
+        clamp: Clamp,
+        powered: String,
+    }
     struct IsoPort {
         strategy: String,
         port_path: String,
         targets: Vec<(CorruptSignal, Option<String>)>,
-        clamp: Clamp,
-        signal: String,
-        active: &'static str,
-        powered: String,
+        rules: Vec<IsoRule>,
     }
     let mut iso_ports: Vec<IsoPort> = Vec::new();
     let mut isolated_ports = crate::hasher::HashSet::default();
@@ -5137,37 +6727,57 @@ fn generate(
         if iso.disabled {
             continue;
         }
-        let Some(sig) = &iso.signal else {
+        if iso.requirements.is_empty()
+            || iso.requirements.iter().any(|r| r.signal.is_empty())
+        {
             warnings.push(format!(
                 "isolation strategy '{}' has no -isolation_signal; not simulated",
                 iso.name
             ));
             continue;
-        };
-        let sig_h = hier(sig);
-        let powered = supply_is_on(
-            iso.supply_set.as_deref(),
-            iso.power.as_ref(),
-            iso.ground.as_ref(),
-        );
-        let active = if iso.sense.eq_ignore_ascii_case("low") {
-            "1'b0"
-        } else {
-            "1'b1"
-        };
-        let clamp = match iso.clamp.to_ascii_lowercase().as_str() {
-            "0" => Clamp::Const("'0"),
-            "1" => Clamp::Const("'1"),
-            "z" => Clamp::Const("'z"),
-            "latch" => Clamp::Latch,
-            other => {
-                warnings.push(format!(
-                    "isolation strategy '{}': clamp value '{}' not simulated",
-                    iso.name, other
-                ));
-                continue;
-            }
-        };
+        }
+        let mut rules = Vec::new();
+        for req in &iso.requirements {
+            let clamp = match req.clamp.to_ascii_lowercase().as_str() {
+                "0" => Clamp::Const("'0"),
+                "1" => Clamp::Const("'1"),
+                "z" => Clamp::Const("'z"),
+                "latch" => Clamp::Latch,
+                other => {
+                    warnings.push(format!(
+                        "isolation strategy '{}': clamp value '{}' not simulated",
+                        iso.name, other
+                    ));
+                    continue;
+                }
+            };
+            let powered = supply_is_on(
+                req.supply_set.as_deref(),
+                iso.power.as_ref(),
+                iso.ground.as_ref(),
+            );
+            let active = if req.sense.eq_ignore_ascii_case("low") {
+                "1'b0"
+            } else {
+                "1'b1"
+            };
+            rules.push(IsoRule {
+                signal: hier(&req.signal),
+                active,
+                clamp,
+                powered,
+            });
+        }
+        if rules.is_empty() {
+            continue;
+        }
+        let any_latch = rules.iter().any(|r| matches!(r.clamp, Clamp::Latch));
+        for req in &iso.requirements {
+            report.push(format!(
+                "isolation {} on {}: clamp {} control {} sense {}",
+                iso.name, iso.domain, req.clamp, req.signal, req.sense
+            ));
+        }
         let Some(dom) = model.domains.iter().find(|d| d.name == iso.domain) else {
             warnings.push(format!(
                 "isolation strategy '{}': unknown domain '{}'",
@@ -5280,7 +6890,7 @@ fn generate(
                     &select,
                 ), Some(actual))
             };
-            if matches!(clamp, Clamp::Latch) {
+            if any_latch {
                 // A keeper cell needs one register per storage lane, so only
                 // storage with a static shape can be sampled. Dynamic arrays
                 // keep the corrupt/release behaviour and are reported.
@@ -5359,25 +6969,23 @@ fn generate(
                 strategy: iso.name.clone(),
                 port_path: slash_path(&key),
                 targets,
-                clamp: clamp.clone(),
-                signal: sig_h.clone(),
-                active,
-                powered: powered.clone(),
+                rules: rules.clone(),
             });
         }
-        report.push(format!(
-            "isolation {} on {}: clamp {} control {} sense {}",
-            iso.name, iso.domain, iso.clamp, sig, iso.sense
-        ));
     }
-    // Cells sharing control, polarity and power can share one process.
+    // Cells sharing the same ordered isolation requirements can share one
+    // process. IEEE 1801 §6.44: when several positional tuples are given, the
+    // right-most active tuple supplies the clamp value.
     let mut groups: Vec<Vec<&IsoPort>> = Vec::new();
     let mut latch_decls = String::new();
     let mut latch_index = 0usize;
     for p in &iso_ports {
         if let Some(group) = groups.iter_mut().find(|group| {
-            let first = group[0];
-            first.signal == p.signal && first.active == p.active && first.powered == p.powered
+            let first = &group[0].rules;
+            first.len() == p.rules.len()
+                && first.iter().zip(&p.rules).all(|(a, b)| {
+                    a.signal == b.signal && a.active == b.active && a.powered == b.powered
+                })
         }) {
             group.push(p);
         } else {
@@ -5385,45 +6993,56 @@ fn generate(
         }
     }
     for ports in groups {
-        let IsoPort {
-            signal: sig,
-            active,
-            powered,
-            ..
-        } = ports[0];
+        let first = &ports[0].rules;
         // Build the clamp/corrupt/release body once and use it in both the
         // initial block and the always block. Two IEEE 1801 rules:
         //  - `always @(sig)` does not fire for a variable's time-0 initializer,
         //    so a signal already active at time 0 must be handled by `initial`.
         //  - §9.8: an unknown isolation_signal produces the corrupted value
         //    (x), not the driver value. Only a known inactive level releases.
-        let inactive = if *active == "1'b1" { "1'b0" } else { "1'b1" };
-        let mut body = format!("    if (({powered}) && ({sig} === {active})) begin\n");
-        for p in &ports {
-            for (target, guard) in &p.targets {
-                match p.clamp {
-                    Clamp::Const(value) => body.push_str(&target.isolation_statement(Some(value), guard.as_deref())),
-                    Clamp::Latch => {
-                        // Capture before forcing: the first entry samples the
-                        // live driver value, later entries re-read the keeper.
-                        let (decl, statement) = isolation_latch(target, latch_index, guard.as_deref());
-                        latch_index += 1;
-                        latch_decls.push_str(&decl);
-                        body.push_str(&statement);
+        let enabled: Vec<String> = first
+            .iter()
+            .map(|r| format!("({}) && ({} === {})", r.powered, r.signal, r.active))
+            .collect();
+        let inactive: Vec<String> = first
+            .iter()
+            .map(|r| {
+                let level = if r.active == "1'b1" { "1'b0" } else { "1'b1" };
+                format!("({}) && ({} === {level})", r.powered, r.signal)
+            })
+            .collect();
+        let mut body = String::new();
+        for index in (0..first.len()).rev() {
+            let head = if body.is_empty() { "if" } else { "end else if" };
+            body.push_str(&format!("    {head} ({}) begin\n", enabled[index]));
+            for p in &ports {
+                let clamp = p.rules[index].clamp;
+                for (target, guard) in &p.targets {
+                    match clamp {
+                        Clamp::Const(value) => body.push_str(&target.isolation_statement(Some(value), guard.as_deref())),
+                        Clamp::Latch => {
+                            // Capture before forcing: the first entry samples the
+                            // live driver value, later entries re-read the keeper.
+                            let (decl, statement) = isolation_latch(target, latch_index, guard.as_deref());
+                            latch_index += 1;
+                            latch_decls.push_str(&decl);
+                            body.push_str(&statement);
+                        }
                     }
                 }
+                let clamp_name = match clamp {
+                    Clamp::Const(value) => value.trim_start_matches('\''),
+                    Clamp::Latch => "latch",
+                };
+                body.push_str(&format!(
+                    "      $display(\"[UPF] Time: %0t, Isolation enabled (strategy {}) on port '{}', clamp {}\", $time);\n",
+                    p.strategy, p.port_path, clamp_name
+                ));
             }
-            let clamp = match p.clamp {
-                Clamp::Const(value) => value.trim_start_matches('\''),
-                Clamp::Latch => "latch",
-            };
-            body.push_str(&format!(
-                "      $display(\"[UPF] Time: %0t, Isolation enabled (strategy {}) on port '{}', clamp {}\", $time);\n",
-                p.strategy, p.port_path, clamp
-            ));
         }
         body.push_str(&format!(
-            "    end else if (({powered}) && ({sig} === {inactive})) begin\n"
+            "    end else if ({}) begin\n",
+            inactive.join(" && ")
         ));
         for p in &ports {
             for (target, guard) in &p.targets {
@@ -5443,17 +7062,37 @@ fn generate(
         }
         body.push_str("    end\n");
         items.push_str(&format!("  initial begin\n{body}  end\n"));
-        let sensitivity = if powered == "1'b1" {
-            sig.clone()
-        } else {
-            format!("{sig} or ({powered})")
-        };
+        let mut terms: Vec<String> = Vec::new();
+        for r in first {
+            if !terms.contains(&r.signal) {
+                terms.push(r.signal.clone());
+            }
+            if r.powered != "1'b1" {
+                let term = format!("({})", r.powered);
+                if !terms.contains(&term) {
+                    terms.push(term);
+                }
+            }
+        }
+        let sensitivity = terms.join(" or ");
         items.push_str(&format!("  always @({sensitivity}) begin\n{body}  end\n"));
     }
     // Keeper registers for `-clamp_value latch`; module-item order is free.
     items.push_str(&latch_decls);
 
     // Power domains: state, corruption, messages.
+    struct RuntimeTarget {
+        signal: CorruptSignal,
+        retained: String,
+        enabled: String,
+    }
+    struct RuntimeDomain {
+        name: String,
+        supply_set: String,
+        pd: String,
+        targets: Vec<RuntimeTarget>,
+    }
+    let mut runtime_domains: Vec<RuntimeDomain> = Vec::new();
     let mut snapshot_index = 0;
     for dom in &model.domains {
         let ss = dom.primary_supply_set.as_deref().and_then(|k| {
@@ -5506,6 +7145,7 @@ fn generate(
         }
         let mut targets = Vec::new();
         let mut ret_targets = Vec::new();
+        let mut runtime_targets = Vec::new();
         for e in &dom.elements {
             let segs: Vec<String> = e
                 .split('/')
@@ -5527,7 +7167,11 @@ fn generate(
         let iso_checks: Vec<String> = iso_ports
             .iter()
             .filter(|p| model.isolations.iter().any(|s| s.name == p.strategy && s.domain == dom.name))
-            .map(|p| (p.signal.clone(), p.active, p.strategy.clone()))
+            .flat_map(|p| {
+                p.rules
+                    .iter()
+                    .map(move |r| (r.signal.clone(), r.active, p.strategy.clone()))
+            })
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .map(|(sig, active, strat)| format!(
@@ -5542,7 +7186,35 @@ fn generate(
         // §6.50 limits a strategy to its own domain and makes
         // -no_retention override positive selections.
         let mut corruptible_count = 0;
+        // §6.53. Propagate storage identity through single-driver aliases.
+        // Start only at storage so cycles without a source stay corruptible.
+        let mut storage = HashMap::new();
+        let mut aliases = HashMap::<&str, Vec<&str>>::new();
+        let mut pending = Vec::new();
+        for t in &targets {
+            if !t.indices.is_empty() {
+                continue;
+            }
+            let path = t.path.as_str();
+            if t.retention_storage {
+                pending.push((path, path));
+            } else if let Some(source) = t.pass_through.as_deref() {
+                aliases.entry(source).or_default().push(path);
+            }
+        }
+        while let Some((path, root)) = pending.pop() {
+            if let Some(outputs) = aliases.remove(path) {
+                for output in outputs {
+                    storage.insert(output, root);
+                    pending.push((output, root));
+                }
+            }
+        }
         for target in &targets {
+            let enabled = simstate_enabled(target);
+            if enabled == "1'b0" {
+                continue;
+            }
             let selected_by = |includes: &[String], excludes: &[String]| {
                 let include = target.matches_any(includes)?;
                 let exclude = target.matches_any(excludes);
@@ -5552,9 +7224,20 @@ fn generate(
                     None => Some(include),
                 }
             };
+            // §6.53: never snapshot a driven output as storage. When a
+            // strategy covers both ends of an alias chain, leave the
+            // output driven by its held register instead of forcing it to X.
+            let source = storage.get(target.path.as_str()).copied();
             let strategies: Vec<_> = retention
                 .iter()
                 .filter(|(rule, _, _)| rule.domain == dom.name)
+                .filter(|(rule, includes, excludes)| {
+                    target.retention_storage || source.is_some_and(|path| {
+                        let matches = |list: &[String]| list.iter().any(|e| within_element(path, e));
+                        matches(includes) && !matches(excludes) && (rule.disabled ||
+                            !retention.iter().any(|(r, i, e)| r.disabled && r.domain == dom.name && matches(i) && !matches(e)))
+                    })
+                })
                 .filter_map(|(rule, i, e)| Some((*rule, selected_by(i, e)?)))
                 .collect();
             let disabled = strategies
@@ -5580,37 +7263,65 @@ fn generate(
             let retained = if kept.is_empty() {
                 "1'b0".into()
             } else {
-                format!(
-                    "!({veto}) && ({})",
-                    kept.iter()
-                        .map(|(_, c)| *c)
-                        .collect::<Vec<_>>()
-                        .join(" || ")
-                )
+                let selected = kept
+                    .iter()
+                    .map(|(rule, condition)| {
+                        rule.powerdown_period_condition.as_deref().map_or_else(
+                            || (*condition).to_string(),
+                            |gate| {
+                                format!(
+                                    "({condition}) && ({})",
+                                    scope_expression(gate, &hier)
+                                )
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                if veto == "1'b0" && selected == "1'b1" {
+                    "1'b1".to_string()
+                } else {
+                    format!("!({veto}) && ({selected})")
+                }
             };
+            runtime_targets.push(RuntimeTarget {
+                signal: target.clone(),
+                retained: retained.clone(),
+                enabled: enabled.clone(),
+            });
             let scalar = matches!(target.value, CorruptValue::Scalar(_));
             if target.indices.is_empty() {
                 if kept.is_empty() {
                     corruptible_count += 1;
-                    forces.push_str(&target.corruption_statement(None));
-                    collection_watches.push_str(&target.collection_watch(None));
-                } else if scalar {
+                    let guard = (enabled != "1'b1").then_some(enabled.as_str());
+                    forces.push_str(&target.corruption_statement(guard));
+                    collection_watches.push_str(&target.collection_watch(guard));
+                } else if scalar && target.retention_storage {
                     ret_targets.push(target.path.clone());
                     let hold = format!("force {0} = {0}", target.path);
-                    holds.push_str(&target.statement(&hold, None));
+                    let guard = (retained != "1'b1").then_some(retained.as_str());
+                    holds.push_str(&target.statement(&hold, guard));
+                    if retained != "1'b1" {
+                        forces.push_str(
+                            &target.corruption_statement(Some(&format!("!({retained})"))),
+                        );
+                    }
                 } else {
-                    // IEEE 1801 §9.7: a strategy retains the selected storage,
-                    // so a selected queue, dynamic array or associative array
-                    // is exempt from the power-down emptying rather than being
-                    // saved into a scalar snapshot.
+                    // §9.7: collections and transparent connections are
+                    // exempt from corruption without an independent snapshot.
                     ret_targets.push(target.path.clone());
+                    if retained != "1'b1" {
+                        let corrupt = target.corruption_statement(Some(&format!("!({retained})")));
+                        forces.push_str(&corrupt);
+                        collection_watches.push_str(&target.collection_watch(Some(&format!("!({retained})"))));
+                    }
                 }
                 if scalar {
                     releases.push_str(&target.statement(&format!("release {}", target.path), None));
                 }
             } else {
                 corruptible_count += 1;
-                let corrupt = format!("!({excluded}) && !({retained})");
+                let corrupt = format!("({enabled}) && !({excluded}) && !({retained})");
                 forces.push_str(&target.corruption_statement(Some(&corrupt)));
                 collection_watches.push_str(&target.collection_watch(Some(&corrupt)));
                 if scalar {
@@ -5665,6 +7376,17 @@ fn generate(
                             .map(|c| scope_expression(c, &hier)),
                         &retention_condition,
                     );
+                    let restore_condition = match (
+                        restore_condition,
+                        rule.restore_period_condition.as_deref(),
+                    ) {
+                        (Some(event), Some(period)) => Some(format!(
+                            "({event}) && ({})",
+                            scope_expression(period, &hier)
+                        )),
+                        (None, Some(period)) => Some(scope_expression(period, &hier)),
+                        (event, None) => event,
+                    };
                     items.push_str(&retention_snapshot(
                         target,
                         guard.as_deref(),
@@ -5694,6 +7416,15 @@ fn generate(
             "  always @({pd}) begin\n    if ({pd} === 1'b1) begin\n{rel}      $display(\"[UPF] Time: %0t, Power domain '{d}' is powered up\", $time);\n    end else if ({pd}__startup_done) begin\n      if ($time != 0) begin\n{iso}{hold}      end\n{frc}      if ($time != 0) $display(\"[UPF] Time: %0t, Power domain '{d}' is powered down\", $time);\n    end\n  end\n  initial begin\n    #0;\n    {pd}__startup_done = 1;\n    if ({pd} !== 1'b1) begin\n{frc}    end\n  end\n",
             pd = pd, d = dom.name, rel = releases, frc = forces, iso = iso_checks.concat(), hold = holds
         ));
+        runtime_domains.push(RuntimeDomain {
+            name: dom.name.clone(),
+            supply_set: model
+                .resolve_supply_set(&format!("{}.primary", dom.name))
+                .or_else(|| dom.primary_supply_set.clone())
+                .unwrap_or_default(),
+            pd: pd.clone(),
+            targets: runtime_targets,
+        });
         report.push(format!(
             "power domain {}: elements [{}], power {}, ground {}, {} corruptible signals{}",
             dom.name,
@@ -5716,6 +7447,7 @@ fn generate(
         let (subject, kind) = match object.kind {
             StateKind::Domain => ("power state", "domain"),
             StateKind::SupplySet => ("supply state", "supply set"),
+            StateKind::Group => ("power state", "power state group"),
         };
         let names = object
             .states
@@ -5732,7 +7464,7 @@ fn generate(
             if object.complete { " with -complete" } else { "" },
             if object.complete {
                 "a combination that matches no declared state is an error (IEEE 1801 §6.5.6 n)"
-            } else if object.kind == StateKind::Domain {
+            } else if object.kind != StateKind::SupplySet {
                 "the single active state is current, parallel unrelated states are the predefined ERROR state (IEEE 1801 §9.3)"
             } else {
                 "the single active state is current, an unmatched supply combination is the predefined OFF state (IEEE 1801 §4.7.4)"
@@ -5785,6 +7517,7 @@ fn generate(
     enum PortStateValue {
         Off,
         Voltage(f64),
+        PartialOn(f64),
     }
     let port_state_value = |supply: &str, state: &str| -> Option<PortStateValue> {
         if state.eq_ignore_ascii_case("off") {
@@ -5793,11 +7526,23 @@ fn generate(
         let states = resolve_upf_name(
             supply,
             None,
-            model.port_states.iter().map(|(key, states)| (key.as_str(), states)),
+            model
+                .port_states
+                .iter()
+                .chain(model.supply_states.iter())
+                .map(|(key, states)| (key.as_str(), states)),
         )?;
         let value = states.iter().find(|(name, _)| name == state)?.1.trim();
         if value.eq_ignore_ascii_case("off") {
             Some(PortStateValue::Off)
+        } else if let Some((kind, voltage)) = value.split_once('@')
+            && kind.eq_ignore_ascii_case("PARTIAL_ON")
+        {
+            voltage
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(PortStateValue::PartialOn)
         } else {
             value
                 .parse::<f64>()
@@ -5858,6 +7603,9 @@ fn generate(
                             PortStateValue::Off => format!("({q} === 1'b0)"),
                             PortStateValue::Voltage(voltage) => format!(
                                 "({q} === 1'b1 && !{q}_partial && {q}_v == {voltage:?})"
+                            ),
+                            PortStateValue::PartialOn(voltage) => format!(
+                                "({q} === 1'b1 && {q}_partial && {q}_v == {voltage:?})"
                             ),
                         });
                     }
@@ -5947,13 +7695,18 @@ fn generate(
             .unwrap_or((value, None));
         let declared = port_state_value(net, state);
         let voltage = explicit.or_else(|| match declared {
-            Some(PortStateValue::Voltage(v)) => Some(v),
+            Some(PortStateValue::Voltage(v)) | Some(PortStateValue::PartialOn(v)) => Some(v),
             _ => None,
         }).or_else(|| state.parse::<f64>().ok());
         if state.eq_ignore_ascii_case("off") || matches!(declared, Some(PortStateValue::Off)) {
             supply_is_off(&g)
-        } else if state.eq_ignore_ascii_case("partial_on") {
-            format!("({g} === 1'b1 && {g}_partial)")
+        } else if state.eq_ignore_ascii_case("partial_on")
+            || matches!(declared, Some(PortStateValue::PartialOn(_)))
+        {
+            voltage.map_or_else(
+                || format!("({g} === 1'b1 && {g}_partial)"),
+                |v| format!("({g} === 1'b1 && {g}_partial && {g}_v == {v:?})"),
+            )
         } else if state.eq_ignore_ascii_case("full_on")
             && model.partial_on_translation != Some(true)
         {
@@ -5977,7 +7730,7 @@ fn generate(
     /// predicate that makes it active, and whether it is declared `-illegal`.
     struct CompiledStates {
         object: String,
-        domain: bool,
+        kind: StateKind,
         // name, activation predicate, -illegal, and the -supply_expr predicate
         // to check when both expression forms are present (IEEE 1801 §9.3.2).
         states: Vec<(String, String, bool, Option<String>)>,
@@ -6019,7 +7772,13 @@ fn generate(
                     let condition = |net: &str, value: &str| {
                         Ok::<String, String>(supply_condition(qualified, net, value))
                     };
-                    match supply_expr_predicate(expr, &operand, &condition) {
+                    let simple = |reference: &str| {
+                        let net = operand(reference).ok_or_else(|| {
+                            format!("cannot resolve supply reference '{reference}'")
+                        })?;
+                        Ok::<String, String>(supply_condition(qualified, &net, "full_on"))
+                    };
+                    match supply_expr_predicate(expr, &operand, &simple, &condition) {
                         Ok(predicate) => supply_pred = Some(predicate),
                         Err(why) => {
                             unresolved.push(format!("{state} ({why})"));
@@ -6055,7 +7814,17 @@ fn generate(
                         }
                         Err(format!("no power state '{state}' is declared on '{object}'"))
                     };
-                    match supply_expr_predicate(expr, &operand, &condition) {
+                    let simple = |reference: &str| {
+                        let signal = operand(reference).ok_or_else(|| {
+                            format!("cannot resolve logic signal '{reference}'")
+                        })?;
+                        let mut signals = logic_signals.borrow_mut();
+                        if !signals.iter().any(|s| s == &signal) {
+                            signals.push(signal.clone());
+                        }
+                        Ok(format!("({signal} == 1'b1)"))
+                    };
+                    match supply_expr_predicate(expr, &operand, &simple, &condition) {
                         Ok(predicate) => logic_pred = Some(predicate),
                         Err(why) => {
                             unresolved.push(format!("{state} ({why})"));
@@ -6103,7 +7872,7 @@ fn generate(
             if !states.is_empty() || !unresolved.is_empty() {
                 out.push(CompiledStates {
                     object: object.object.clone(),
-                    domain: false,
+                    kind: StateKind::SupplySet,
                     states,
                     complete: object.complete,
                     unresolved,
@@ -6113,11 +7882,12 @@ fn generate(
         for object in model
             .state_objects
             .iter()
-            .filter(|o| o.kind == StateKind::Domain)
+            .filter(|o| o.kind != StateKind::SupplySet)
         {
-            let Some(domain) = model.domains.iter().find(|d| d.name == object.object) else {
+            let domain = model.domains.iter().find(|d| d.name == object.object);
+            if object.kind == StateKind::Domain && domain.is_none() {
                 continue;
-            };
+            }
             let mut states = Vec::new();
             let mut unresolved = Vec::new();
             for (state, decl) in &object.states {
@@ -6125,11 +7895,19 @@ fn generate(
                 let mut logic_pred: Option<String> = None;
                 let mut failed = false;
                 if let Some(expr) = &decl.supply_expr {
-                    let operand = |reference: &str| supply_operand_net(model, domain, reference, &net_of);
+                    let operand = |reference: &str| {
+                        domain.and_then(|domain| supply_operand_net(model, domain, reference, &net_of))
+                    };
                     let condition = |net: &str, value: &str| {
                         Ok::<String, String>(supply_condition(qualified, net, value))
                     };
-                    match supply_expr_predicate(expr, &operand, &condition) {
+                    let simple = |reference: &str| {
+                        let net = operand(reference).ok_or_else(|| {
+                            format!("cannot resolve supply reference '{reference}'")
+                        })?;
+                        Ok::<String, String>(supply_condition(qualified, &net, "full_on"))
+                    };
+                    match supply_expr_predicate(expr, &operand, &simple, &condition) {
                         Ok(predicate) => supply_pred = Some(predicate),
                         Err(why) => {
                             unresolved.push(format!("{state} ({why})"));
@@ -6143,6 +7921,13 @@ fn generate(
                         model
                             .resolve_supply_set_in(reference, scope)
                             .or_else(|| model.domain_named(reference, scope).map(|d| d.name.clone()))
+                            .or_else(|| {
+                                resolve_upf_name(
+                                    reference,
+                                    scope,
+                                    model.state_groups.iter().map(|name| (name.as_str(), name.clone())),
+                                )
+                            })
                     };
                     let operand = |reference: &str| {
                         Some(key_of(reference).unwrap_or_else(|| hier(reference)))
@@ -6168,7 +7953,18 @@ fn generate(
                         }
                         Err(format!("no power state '{state}' is declared on '{object}'"))
                     };
-                    match supply_expr_predicate(expr, &operand, &condition) {
+                    let simple = |reference: &str| {
+                        let signal = operand(reference)
+                            .ok_or_else(|| format!("cannot resolve logic signal '{reference}'"))?;
+                        {
+                            let mut signals = logic_signals.borrow_mut();
+                            if !signals.iter().any(|s| s == &signal) {
+                                signals.push(signal.clone());
+                            }
+                        }
+                        Ok::<String, String>(format!("({signal} == 1'b1)"))
+                    };
+                    match supply_expr_predicate(expr, &operand, &simple, &condition) {
                         Ok(predicate) => logic_pred = Some(predicate),
                         Err(why) => {
                             unresolved.push(format!("{state} ({why})"));
@@ -6211,7 +8007,7 @@ fn generate(
             if !states.is_empty() || !unresolved.is_empty() {
                 out.push(CompiledStates {
                     object: object.object.clone(),
-                    domain: true,
+                    kind: object.kind,
                     states,
                     complete: object.complete,
                     unresolved,
@@ -6248,7 +8044,7 @@ fn generate(
             items.push_str(&format!("  bit upf_ps_act__{index}_{k};\n"));
         }
         items.push_str(&format!(
-            "  integer upf_ps_cnt__{index};\n  integer upf_ps_best__{index};\n  string upf_ps_deep__{index};\n  bit upf_ps_chain__{index};\n  string upf_ps_next__{index};\n  string upf_ps__{index} = \"UNDETERMINED\";\n"
+            "  integer upf_ps_cnt__{index};\n  integer upf_ps_best__{index};\n  string upf_ps_deep__{index};\n  bit upf_ps_chain__{index};\n  string upf_ps_next__{index};\n  string upf_ps__{index} = \"UNDETERMINED\";\n  string upf_ps_prev__{index} = \"\";\n  bit upf_ps_transition_illegal__{index};\n  bit upf_ps_transition_legal__{index};\n"
         ));
         // IEEE 1801 §9.3: the current state is defined at time 0, before any
         // supply transition. An `always @(sensitivity)` alone never fires for
@@ -6294,7 +8090,11 @@ fn generate(
                 sv_str(state)
             ));
         }
-        let predefined = if object.domain { "UNDEFINED" } else { "OFF" };
+        let predefined = if object.kind == StateKind::SupplySet {
+            "OFF"
+        } else {
+            "UNDEFINED"
+        };
         ps_body.push_str(&format!(
             "    if (upf_ps_cnt__{index} == 0) begin\n      upf_ps_next__{index} = \"{predefined}\";\n"
         ));
@@ -6344,25 +8144,166 @@ fn generate(
                 "      if (upf_ps_chain__{index}) begin\n        upf_ps_next__{index} = upf_ps_deep__{index};\n      end else begin\n        upf_ps_next__{index} = \"ERROR\";\n        $error(\"[UPF] Time: %0t, power state of '{name}': several unrelated states are active at once\", $time);\n      end\n    end\n"
             ));
         }
+        let transition_set = model
+            .state_transitions
+            .iter()
+            .find(|set| set.object == object.object);
+        let mut transition_checks = String::new();
+        if let Some(set) = transition_set {
+            transition_checks.push_str(&format!(
+                "      if (upf_ps__{index} != \"UNDEFINED\" && upf_ps__{index} != \"UNDETERMINED\") begin\n        if (upf_ps_prev__{index} != \"\" && upf_ps_prev__{index} != upf_ps__{index}) begin\n          upf_ps_transition_illegal__{index} = 1'b0;\n          upf_ps_transition_legal__{index} = 1'b0;\n"
+            ));
+            for transition in &set.transitions {
+                for (from, to) in &transition.pairs {
+                    let from = sv_str(from);
+                    let to = sv_str(to);
+                    if transition.illegal {
+                        transition_checks.push_str(&format!(
+                            "          if (upf_ps_prev__{index} == \"{from}\" && upf_ps__{index} == \"{to}\") begin\n            upf_ps_transition_illegal__{index} = 1'b1;\n            $error(\"[UPF] Time: %0t, illegal power state transition '{tname}' on '{name}': '%s' -> '%s'\", $time, upf_ps_prev__{index}, upf_ps__{index});\n          end\n",
+                            tname = sv_str(&transition.name)
+                        ));
+                    } else {
+                        transition_checks.push_str(&format!(
+                            "          if (upf_ps_prev__{index} == \"{from}\" && upf_ps__{index} == \"{to}\") upf_ps_transition_legal__{index} = 1'b1;\n"
+                        ));
+                    }
+                }
+            }
+            if set.complete {
+                transition_checks.push_str(&format!(
+                    "          if (!upf_ps_transition_illegal__{index} && !upf_ps_transition_legal__{index}) $error(\"[UPF] Time: %0t, power state transition on '{name}': '%s' -> '%s' has no declared legal transition and the command is -complete\", $time, upf_ps_prev__{index}, upf_ps__{index});\n"
+                ));
+            }
+            transition_checks.push_str(&format!(
+                "        end\n        upf_ps_prev__{index} = upf_ps__{index};\n      end\n"
+            ));
+        }
         ps_body.push_str(&format!(
-            "\n    if (upf_ps_next__{index} != upf_ps__{index}) begin\n      upf_ps__{index} = upf_ps_next__{index};\n      $display(\"[UPF] Time: %0t, Power state '{name}' is '%s'\", $time, upf_ps__{index});\n    end\n"
+            "\n    if (upf_ps_next__{index} != upf_ps__{index}) begin\n      upf_ps__{index} = upf_ps_next__{index};\n      $display(\"[UPF] Time: %0t, Power state '{name}' is '%s'\", $time, upf_ps__{index});\n{transition_checks}    end\n"
         ));
         // Compute at #0 (initial variable values) and on every supply change.
         items.push_str(&format!(
             "  initial begin\n    #0;\n{ps_body}  end\n  always @({sensitivity}) begin\n{ps_body}  end\n"
         ));
+        if object.kind == StateKind::SupplySet
+            && let Some(declared) = model
+                .state_objects
+                .iter()
+                .find(|candidate| candidate.object == object.object)
+            && declared.states.iter().any(|(_, decl)| decl.simstate.is_some())
+        {
+            let simstate = format!("upf_simstate__{index}");
+            items.push_str(&format!("  string {simstate} = \"UNSPECIFIED\";\n"));
+            let mut cases = String::new();
+            for (state, decl) in &declared.states {
+                if let Some(value) = &decl.simstate {
+                    let value = if value == "NOT_NORMAL" { "CORRUPT" } else { value };
+                    cases.push_str(&format!(
+                        "      if (upf_ps__{index} == \"{}\") {simstate} = \"{value}\";\n",
+                        sv_str(state)
+                    ));
+                }
+            }
+            items.push_str(&format!(
+                "  always @(upf_ps__{index}) begin\n    {simstate} = \"UNSPECIFIED\";\n    if (upf_ps__{index} == \"ON\") {simstate} = \"NORMAL\";\n    if (upf_ps__{index} == \"OFF\" || upf_ps__{index} == \"ERROR\") {simstate} = \"CORRUPT\";\n{cases}  end\n"
+            ));
+            for domain in runtime_domains
+                .iter()
+                .filter(|domain| domain.supply_set == object.object)
+            {
+                let mut releases = String::new();
+                let mut corrupt = String::new();
+                let mut activity = String::new();
+                let mut state_activity = String::new();
+                let mut monitors = Vec::new();
+                for target in &domain.targets {
+                    let guard = format!(
+                        "({}) && !({})",
+                        target.enabled, target.retained
+                    );
+                    if matches!(target.signal.value, CorruptValue::Scalar(_)) {
+                        releases.push_str(&target.signal.statement(
+                            &format!("release {}", target.signal.path),
+                            Some(&guard),
+                        ));
+                    }
+                    corrupt.push_str(&target.signal.corruption_statement(Some(&guard)));
+                    activity.push_str(&target.signal.corruption_statement(Some(&guard)));
+                    if target.signal.retention_storage {
+                        state_activity.push_str(&target.signal.corruption_statement(Some(&guard)));
+                    }
+                    let monitor = target.signal.indices.first().map_or_else(
+                        || target.signal.path.clone(),
+                        |index| index.array.clone(),
+                    );
+                    if !monitors.contains(&monitor) {
+                        monitors.push(monitor);
+                    }
+                }
+                // A simstate change releases only this layer's force while the
+                // domain itself is powered. A simultaneously powered-down
+                // domain keeps ownership of its own corruption.
+                items.push_str(&format!(
+                    "  always @({simstate}) begin\n    if ({pd}) begin\n{releases}    end\n    if ({pd} && {simstate} == \"CORRUPT\") begin\n{corrupt}    end\n  end\n",
+                    pd = domain.pd
+                ));
+                for target in &domain.targets {
+                    let monitor = target.signal.indices.first().map_or_else(
+                        || target.signal.path.clone(),
+                        |index| index.array.clone(),
+                    );
+                    let guard = format!("({}) && !({})", target.enabled, target.retained);
+                    let change = target.signal.corruption_statement(Some(&guard));
+                    items.push_str(&format!(
+                        "  always @({monitor}) begin\n    if ({pd} && {simstate} == \"CORRUPT_ON_CHANGE\") begin\n{change}    end\n  end\n",
+                        pd = domain.pd
+                    ));
+                    if target.signal.retention_storage {
+                        items.push_str(&format!(
+                            "  always @({monitor}) begin\n    if ({pd} && {simstate} == \"CORRUPT_STATE_ON_CHANGE\") begin\n{change}    end\n  end\n",
+                            pd = domain.pd
+                        ));
+                    }
+                }
+                if !monitors.is_empty() {
+                    let sensitivity = monitors.join(" or ");
+                    items.push_str(&format!(
+                        "  always @({sensitivity}) begin\n    if ({pd} && {simstate} == \"CORRUPT_ON_ACTIVITY\") begin\n{activity}    end\n    if ({pd} && {simstate} == \"CORRUPT_STATE_ON_ACTIVITY\") begin\n{state_activity}    end\n  end\n",
+                        pd = domain.pd
+                    ));
+                }
+                report.push(format!(
+                    "simstate {} on {}: NORMAL/CORRUPT, change/activity and state-only corruption evaluated for {}",
+                    object.object, domain.name,
+                    domain.targets.len()
+                ));
+            }
+        }
         report.push(format!(
             "power state {} ({}): {} state(s) evaluated, {}{}",
             object.object,
-            if object.domain { "domain" } else { "supply set" },
+            match object.kind {
+                StateKind::Domain => "domain",
+                StateKind::SupplySet => "supply set",
+                StateKind::Group => "power state group",
+            },
             legal.len(),
             if object.complete { "-complete, " } else { "" },
-            if object.domain {
-                "one active state is current, parallel unrelated states are the predefined ERROR state"
-            } else {
+            if object.kind == StateKind::SupplySet {
                 "unmatched supplies select the predefined OFF state"
+            } else {
+                "one active state is current, parallel unrelated states are the predefined ERROR state"
             }
         ));
+        if let Some(set) = transition_set {
+            report.push(format!(
+                "power state transitions {}: {} named rule(s), {}{}",
+                object.object,
+                set.transitions.len(),
+                if set.complete { "-complete, " } else { "" },
+                "explicit illegal transitions and undeclared complete transitions are checked at runtime"
+            ));
+        }
     }
     // IEEE 1801 §6.45: level shifters stay transparent (four-state simulation
     // has no analog value to translate), but a shifter whose input rail is above
@@ -6440,14 +8381,32 @@ fn generate(
                 .unwrap_or("an unlisted revision")
         ));
     }
-    for (behavior, domain) in &model.simstate_behaviors {
+    for rule in &model.simstate_behaviors {
+        let mut selectors = Vec::new();
+        if !rule.models.is_empty() {
+            selectors.push(format!("models [{}]", rule.models.join(", ")));
+        }
+        if !rule.elements.is_empty() {
+            selectors.push(format!("elements [{}]", rule.elements.join(", ")));
+        }
+        if let Some(domain) = &rule.domain {
+            selectors.push(format!("domain {domain} (compatibility selector)"));
+        }
+        if let Some(lib) = &rule.lib {
+            selectors.push(format!("lib {lib}"));
+        }
         report.push(format!(
-            "simstate behavior {}{}: metadata (no runtime effect)",
-            behavior,
-            domain
-                .as_ref()
-                .map(|d| format!(" on {d}"))
-                .unwrap_or_default()
+            "simstate behavior {}{}: applied to internal corruption{}",
+            rule.behavior,
+            selectors
+                .is_empty()
+                .then(String::new)
+                .unwrap_or_else(|| format!(" on {}", selectors.join(", "))),
+            if rule.behavior == "PORT_CORR_ONLY" {
+                "; hard-macro pin attributes remain report-only"
+            } else {
+                ""
+            }
         ));
     }
     if !model.logic_nets.is_empty() || !model.logic_ports.is_empty() {
@@ -6483,6 +8442,53 @@ fn generate(
     } else {
         supply_paths.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ")
     };
+    // IEEE 1801 §9.9: a repeater is logically transparent, but its output
+    // follows the simstate of the repeater supply set. Explicit strategies
+    // select ports; an empty element list means the complete upper interface.
+    let mut repeater_targets = crate::hasher::HashSet::default();
+    for repeater in &model.repeaters {
+        report.push(format!("repeater {} on {}: supply {} source {} sink {}", repeater.name, repeater.domain, repeater.supply_set, repeater.source.as_deref().unwrap_or("any"), repeater.sink.as_deref().unwrap_or("any")));
+        let Some(domain) = model.domains.iter().find(|d| d.name == repeater.domain) else { continue };
+        let domain_path = if domain.scope.is_empty() { Vec::new() } else { domain.scope.split('/').map(str::to_owned).collect() };
+        let domain_module = design.module_at(top, &domain_path).map(|(m, _)| m).unwrap_or(scope_mod);
+        let mut candidates = repeater.elements.clone();
+        if candidates.is_empty() {
+            if repeater.applies_to.as_deref() != Some("outputs") {
+                candidates.extend(Design::input_ports(domain_module).iter().map(|p| if domain.scope.is_empty() { p.clone() } else { format!("{}/{p}", domain.scope) }));
+            }
+            if repeater.applies_to.as_deref() != Some("inputs") {
+                candidates.extend(Design::output_ports(domain_module).iter().map(|p| if domain.scope.is_empty() { p.clone() } else { format!("{}/{p}", domain.scope) }));
+            }
+        }
+        candidates.retain(|p| !repeater.exclude_elements.contains(p));
+        for candidate in candidates {
+            if !repeater_targets.insert(candidate.clone()) { continue; }
+            let target = hier(&candidate);
+            let Some(set) = model.supply_sets.get(&repeater.supply_set) else { continue };
+            let mut rails = Vec::new();
+            let mut on = Vec::new();
+            for net in [set.power.as_ref(), set.ground.as_ref()].into_iter().flatten() {
+                rails.push(sup(net)); on.push(fully_on(net));
+            }
+            if rails.is_empty() { continue; }
+            let block = mangle(&format!("{}_{candidate}", repeater.name));
+            items.push_str(&format!(
+                "  always @({}) begin : upf_repeater__{block}\n    if (!({})) force {target} = 'x; else release {target};\n  end\n",
+                rails.join(" or "), on.join(" && ")
+            ));
+        }
+    }
+    for mapping in &model.cell_mappings {
+        report.push(format!(
+            "{} {}: domain {} cells {{{}}} type {} model {} elements {} excludes {} port-map entries {}",
+            mapping.kind, mapping.names.join(" "), mapping.domain.as_deref().unwrap_or("-"), mapping.lib_cells.join(" "),
+            mapping.lib_cell_type.as_deref().unwrap_or("-"), mapping.lib_model_name.as_deref().unwrap_or("-"), mapping.elements.len(), mapping.exclude_elements.len(), mapping.port_map.len()
+        ));
+    }
+    for definition in &model.pmu_cells {
+        report.push(format!("{}: cells {{{}}} ({} options)", definition.kind, definition.cells.join(" "), definition.options.len() + definition.flags.len()));
+    }
+
     let mut pkg = String::new();
     pkg.push_str("package UPF;\n");
     pkg.push_str(
@@ -6583,6 +8589,7 @@ fn generate(
             sv_str(&known_domains.join(", "))
         ));
     }
+    pkg.push_str(&information_model_package(model, top_name, &emitted));
     pkg.push_str("endpackage\n");
 
     report.insert(
@@ -6692,6 +8699,18 @@ pub(crate) fn inject_with_isolation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn option_diagnostics_have_stable_order() {
+        let words: Vec<String> = "-bogus6 w -bogus3 x -bogus5 z -bogus4 y"
+            .split_whitespace().map(String::from).collect();
+        let args = parse_args(&words);
+        let warnings = option_warnings("create_power_domain", "PD", &args, &words, None);
+        assert_eq!(warnings.len(), 4);
+        for (i, warning) in warnings.iter().enumerate() {
+            assert!(warning.contains(&format!("-bogus{}", i + 3)), "{warnings:?}");
+        }
+    }
 
     /// Glue for `design` (top `top`) under the UPF text `upf`, with the
     /// scope override `top_override` (`--upf-top`).
@@ -6872,6 +8891,79 @@ add_pst_state OFF -pst ok_pst -state {off ZeroVolt}
             "report:\n{:?}",
             glue.report
         );
+    }
+
+    #[test]
+    fn repeater_and_power_management_cells_form_a_runtime_mapping_closure() {
+        let design = "
+module top(input logic a, output logic y);
+  logic en, save, restore;
+  assign y = a;
+endmodule";
+        let upf = "
+upf_version 3.1
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD -domain PD
+create_supply_net VSS -domain PD
+create_supply_net VDD_SW -domain PD
+set_domain_supply_net PD -primary_power_net VDD_SW -primary_ground_net VSS
+create_power_switch SW -domain PD -input_supply_port {in VDD} -output_supply_port {out VDD_SW} -control_port {ctrl en} -on_state {on in {en}}
+set_isolation ISO -domain PD -elements {y} -isolation_signal en -isolation_sense high -clamp_value 0
+set_level_shifter LS -domain PD -rule both
+set_retention RET -domain PD -retention_supply PD.primary -save_signal {save posedge} -restore_signal {restore negedge}
+set_repeater REP -domain PD -elements {y} -repeater_supply PD.primary
+create_supply_set REP_SS -function {power VDD} -function {ground VSS}
+set_repeater REP -domain PD -elements {y} -repeater_supply REP_SS -update
+define_always_on_cell -cells {AO1} -power VDD -ground VSS -power_switchable VDD_SW -ground_switchable VSS
+define_diode_clamp -cells {DIO1} -data_pins {Y} -type power -power VDD -ground VSS
+define_isolation_cell -cells {ISO1} -power VDD -ground VSS -enable EN
+define_level_shifter_cell -cells {LS1} -input_power_pin A -output_power_pin Y -input_ground_pin A -output_ground_pin Y
+define_power_switch_cell -cells {SW1} -type header -stage_1_enable {EN} -stage_1_output {OUT} -power_switchable VDD_SW -power VDD
+define_retention_cell -cells {RET1} -power VDD -ground VSS -cell_type {flop} -save_function {SAVE} -restore_function {RESTORE}
+map_power_switch SW -lib_cells {SW1} -port_map {{ctrl ctrl} {in in} {out out}}
+map_repeater_cell REP -domain PD -lib_cells {AO1}
+map_retention_cell RET -domain PD -lib_cells {RET1} -lib_cell_type flop -port_map {{save save} {restore restore}}
+map_isolation_cell ISO -domain PD -lib_cells {ISO1}
+map_level_shifter_cell LS -domain PD -lib_cells {LS1}
+use_interface_cell -strategy ISO -domain PD -lib_cells {ISO1}
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(!glue.report.iter().any(|r| r.contains("not created") || r.contains("does not exist") || r.contains("must")), "unexpected PMU validation error: {:?}", glue.report);
+        assert!(glue.items.contains("upf_repeater__REP_y"), "{}", glue.items);
+        assert!(glue.items.contains("force y = 'x"), "{}", glue.items);
+        assert!(glue.items.contains("(upf__VDD === 1'b1 && !upf__VDD_partial) && (upf__VSS === 1'b1 && !upf__VSS_partial)"), "{}", glue.items);
+        assert_eq!(glue.report.iter().filter(|r| r.starts_with("define_")).count(), 6);
+        assert_eq!(glue.report.iter().filter(|r| r.starts_with("map_") || r.starts_with("use_interface_cell")).count(), 6);
+    }
+
+    #[test]
+    fn power_management_cell_definitions_reject_inconsistent_constraints() {
+        let upf = "
+upf_version 3.0
+define_power_switch_cell -cells {BAD_SW} -type header -power_switchable VDD_SW -power VDD -ground_switchable VSS -ground VSS
+define_isolation_cell -cells {BAD_ISO} -power VDD -ground VSS
+define_retention_cell -cells {BAD_RET} -save_function {CLK} -restore_function {CLK}
+map_power_switch UNKNOWN -lib_cells {NOT_DEFINED}
+";
+        let report = glue_for("module top; endmodule", "top", upf, None).report;
+        assert!(report.iter().any(|w| w.contains("supply pins do not match")));
+        assert!(report.iter().any(|w| w.contains("exactly one of -enable")));
+        assert!(report.iter().any(|w| w.contains("must not be identical")));
+        assert!(report.iter().any(|w| w.contains("UNKNOWN' does not exist")));
+        assert!(report.iter().any(|w| w.contains("no compatible UPF power-management definition")));
+    }
+
+    #[test]
+    fn repeater_and_cell_definitions_are_rejected_for_upf_2009() {
+        let upf = "
+upf_version 2.0
+set_repeater REP -domain PD -repeater_supply_set SS
+define_always_on_cell -cells {AO1} -power VDD -ground VSS
+";
+        let report = glue_for("module top; endmodule", "top", upf, None).report;
+        assert!(report.iter().any(|w| w.contains("not part of IEEE 1801-2009")));
+        assert!(report.iter().any(|w| w.contains("definitions were added in IEEE 1801-2013")));
     }
 
     /// A PST whose supplies cannot be resolved reports the states instead of
@@ -7203,10 +9295,10 @@ set_level_shifter ls -domain PD -elements {.} -input_supply VDD -output_supply V
         );
     }
 
-    /// IEEE 1801 §6.54/§6.52/§6.24: version, simstate behaviour and port-state
-    /// metadata are validated and reported rather than dropped or guessed.
+    /// IEEE 1801 §6.54/§6.56/§6.4: version, simstate behavior and port states
+    /// are validated and the behavior is applied to the selected HDL model.
     #[test]
-    fn version_simstate_and_port_state_metadata_are_validated() {
+    fn version_simstate_and_port_state_are_validated() {
         let valid = "
 set_design_top top
 upf_version 3.1
@@ -7215,7 +9307,7 @@ create_supply_net VDD
 create_supply_net VSS
 set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
 add_port_state VDD -state {HV 1.0}
-set_simstate_behavior CORRUPT_STATE_ON_CHANGE -domain PD
+set_simstate_behavior ENABLE -models {top}
 ";
         let glue = glue_for(DESIGN, "top", valid, None);
         let report = glue.report.join("\n");
@@ -7224,8 +9316,8 @@ set_simstate_behavior CORRUPT_STATE_ON_CHANGE -domain PD
             "version metadata missing:\n{report}"
         );
         assert!(
-            report.contains("simstate behavior CORRUPT_STATE_ON_CHANGE on PD: metadata"),
-            "simstate metadata missing:\n{report}"
+            report.contains("simstate behavior ENABLE on models [top]: applied to internal corruption"),
+            "simstate runtime behavior missing:\n{report}"
         );
 
         let invalid = "
@@ -8046,6 +10138,7 @@ set_domain_supply_net PD_SW -primary_power_net VDD_SW -primary_ground_net VSS
 set_retention ret0 -domain PD_SW -elements {u_ret}
 ";
         let glue = glue_for(design, "tb", upf, Some("/tb/u"));
+        assert!(!glue.items.contains("force u.u_ret.q ="), "{}", glue.items);
         assert!(
             !glue.items.contains("force u.u_ret.r = 'x;"),
             "retained r must not be corrupted:\n{}",
@@ -9759,4 +11852,941 @@ set_retention old_ret -domain PD2 -retention_power_net VDD -retention_ground_net
             "3.1 Annex D marks the power-net options legacy:\n{report}");
     }
 
+    /// IEEE 1801 §6.5.6: `-update` only changes the fields it states; a state
+    /// declared `-illegal` stays illegal unless `-legal` is written explicitly.
+    #[test]
+    fn power_state_update_preserves_unspecified_legality() {
+        let upf = r#"
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+create_supply_set SS -function {power VDD} -function {ground VSS}
+add_power_state SS -state {ON -logic_expr {clk == 1'b1} -illegal}
+add_power_state SS -update -state {ON -logic_expr {!clk}}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("ON <- -logic_expr !clk [illegal]"),
+            "the update must keep the existing -illegal flag:\n{report}"
+        );
+        assert!(
+            glue.items.contains("is active but declared -illegal"),
+            "the runtime illegal check must remain:\n{}",
+            glue.items
+        );
+
+        let legal = upf.replace("-logic_expr {!clk}}", "-logic_expr {!clk} -legal}");
+        let glue = glue_for(DESIGN, "top", &legal, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("ON <- -logic_expr !clk") && !report.contains("[illegal]"),
+            "an explicit -legal must clear the flag:\n{report}"
+        );
+        assert!(
+            !glue.items.contains("is active but declared -illegal"),
+            "cleared illegal state must not keep its runtime check:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.5.6 o): after `-complete`, only refinements may be added;
+    /// a rejected fundamental state must not be installed in the model either.
+    #[test]
+    fn power_state_complete_rejects_new_fundamental_state() {
+        let upf = r#"
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+create_supply_set SS -function {power VDD} -function {ground VSS}
+add_power_state SS -state {ON -logic_expr {clk == 1'b1}} -complete
+add_power_state SS -state {OTHER -logic_expr {!clk}}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("state 'OTHER' is a new fundamental state after -complete"),
+            "the forbidden state must be reported:\n{report}"
+        );
+        assert!(
+            !report.contains("OTHER <-"),
+            "the forbidden state must not be added to the object:\n{report}"
+        );
+        assert!(
+            !glue.items.contains("\"OTHER\""),
+            "the forbidden state must not reach the generated state machine:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.44: a single value in one option is broadcast across the
+    /// other positional lists (`-isolation_signal clk` with two senses/clamps
+    /// yields two ordered requirements).
+    #[test]
+    fn isolation_single_value_broadcasts_across_positional_lists() {
+        let upf = r#"
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation ISO -domain PD -isolation_signal clk -isolation_sense {high low} -clamp_value {0 1}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("isolation ISO on PD: clamp 0 control clk sense high")
+                && report.contains("isolation ISO on PD: clamp 1 control clk sense low"),
+            "both positional tuples must be materialised:\n{report}"
+        );
+        assert!(
+            !report.contains("has no -isolation_signal")
+                && !report.contains("positional lists"),
+            "broadcasting must not warn:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §6.44: multiple positional tuples use the right-most active
+    /// control and its clamp value; the port releases only when every control
+    /// is known inactive, and corrupts on an unknown control.
+    #[test]
+    fn isolation_positional_tuple_rightmost_active_wins() {
+        let design = r#"
+module leaf(input logic s1, input logic s2, output logic q);
+  assign q = 1'b0;
+endmodule
+module top;
+  logic s1 = 1'b0, s2 = 1'b0;
+  logic q;
+  leaf u(.s1(s1), .s2(s2), .q(q));
+endmodule
+"#;
+        let upf = r#"
+set_design_top top
+create_power_domain PD -elements {u}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation ISO -domain PD -elements {u} -applies_to outputs -isolation_signal {s1 s2} -isolation_sense {high low} -clamp_value {0 1}
+"#;
+        let glue = glue_for(design, "top", upf, None);
+        let items = &glue.items;
+        let r2 = items
+            .find("if ((1'b1) && (s2 === 1'b0)) begin")
+            .expect("right-most tuple must be tested first");
+        let r1 = items
+            .find("else if ((1'b1) && (s1 === 1'b1)) begin")
+            .expect("left tuple must follow");
+        assert!(r2 < r1, "right-most active tuple must take priority:\n{items}");
+        assert!(
+            items.contains("else if ((1'b1) && (s1 === 1'b0) && (1'b1) && (s2 === 1'b1)) begin"),
+            "release needs every control known inactive:\n{items}"
+        );
+        let clamp1 = items.find("force q = '1;").expect("s2 active clamps to 1");
+        let clamp0 = items.find("force q = '0;").expect("s1 active clamps to 0");
+        assert!(clamp1 < clamp0, "clamp values must follow tuple order:\n{items}");
+    }
+
+    /// IEEE 1801 §6.41: `-update` modifies an existing isolation strategy; it
+    /// must not silently create one when the name was never declared.
+    #[test]
+    fn isolation_update_requires_existing_strategy() {
+        let missing = r#"
+set_design_top top
+upf_version 3.1
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation ISO -domain PD -update -isolation_signal clk -clamp_value 0
+"#;
+        let glue = glue_for(DESIGN, "top", missing, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("set_isolation 'ISO': -update names an isolation strategy that was not previously created"),
+            "updating an undefined strategy must be reported:\n{report}"
+        );
+        assert!(
+            !report.contains("isolation ISO on PD:"),
+            "an undefined strategy must not be created:\n{report}"
+        );
+
+        let update = r#"
+set_design_top top
+upf_version 3.1
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation ISO -domain PD -isolation_signal clk -isolation_sense high -clamp_value 0
+set_isolation ISO -domain PD -update -clamp_value 1
+"#;
+        let glue = glue_for(DESIGN, "top", update, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("-update names an isolation strategy"),
+            "updating an existing strategy must succeed:\n{report}"
+        );
+        assert!(
+            report.contains("isolation ISO on PD: clamp 1 control clk sense high"),
+            "clamp-only update must change the existing tuple in place:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §6.49: `-update` modifies an existing retention strategy and
+    /// must not create one implicitly.
+    #[test]
+    fn retention_update_requires_existing_strategy() {
+        let upf = r#"
+set_design_top top
+upf_version 3.1
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_retention RET -domain PD -update -save_signal {clk posedge} -restore_signal {clk negedge}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("set_retention 'RET': -update names a retention strategy that was not previously created"),
+            "updating an undefined retention must be reported:\n{report}"
+        );
+        assert!(
+            !glue.items.contains("retention 'RET'"),
+            "an undefined retention must not be created:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.20: a power domain name is defined once per scope; a
+    /// second `create_power_domain` without `-update` is an error.
+    #[test]
+    fn duplicate_power_domain_is_reported() {
+        let upf = r#"
+set_design_top top
+create_power_domain PD -elements {.}
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("create_power_domain 'PD': already created; -update is required to modify it"),
+            "duplicate domain declaration must be reported:\n{report}"
+        );
+        assert_eq!(
+            glue.report
+                .iter()
+                .filter(|line| line.starts_with("power domain PD:"))
+                .count(),
+            1,
+            "the duplicate must not add a second domain:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §6.10: a supply-set handle such as `PD.primary` is a valid
+    /// supply-set reference during validation, not an undeclared set.
+    #[test]
+    fn supply_set_handles_are_known_to_validation() {
+        let upf = r#"
+set_design_top top
+upf_version 3.1
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation ISO -domain PD -isolation_signal clk -isolation_sense high -clamp_value 0 -isolation_supply PD.primary
+set_retention RET -domain PD -retention_supply PD.primary -save_signal {clk posedge} -restore_signal {clk negedge}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("is not created"),
+            "a domain handle must resolve during validation:\n{report}"
+        );
+        assert!(
+            !report.contains("always @(1'b0)"),
+            "the resolved rails must produce a real retention supply check:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.5.1: options written inside an `add_power_state -state`
+    /// block are state options, not command options.
+    #[test]
+    fn nested_state_options_are_not_command_options() {
+        let upf = r#"
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+create_supply_set SS -function {power VDD} -function {ground VSS}
+add_power_state SS -state {
+  ON
+  -supply_expr {power == `{FULL_ON, 1.0}}
+  -simstate NORMAL
+}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("is not an option"),
+            "nested -state options must be checked as state options:\n{report}"
+        );
+        assert!(
+            report.contains("ON <- power == `{FULL_ON, 1.0} (simstate NORMAL)"),
+            "the multi-line state declaration must be parsed:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §5.4: `~` is accepted as the negation operator in power-state
+    /// expressions, like `!`.
+    #[test]
+    fn tilde_negation_in_power_state_expression() {
+        let upf = r#"
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+create_supply_set SS -function {power VDD} -function {ground VSS}
+add_power_state SS -state {ON -logic_expr {~clk}}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("unsupported operator") && !report.contains("unresolved"),
+            "`~` must tokenize as negation:\n{report}"
+        );
+        assert!(
+            glue.items.contains("(!((clk == 1'b1)))"),
+            "`~clk` must negate the control signal:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §5.4: a simple expression names a logic net directly
+    /// (`-logic_expr {clk}` or `{!clk}`) without a `==` comparison, and the
+    /// signal must join the power-state sensitivity list.
+    #[test]
+    fn simple_logic_expression_uses_control_signal() {
+        let upf = r#"
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+create_supply_set SS -function {power VDD} -function {ground VSS}
+add_power_state SS -state {ON -logic_expr {clk}}
+add_power_state SS -state {ALT -logic_expr {!clk}}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("missing operator") && !report.contains("unresolved"),
+            "a bare signal is a valid simple expression:\n{report}"
+        );
+        assert!(
+            glue.items.contains("((clk == 1'b1))")
+                && glue.items.contains("(!((clk == 1'b1)))"),
+            "the simple expressions must test the control signal:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items
+                .lines()
+                .any(|line| line.contains("always @(") && line.contains("or clk)")),
+            "the control signal must be on the sensitivity list:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801-2024 §6.48/§6.53: only listed options may refine an existing
+    /// strategy with `-update`; other options such as -clamp_value or
+    /// -save_signal are rejected for UPF 4.0.
+    #[test]
+    fn upf_4_0_restricts_options_combined_with_update() {
+        let upf = r#"
+set_design_top top
+upf_version 4.0
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation ISO -domain PD -isolation_signal clk -isolation_sense high -clamp_value 0
+set_isolation ISO -domain PD -update -elements {.} -isolation_supply PD.primary -clamp_value 1
+set_retention RET -domain PD -retention_supply PD.primary -save_signal {clk posedge} -restore_signal {clk negedge}
+set_retention RET -domain PD -update -save_signal {clk posedge}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("'set_isolation' ISO: option -clamp_value cannot be combined with -update in IEEE 1801-2024 (UPF 4.0)"),
+            "4.0 must reject -clamp_value with set_isolation -update:\n{report}"
+        );
+        assert!(
+            report.contains("'set_retention' RET: option -save_signal cannot be combined with -update in IEEE 1801-2024 (UPF 4.0)"),
+            "4.0 must reject -save_signal with set_retention -update:\n{report}"
+        );
+        assert!(
+            !report.contains("-domain cannot be combined")
+                && !report.contains("-elements cannot be combined")
+                && !report.contains("-isolation_supply cannot be combined"),
+            "required and allowed -update options must not be rejected:\n{report}"
+        );
+    }
+
+    /// IEEE 1801-2013 §6.44: positional-list diagnostics use the UPF 2.1
+    /// spelling `-isolation_supply_set`, not the UPF 3.0 `-isolation_supply`.
+    #[test]
+    fn isolation_list_diagnostic_uses_revision_spelling() {
+        let upf = r#"
+set_design_top top
+upf_version 2.1
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation ISO -domain PD -isolation_signal {clk clk clk} -isolation_supply_set {PD.primary PD.primary} -clamp_value 0
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("-isolation_supply_set has 2 entries but the positional lists have 3"),
+            "2.1 diagnostics must use -isolation_supply_set:\n{report}"
+        );
+        assert!(
+            !report.contains("-isolation_supply has 2 entries"),
+            "2.1 must not name the 3.0 spelling:\n{report}"
+        );
+    }
+
+
+    /// IEEE 1801-2009 §6.8 writes `-state state_name {...}`; the state name is
+    /// outside the braces, unlike IEEE 1801-2013 §6.4 `-state {state_name ...}`.
+    /// Both forms must yield the same declared states and no bogus option
+    /// diagnostic for the option block.
+    #[test]
+    fn upf_2_0_state_options_follow_state_name() {
+        let upf = r#"
+set_design_top top
+upf_version 2.0
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+create_supply_set SS -function {power VDD} -function {ground VSS}
+add_power_state SS -state ON {-logic_expr {clk == 1'b1} -simstate NORMAL}
+add_power_state SS -state OFF {-logic_expr {clk == 1'b0} -simstate CORRUPT}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("ON <- -logic_expr clk == 1'b1 (simstate NORMAL)"),
+            "the 2.0 state block must be parsed:\n{report}"
+        );
+        assert!(
+            report.contains("OFF <- -logic_expr clk == 1'b0 (simstate CORRUPT)"),
+            "every 2.0 state block must be parsed:\n{report}"
+        );
+        assert!(
+            !report.contains("is not an option")
+                && !report.contains("has neither -supply_expr nor -logic_expr"),
+            "the state option block must not be mistaken for a command option:\n{report}"
+        );
+    }
+
+    /// IEEE 1801-2009 §6.8 has no `-supply`/`-domain` selectors and no
+    /// `-complete`: they arrived with IEEE 1801-2013 (UPF 2.1). Under a declared
+    /// 2.0 revision they are reported and not applied, while `-update` is part
+    /// of the 2009 syntax and stays accepted.
+    #[test]
+    fn upf_2_0_rejects_later_add_power_state_options() {
+        let upf = r#"
+set_design_top top
+upf_version 2.0
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_set SS -function {power VDD}
+add_power_state SS -supply -state ON {-logic_expr {clk == 1'b1}} -complete
+add_power_state SS -state OTHER {-logic_expr {!clk}}
+add_power_state PD -supply -state ACTIVE {-logic_expr {clk == 1'b1}}
+add_power_state SS -update -state ON {-logic_expr {clk == 1'b0}}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains(
+                "'add_power_state' SS: option -complete is not part of IEEE 1801-2009 (UPF 2.0); it is added in IEEE 1801-2013 (UPF 2.1)"
+            ),
+            "2.0 must report -complete:\n{report}"
+        );
+        assert!(
+            report.contains(
+                "'add_power_state' SS: option -supply is not part of IEEE 1801-2009 (UPF 2.0); it is added in IEEE 1801-2013 (UPF 2.1)"
+            ) && report.contains(
+                "'add_power_state' PD: option -supply is not part of IEEE 1801-2009 (UPF 2.0); it is added in IEEE 1801-2013 (UPF 2.1)"
+            ),
+            "2.0 must report both -supply selectors:\n{report}"
+        );
+        assert!(
+            report.contains("OTHER <- -logic_expr !clk"),
+            "a rejected -complete must not close the state list:\n{report}"
+        );
+        assert!(
+            !report.contains("after -complete"),
+            "-complete is not part of 2.0 and must not be applied:\n{report}"
+        );
+        assert!(
+            !report.contains("the object is a power domain, not a supply set"),
+            "a rejected -supply selector must not be applied:\n{report}"
+        );
+        assert!(
+            report.contains("ACTIVE <- -logic_expr clk == 1'b1"),
+            "the 2.0 state must still be installed on the named object:\n{report}"
+        );
+        assert!(
+            !report.contains("option -update is not part of")
+                && !report.contains("option -update is legacy"),
+            "-update is in the 2009 syntax:\n{report}"
+        );
+    }
+
+    /// IEEE 1801-2009 §6.40: a single-element isolation supply, sense or clamp
+    /// list applies to every tuple, but the isolation signal list must match
+    /// every multi-value list. IEEE 1801-2013 §6.44 relaxed this to any list.
+    #[test]
+    fn isolation_signal_list_must_match_in_upf_2_0() {
+        let upf = r#"
+set_design_top top
+upf_version 2.0
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation ISO -domain PD -isolation_signal clk -clamp_value {0 1}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains(
+                "set_isolation 'ISO': -isolation_signal has 1 entry but the other positional lists have 2; IEEE 1801-2009 (UPF 2.0) requires the isolation signal list to match every multi-value list"
+            ),
+            "2.0 must reject a single signal against two clamp values:\n{report}"
+        );
+        assert!(
+            !report.contains("has no -isolation_signal"),
+            "the strategy still has a signal to simulate:\n{report}"
+        );
+
+        let modern = upf.replace("upf_version 2.0", "upf_version 2.1");
+        let modern = glue_for(DESIGN, "top", &modern, None);
+        let modern_report = modern.report.join("\n");
+        assert!(
+            !modern_report.contains("-isolation_signal has 1 entry"),
+            "2.1 broadcasts a single signal across tuples:\n{modern_report}"
+        );
+
+        let allowed = r#"
+set_design_top top
+upf_version 2.0
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation ISO -domain PD -isolation_signal {clk clk} -clamp_value 0
+"#;
+        let allowed = glue_for(DESIGN, "top", allowed, None);
+        let allowed_report = allowed.report.join("\n");
+        assert!(
+            !allowed_report.contains("-isolation_signal has")
+                && !allowed_report.contains("positional lists"),
+            "2.0 still broadcasts a single clamp across several signals:\n{allowed_report}"
+        );
+    }
+
+    /// `-update` is applied by `set_isolation` and `set_retention`; it must not
+    /// be listed as an unmodelled option (a stale UNMODELLED_OPTIONS entry
+    /// reported "parsed but has no effect" right after applying the refinement).
+    #[test]
+    fn isolation_and_retention_update_are_not_reported_unmodelled() {
+        let upf = r#"
+set_design_top top
+upf_version 3.1
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation ISO -domain PD -isolation_signal clk -clamp_value 0
+set_isolation ISO -domain PD -update -clamp_value 1
+set_retention RET -domain PD -save_signal {clk posedge} -restore_signal {clk negedge}
+set_retention RET -domain PD -update -restore_signal {clk posedge}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("'set_isolation' ISO: -update is parsed but has no effect")
+                && !report.contains("'set_retention' RET: -update is parsed but has no effect"),
+            "an applied -update must not be reported as having no effect:\n{report}"
+        );
+        assert!(
+            report.contains("isolation ISO on PD: clamp 1 control clk sense high"),
+            "the isolation -update must still be applied:\n{report}"
+        );
+        assert!(
+            glue.items.contains("upf_ret__"),
+            "the retention strategy must still be generated:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801-2015 §6.8: supply states may be declared on a supply-set
+    /// function and PARTIAL_ON carries both a net state and a nominal voltage.
+    #[test]
+    fn supply_states_drive_pst_and_power_state_predicates() {
+        let upf = r#"
+set_design_top top
+upf_version 3.1
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+add_supply_state PD.primary.power -state {RUN 1.0} -state {BROWN {PARTIAL_ON 0.8}} -state {DOWN off}
+add_supply_state VSS -state {ZERO 0.0}
+create_pst PST -supplies {VDD VSS}
+add_pst_state ACTIVE -pst PST -state {RUN ZERO}
+add_pst_state BROWNOUT -pst PST -state {BROWN ZERO}
+add_pst_state OFFLINE -pst PST -state {DOWN ZERO}
+add_power_state PD.primary -supply -state {FULL -supply_expr {power == RUN && ground == ZERO}}
+add_power_state PD.primary -supply -update -state {PARTIAL -supply_expr {power == BROWN && ground == ZERO}}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("has invalid net state")
+                && !report.contains("object is not an existing supply port"),
+            "valid supply states must not be rejected:\n{report}"
+        );
+        assert!(
+            glue.items
+                .contains("upf__VDD === 1'b1 && upf__VDD_partial && upf__VDD_v == 0.8"),
+            "PARTIAL_ON must match both the partial flag and voltage:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("upf__VDD === 1'b0"),
+            "OFF must remain distinct from FULL_ON at 0 V:\n{}",
+            glue.items
+        );
+        assert!(
+            report.contains("PST PST: states advance with the supply nets")
+                && report.contains("power state PD.primary (supply set): 2 state(s) evaluated"),
+            "both consumers must use the same supply-state declarations:\n{report}"
+        );
+    }
+
+    /// IEEE 1801-2015 §6.22: a group is a real power-state object whose legal
+    /// combinations are evaluated from other objects' current states.
+    #[test]
+    fn power_state_groups_evaluate_and_are_queryable() {
+        let upf = r#"
+set_design_top top
+upf_version 3.1
+create_supply_net VDD
+create_supply_net VSS
+create_supply_set SS1 -function {power VDD} -function {ground VSS}
+create_supply_set SS2 -function {power VDD} -function {ground VSS}
+add_power_state SS1 -supply -state {ON -logic_expr {clk == 1'b1}} -state {OFF -logic_expr {!clk}}
+add_power_state SS2 -supply -state {ON -logic_expr {clk == 1'b1}} -state {OFF -logic_expr {!clk}}
+create_power_state_group CLUSTER
+add_power_state CLUSTER -group -state {BOTH_ON -logic_expr {SS1 == ON && SS2 == ON}} -state {BOTH_OFF -logic_expr {SS1 == OFF && SS2 == OFF}} -complete
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("power state CLUSTER (power state group): 2 state(s) evaluated"),
+            "the group must have a generated runtime state:\n{report}"
+        );
+        assert!(
+            !report.contains("-group/-model/-instance targets are not modelled"),
+            "groups are no longer report-only:\n{report}"
+        );
+        assert!(
+            glue.package.contains("\"CLUSTER\": return top.upf_ps__"),
+            "UPF::get_power_state must expose groups:\n{}",
+            glue.package
+        );
+        assert!(
+            glue.items.contains("Power state 'CLUSTER'"),
+            "group changes must be visible at runtime:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801-2015 §6.7: explicit illegal pairs and transitions omitted
+    /// from a -complete legal set are checked when the current state changes.
+    #[test]
+    fn modern_state_transitions_emit_runtime_legality_checks() {
+        let upf = r#"
+set_design_top top
+upf_version 3.1
+create_supply_net VDD
+create_supply_net VSS
+create_supply_set SS -function {power VDD} -function {ground VSS}
+add_power_state SS -supply -state {ON -logic_expr {clk == 1'b1}} -state {OFF -logic_expr {!clk}}
+add_state_transition SS -supply -transition {shutdown -from {ON} -to {OFF}} -transition {bad_boot -from {OFF} -to {ON} -illegal} -complete
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            glue.items
+                .contains("illegal power state transition 'bad_boot' on 'SS'"),
+            "the named illegal transition must be checked:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items
+                .contains("has no declared legal transition and the command is -complete"),
+            "-complete must reject every undeclared transition:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("string upf_ps_prev__0 = \"\";")
+                && glue.items.contains("upf_ps_prev__0 != \"\""),
+            "initialization must not be treated as a transition:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("upf_ps__0 != \"UNDEFINED\""),
+            "an UNDEFINED refinement step must not erase the previous state:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801-2009/2013 §6.24 remains the spelling for old files. Empty
+    /// modern from/to lists expand to legal named states; self-transitions and
+    /// unknown state names are diagnosed instead of generating dead rules.
+    #[test]
+    fn legacy_transitions_and_wildcard_validation_are_modelled() {
+        let legacy = r#"
+set_design_top top
+upf_version 2.1
+create_supply_net VDD
+create_supply_net VSS
+create_supply_set SS -function {power VDD} -function {ground VSS}
+add_power_state SS -supply -state {ON -logic_expr {clk == 1'b1}} -state {OFF -logic_expr {!clk}}
+describe_state_transition boot -object SS -from {OFF} -to {ON} -legal
+describe_state_transition bad_shutdown -object SS -paired {{ON OFF}} -illegal
+"#;
+        let glue = glue_for(DESIGN, "top", legacy, None);
+        let report = glue.report.join("\n");
+        assert!(
+            glue.items
+                .contains("illegal power state transition 'bad_shutdown' on 'SS'"),
+            "legacy -paired must reach the runtime checker:\n{}",
+            glue.items
+        );
+        assert!(
+            !report.contains("unsupported UPF command 'describe_state_transition'"),
+            "the legacy command must not be dropped:\n{report}"
+        );
+
+        let modern = legacy.replace("upf_version 2.1", "upf_version 3.1");
+        let modern = modern.replace(
+            "describe_state_transition boot -object SS -from {OFF} -to {ON} -legal\ndescribe_state_transition bad_shutdown -object SS -paired {{ON OFF}} -illegal",
+            "add_state_transition SS -supply -transition {any_off -from {} -to {OFF}} -transition {bad -paired {{ON ON} {ON MISSING}}}",
+        );
+        let glue = glue_for(DESIGN, "top", &modern, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("self-transition '{ON ON}' cannot be detected")
+                && report.contains("unknown state in pair {ON MISSING}"),
+            "invalid pairs must be diagnosed:\n{report}"
+        );
+        assert!(
+            glue.items
+                .contains("upf_ps_prev__0 == \"ON\" && upf_ps__0 == \"OFF\""),
+            "the empty from-list must expand to the legal ON state:\n{}",
+            glue.items
+        );
+    }
+
+    /// The 2015 commands are not retroactively applied to 2009/2013 files;
+    /// the legacy transition command remains accepted with revision notices.
+    #[test]
+    fn power_state_commands_follow_the_declared_revision() {
+        let old = r#"
+set_design_top top
+upf_version 2.1
+create_supply_net VDD
+add_supply_state VDD -state {ON 1.0}
+create_power_state_group G
+add_state_transition VDD -supply -transition {x -from {A} -to {B}}
+"#;
+        let glue = glue_for(DESIGN, "top", old, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("add_supply_state 'VDD': requires IEEE 1801-2015")
+                && report.contains("create_power_state_group 'G': requires IEEE 1801-2015")
+                && report.contains("add_state_transition 'VDD': requires IEEE 1801-2015"),
+            "2015-only commands must be diagnosed for UPF 2.1:\n{report}"
+        );
+
+        let current = r#"
+set_design_top top
+upf_version 4.0
+create_supply_net VDD
+create_supply_net VSS
+create_supply_set SS -function {power VDD} -function {ground VSS}
+add_power_state SS -supply -state {ON -logic_expr {clk == 1'b1}} -state {OFF -logic_expr {!clk}}
+describe_state_transition legacy -object SS -from {OFF} -to {ON}
+create_power_state_group G
+describe_state_transition wrong_group -object G -from {A} -to {B}
+create_power_domain DUAL -elements {.}
+create_supply_set DUAL -function {power VDD} -function {ground VSS}
+create_power_state_group DUAL
+add_state_transition DUAL -transition {ambiguous -from {A} -to {B}}
+"#;
+        let glue = glue_for(DESIGN, "top", current, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("removed from IEEE 1801-2024") && glue.items.contains("upf_ps_prev__0"),
+            "the old file must remain loadable while telling the user to migrate:\n{report}"
+        );
+        assert!(
+            report.contains("describe_state_transition 'wrong_group': unknown or ambiguous power-state object 'G'"),
+            "the legacy command accepts only a domain or supply set, not a group:\n{report}"
+        );
+        assert!(
+            report.contains("add_state_transition 'DUAL': unknown or ambiguous power-state object 'DUAL'"),
+            "an omitted selector must not choose arbitrarily between same-named objects:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §5.9/§6.5: supply-set simstates drive immediate, change,
+    /// activity and state-only corruption instead of remaining metadata.
+    #[test]
+    fn supply_set_simstates_emit_all_runtime_modes() {
+        let upf = r#"
+set_design_top top
+upf_version 4.0
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+add_supply_state VDD -state {OFF off} -state {FULL 1.0} -state {LOW {FULL_ON 0.8}}
+add_power_state PD.primary -supply -state {RUN -supply_expr {power == `{FULL_ON, 1.0}} -simstate NORMAL} -state {LOW -supply_expr {power == `{FULL_ON, 0.8}} -simstate CORRUPT_STATE_ON_CHANGE} -state {ACTIVE -supply_expr {power == `{PARTIAL_ON, 0.6}} -simstate CORRUPT_STATE_ON_ACTIVITY} -state {OFF -supply_expr {power == OFF} -simstate CORRUPT}
+set_simstate_behavior ENABLE -models {top}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        for mode in [
+            "CORRUPT",
+            "CORRUPT_ON_CHANGE",
+            "CORRUPT_ON_ACTIVITY",
+            "CORRUPT_STATE_ON_CHANGE",
+            "CORRUPT_STATE_ON_ACTIVITY",
+            "NORMAL",
+        ] {
+            assert!(glue.items.contains(mode), "missing {mode}:\n{}", glue.items);
+        }
+        assert!(glue.items.contains("string upf_simstate__0"));
+        assert!(glue.items.contains("release "));
+        let report = glue.report.join("\n");
+        assert!(report.contains("simstate PD.primary on PD: NORMAL/CORRUPT"));
+        assert!(!report.contains("metadata (no runtime effect)"));
+    }
+
+    /// §6.56 DISABLE selects HDL models, not power domains. A disabled model
+    /// contributes no internal corruption targets; the old domain spelling is
+    /// still diagnosed as a non-standard extension by revision checking.
+    #[test]
+    fn simstate_behavior_disable_selects_hdl_models() {
+        let upf = r#"
+set_design_top top
+upf_version 3.1
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_simstate_behavior DISABLE -models {top}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(report.contains("power domain PD:") && report.contains("1 corruptible signals"), "{report}");
+        assert!(report.contains("simstate behavior DISABLE on models [top]: applied"));
+        assert!(!glue.items.contains("force q") && !glue.items.contains("force clk"));
+        assert!(glue.items.contains("force u_b.q"), "a child model needs its own DISABLE rule:\n{}", glue.items);
+    }
+
+    /// §6.54 named lists feed hierarchical retention selection. Only state
+    /// storage is retained; 2024 power-down and restore-period conditions are
+    /// separate gates rather than aliases for the legacy event condition.
+    #[test]
+    fn retention_named_lists_state_storage_and_period_conditions() {
+        let upf = r#"
+set_design_top top
+upf_version 4.0
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+create_supply_set RET_SS -function {power VDD} -function {ground VSS}
+set_retention_elements REG_LIST -elements {q out}
+set_retention RET -domain PD -elements {REG_LIST} -retention_supply RET_SS -save_signal {save high} -restore_signal {restore low} -powerdown_period_condition {allow_ret} -restore_period_condition {allow_restore}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(glue.items.contains("= q;"), "q must be snapshotted:\n{}", glue.items);
+        assert!(!glue.items.contains("= out;"), "a net is not a retention element:\n{}", glue.items);
+        assert!(glue.items.contains("allow_ret"), "power-down period gate missing:\n{}", glue.items);
+        assert!(glue.items.contains("allow_restore"), "restore period gate missing:\n{}", glue.items);
+        let report = glue.report.join("\n");
+        assert!(!report.contains("restore_period_condition' is parsed but has no effect"));
+        assert!(!report.contains("exclude_elements' is parsed but has no effect"));
+    }
+
+    /// Annex A.12/A.12.1 and the Tcl query interface expose the same object
+    /// names, types and power-state lists as the native HDL information model.
+    #[test]
+    fn information_model_handles_properties_iterators_and_tcl_queries() {
+        let upf = r#"
+set_design_top top
+upf_version 4.0
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+add_power_state PD -domain -state {ON -logic_expr {clk}} -state {OFF -logic_expr {!clk}}
+query_upf PD -object_type upfPowerDomain
+upf_query_object_type PD
+upf_query_object_pathname PD
+upf_query_object_properties PD UPF_POWER_STATES
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        for text in [
+            "typedef longint upfHandleT",
+            "function automatic upfClassIdE upf_query_object_type",
+            "function automatic string upf_get_value_str",
+            "function automatic upfHandleT upf_iter_get_next",
+            "UPF_POWER_STATES",
+            "upf_iter_cursor",
+        ] {
+            assert!(glue.package.contains(text), "missing {text}:\n{}", glue.package);
+        }
+        // Information-model functions must bind to the actual design root.
+        let renamed = glue_for(
+            &DESIGN.replace("module top;", "module bench;"),
+            "bench",
+            &upf.replace("set_design_top top", "set_design_top bench"),
+            None,
+        );
+        assert!(renamed.package.contains("bench.upf__VDD_v"));
+        assert!(renamed.package.contains("bench.upf_ps__0"));
+        assert!(!renamed.package.contains("top.upf"));
+        let report = glue.report.join("\n");
+        assert!(report.contains("query_upf 'PD': result {PD}"));
+        assert!(report.contains("upf_query_object_type 'PD': result upfPowerDomain"));
+        assert!(report.contains("upf_query_object_pathname 'PD': result /top/PD"));
+        assert!(report.contains("property is available through the HDL information model"));
+    }
 }
