@@ -49,6 +49,7 @@ pub(crate) mod relaxed_static;
 
 mod aggregates;
 mod array_assigns;
+mod array_conditionals;
 mod bind_inline;
 mod body_checks;
 mod class_checks;
@@ -120,6 +121,7 @@ mod walkers;
 
 pub use aggregates::*;
 pub use array_assigns::*;
+pub use array_conditionals::lower_array_conditionals;
 use bind_inline::*;
 pub use body_checks::*;
 use class_checks::*;
@@ -1788,6 +1790,13 @@ pub struct ModulePath {
     /// §30.4.4.3 `ifnone`: enabled only while no conditional path from the
     /// same input is.
     pub ifnone: bool,
+    /// §30.7.1 `PATHPULSE$` reject and error limits, in ticks.
+    #[serde(default)]
+    pub pulse_limits: Option<[u64; 2]>,
+    /// §30.7.4 pulse style of the output (`PULSE_ONDETECT`,
+    /// `PULSE_SHOWCANCELLED`).
+    #[serde(default)]
+    pub pulse_style: u8,
 }
 
 /// An always block for combinatorial logic.
@@ -4662,6 +4671,8 @@ struct PreparedModuleItems {
 /// instance.
 #[derive(Default)]
 struct InlineCache {
+    /// Named-port diagnostics found in selected instance declarations.
+    port_connection_errors: Vec<String>,
     /// IEEE 1801 §6.41: the UPF isolation boundary must retain distinct
     /// storage on either side of the port connection.
     isolated_ports: HashSet<String>,

@@ -409,6 +409,7 @@ fn make_resolver_call_func(resolver: &str, elab: &ElaboratedModule, span: Span) 
                         name: cls.to_string(),
                         span,
                     },
+                    scoped: true,
                 })),
                 span,
             )
@@ -429,6 +430,7 @@ fn make_resolver_call_func(resolver: &str, elab: &ElaboratedModule, span: Span) 
                     name: method.to_string(),
                     span,
                 },
+                scoped: true,
             })),
             span,
         );
@@ -441,6 +443,7 @@ fn make_resolver_call_func(resolver: &str, elab: &ElaboratedModule, span: Span) 
                     name: method.to_string(),
                     span,
                 },
+                scoped: true,
             })),
             span,
         );
@@ -454,6 +457,7 @@ fn make_resolver_call_func(resolver: &str, elab: &ElaboratedModule, span: Span) 
                     span,
                 },
                 selects: Vec::new(),
+                scoped: true,
             })
             .collect();
         path.push(HierPathSegment {
@@ -462,6 +466,7 @@ fn make_resolver_call_func(resolver: &str, elab: &ElaboratedModule, span: Span) 
                 span,
             },
             selects: Vec::new(),
+            scoped: true,
         });
         return Expression::new(
             ExprKind::Ident(Box::new(HierarchicalIdentifier {
@@ -483,6 +488,7 @@ fn make_resolver_call_func(resolver: &str, elab: &ElaboratedModule, span: Span) 
                 name: method.to_string(),
                 span,
             },
+            scoped: true,
         })),
         span,
     )
@@ -2024,6 +2030,7 @@ pub(super) fn retarget_lvalue_net(e: &mut Expression, from: &str, to: &str) {
                         span,
                     },
                     selects,
+                    scoped: false,
                 }];
                 h.cached_signal_id = crate::ast::cache::SignalCache::new(None);
                 h.cached_resolved_name = crate::ast::cache::NameCache::new();
@@ -2313,8 +2320,10 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
 /// (`apply_net_delays`, §28.16), a delayed driver's own net `<net>$drv<k>`
 /// (§10.3.3) and a zero-delay tristate driver's control `<net>$drv<k>c`
 /// (§28.4, §28.7; `resolve_multi_driver_nets`), a decaying trireg's
-/// `<net>$chargedrv` and `<net>$decay<i>` (§6.6.4). Not a design object:
-/// dumps and scope listings leave it out.
+/// `<net>$chargedrv` and `<net>$decay<i>` (§6.6.4) — or a predicate of a
+/// conditional of arrays, to read it once (`<array>$arraysel<i>`,
+/// `lower_array_conditionals`). Not a design object: dumps and scope
+/// listings leave it out.
 pub fn is_delay_stage_net(name: &str) -> bool {
     let leaf = name.rsplit('.').next().unwrap_or(name);
     let Some(at) = leaf.rfind('$') else {
@@ -2335,6 +2344,7 @@ pub fn is_delay_stage_net(name: &str) -> bool {
             .and_then(|t| t.strip_prefix("drv"))
             .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
         || numbered("vpidrv")
+        || numbered("arraysel")
         || numbered("structdelay")
 }
 
