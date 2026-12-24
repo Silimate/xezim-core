@@ -238,9 +238,9 @@ endmodule
     }
 }
 
-/// The driver nets of a zero-delay tristate primitive, its control's
-/// included, are stages, not design objects: dumps, scope listings and
-/// toggle coverage leave them out.
+/// §28.4, §28.7: the driver nets of a zero-delay tristate primitive, its
+/// control's included, are stages, not design objects: dumps, scope listings
+/// and toggle coverage leave them out.
 #[test]
 fn zero_delay_tristate_driver_nets_are_stages() {
     let m = elab(
@@ -266,4 +266,44 @@ endmodule
     for k in &drivers {
         assert!(is_delay_stage_net(k), "{k}");
     }
+}
+
+/// §7.4.2, §10.3.3: an element of an array of nets has no signal of its own,
+/// but the stage of a delayed driver of one is a signal of the element's
+/// width, so the resolver that reads the stage follows it.
+#[test]
+fn delayed_drivers_of_an_array_element_take_declared_stages() {
+    let m = elab(
+        r#"
+module top;
+  reg a, b, c;
+  wire w[0:3];
+  wire [3:0] v[0:1][2:0];
+  wire g[0:1];
+  assign #0 w[1] = a;
+  assign w[1] = b;
+  assign #3 v[1][2] = {4{a}};
+  assign #0 v[1][2] = {4{b}};
+  bufif1 #0 (g[0], a, c);
+  bufif1 (g[0], b, c);
+endmodule
+"#,
+    );
+    let mut stages: Vec<(&str, u32)> = m
+        .signals
+        .iter()
+        .filter(|(k, _)| k.contains("$drv"))
+        .map(|(k, s)| (k.as_ref(), s.width))
+        .collect();
+    stages.sort();
+    assert_eq!(
+        stages,
+        [
+            ("g[0]$drv0", 1),
+            ("g[0]$drv0c", 1),
+            ("v[1][2]$drv0", 4),
+            ("v[1][2]$drv1", 4),
+            ("w[1]$drv0", 1),
+        ]
+    );
 }
