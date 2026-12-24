@@ -2310,7 +2310,8 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
 
 /// A stage net that elaboration synthesized to carry delays — a delayed
 /// net's driver side `<net>$netdrv` or per-bit stage `<net>$netbit<i>`
-/// (`apply_net_delays`), a delayed driver's own net `<net>$drv<k>`
+/// (`apply_net_delays`), a delayed driver's own net `<net>$drv<k>` and a
+/// zero-delay tristate driver's control `<net>$drv<k>c`
 /// (`resolve_multi_driver_nets`), a decaying trireg's `<net>$chargedrv` and
 /// `<net>$decay<i>`. Not a design object: dumps and scope
 /// listings leave it out.
@@ -2329,6 +2330,10 @@ pub fn is_delay_stage_net(name: &str) -> bool {
         || numbered("decay")
         || numbered("netbit")
         || numbered("drv")
+        || tail
+            .strip_suffix('c')
+            .and_then(|t| t.strip_prefix("drv"))
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
         || numbered("vpidrv")
         || numbered("structdelay")
 }
