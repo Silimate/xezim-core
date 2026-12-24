@@ -350,6 +350,19 @@ module chk #(parameter int P = 1); logic [P-1:0] q; endmodule
         ),
         [5]
     );
+    // Written in the module that the bind extends.
+    for target in ["top.u", "m"] {
+        assert_eq!(
+            widths(
+                &format!(
+                    "module m; leaf l(); defparam c.P = 5; endmodule
+                     module top; m u(); bind {target} chk c(); endmodule"
+                ),
+                &["u.l.q", "u.c.q"],
+            ),
+            [1, 5]
+        );
+    }
     // A name that no bind adds stays an error.
     let err = elaborate_res(
         &format!(
@@ -361,6 +374,26 @@ module chk #(parameter int P = 1); logic [P-1:0] q; endmodule
     .err()
     .unwrap();
     assert!(err.contains("defparam"), "{err}");
+}
+
+/// §23.10.1: a defparam whose array index another defparam changes sets only
+/// the element that the final index names.
+#[test]
+fn defparam_follows_an_index_that_another_defparam_changes() {
+    let model = elaborate(
+        r#"
+module leaf #(parameter int P = 1); logic [P-1:0] q; endmodule
+module mid;
+  parameter K = 0;
+  defparam K = 1;
+  leaf u[1:0]();
+  defparam top.m.u[K].P = K + 7;
+endmodule
+module top; mid m(); endmodule
+"#,
+    );
+    assert_eq!(model.signals["m.u[0].q"].width, 1);
+    assert_eq!(model.signals["m.u[1].q"].width, 8);
 }
 
 #[test]
