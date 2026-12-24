@@ -4,7 +4,9 @@
 //! `#(0, 0)`: a zero rise delay and a zero fall delay.
 
 use xezim_core::ast::expr::ExprKind;
-use xezim_core::elaborate::{ContinuousAssignment, ElaboratedModule};
+use xezim_core::elaborate::{
+    ContinuousAssignment, ElaboratedModule, set_vpi_net_drivers, vpi_net_drivers,
+};
 
 fn elab(src: &str) -> ElaboratedModule {
     let (_, mut m) = xezim_core::parse_and_elaborate_multi(
@@ -191,5 +193,46 @@ endmodule
             undelayed,
             "assign #0 {target}"
         );
+    }
+}
+
+/// §38.34, §4.9.1: with VPI net drivers on, a net with an explicit zero
+/// delay takes a stage, as an undelayed one does, so a deposit holds until
+/// the driver's value changes. The stage takes the value at once and the
+/// `#0` stays on the assignment from the stage to the net. Another delay
+/// keeps the assignment as it is.
+#[test]
+fn explicit_zero_delay_net_takes_a_vpi_driver_stage() {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            set_vpi_net_drivers(self.0);
+        }
+    }
+    let _guard = Guard(vpi_net_drivers());
+    set_vpi_net_drivers(true);
+    let m = elab(
+        r#"
+module top;
+  reg a, b;
+  wire w, u;
+  wire [3:0] y;
+  assign #0 w = a & b;
+  assign #1 u = a & b;
+  assign #0 y = {4{a & b}};
+endmodule
+"#,
+    );
+    let mut stages: Vec<(String, String)> = m
+        .signals
+        .keys()
+        .filter_map(|k| Some((k.split_once("$vpidrv")?.0.to_string(), k.to_string())))
+        .collect();
+    stages.sort();
+    let nets: Vec<&str> = stages.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(nets, ["w", "y"]);
+    for (net, stage) in &stages {
+        assert_eq!(delays(&m, stage), (0, None, None, None), "{stage}");
+        assert_eq!(delays(&m, net), (0, Some(0), None, None), "{net}");
     }
 }
