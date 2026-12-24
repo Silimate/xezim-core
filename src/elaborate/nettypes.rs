@@ -2159,9 +2159,11 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
         };
         let concat = is_concat_lvalue(&f.lhs);
         // An output port connected to a concatenation is an implied
-        // continuous assignment (§23.3.3.2) without a source statement.
+        // continuous assignment (§23.3.3.2) without a source statement. An
+        // explicit zero delay (§4.9.1) stages like no delay; any other delay
+        // keeps the assignment as it is.
         if (ca.origin().is_none() && !concat)
-            || cont_assign_has_own_delay(ca)
+            || !cont_assign_delays_are_zero(ca)
             || !rhs_needs_vpi_stage(&f.rhs, concat)
         {
             return nets;
@@ -2277,8 +2279,14 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
         let value = unmarked_driver(&rhs)
             .expect("a staged driver has a value")
             .clone();
-        elab.continuous_assigns
-            .push(ContinuousAssignment::with_same_metadata(target, value, &ca));
+        // §4.9.1: the stage takes the value at once. An explicit zero delay
+        // stays on the assignment from the stage to the net, so the net
+        // still updates late.
+        let mut to_stage = ContinuousAssignment::with_same_metadata(target, value, &ca);
+        to_stage.set_delay_fall(None);
+        to_stage.set_delay_off(None);
+        to_stage.set_gate_delay_fall(None);
+        elab.continuous_assigns.push(to_stage);
         for (net, stage) in nets.iter().zip(&stages) {
             // Keep strength on the contribution consumed by the resolver.
             let mut contribution = rhs.clone();

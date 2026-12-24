@@ -909,6 +909,16 @@ pub(super) fn cont_assign_has_own_delay(ca: &ContinuousAssignment) -> bool {
         || ca.gate_delay_fall().is_some()
 }
 
+/// §10.3.3, §4.9.1: is every delay `ca` gives a constant zero (`#0`,
+/// `#(0, 0)`, `buf #0`, or no delay at all)?
+pub(super) fn cont_assign_delays_are_zero(ca: &ContinuousAssignment) -> bool {
+    ca.delay() == 0
+        && ca.delay_fall().unwrap_or(0) == 0
+        && ca.delay_off().unwrap_or(0) == 0
+        && ca.gate_delay_fall().unwrap_or(0) == 0
+        && ca.delay_exprs().is_none()
+}
+
 fn gate_tristate_parts(ca: &ContinuousAssignment) -> Option<(&Expression, &Expression)> {
     let f = ca.as_full()?;
     if f.origin().is_some() {
@@ -2530,11 +2540,7 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
                 elab.signals.insert(drv.clone(), sig);
             }
             let rhs = make_ident_expr(&drv);
-            let zero_delays = ca.delay() == 0
-                && ca.delay_fall().unwrap_or(0) == 0
-                && ca.delay_off().unwrap_or(0) == 0
-                && ca.gate_delay_fall().unwrap_or(0) == 0
-                && ca.delay_exprs().is_none();
+            let zero_delays = cont_assign_delays_are_zero(&ca);
             let mut delayed = ca.clone();
             if delayed.origin().is_some() && delayed.delay_select().is_none() {
                 delayed.set_delay_select(continuous_assign_delay_select(&ca.lhs_expr(), elab, None));
