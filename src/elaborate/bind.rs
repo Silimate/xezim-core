@@ -1786,7 +1786,10 @@ impl<'a> Binder<'a> {
             if let Some(c) = &mut p.cond {
                 self.expr(c);
             }
-            p.delays.iter_mut().for_each(|d| self.expr(d));
+            p.delays
+                .iter_mut()
+                .chain(&mut p.pulse_limits)
+                .for_each(|d| self.expr(d));
         }
         for t in &mut s.timing_checks {
             for a in t.args.iter_mut().flatten() {
@@ -2288,6 +2291,7 @@ impl<'a> Binder<'a> {
                 Ok(name) => path.push(crate::ast::expr::HierPathSegment {
                     name: name.clone(),
                     selects: Vec::new(),
+                    scoped: false,
                 }),
                 Err(index) => path.last_mut()?.selects.push(index.clone()),
             }

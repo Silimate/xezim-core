@@ -442,10 +442,12 @@ pub use value::Value;
 ///         v0x9f: trireg charge decay and compact UDP definition tables.
 ///         v0xa0: retain the clocking argument of future sampled value functions (§16.9.4).
 ///         v0x9c: class parameter/localparam declared types (`param_types`, §6.19).
-///         v0xa2: downstream wildcard-import relaxation and unconnected-interface-port checks
+///         v0xa5: preserve scope resolution on path segments and member access (§8.23).
+///         v0xa6: specify path pulse limits and styles (§30.7).
+///         v0xb0: downstream wildcard-import relaxation and unconnected-interface-port checks
 ///         (downstream's earlier `\x7c`, `\x87`, `\x88`, `\x8b`, `\x8e`, `\x93`, `\x99` and
-///         `\x9c`) with upstream through `\xa1` (§25.3, §26.3).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xa2";
+///         `\x9c`) with upstream through `\xa6` (§25.3, §26.3).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb0";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -2825,27 +2827,65 @@ fn parse_and_elaborate(
         }
         match desc {
             ast::Description::Module(mut m) => {
-                // §23.4: hoist NESTED module declarations (recursively) into
-                // the definitions map; the enclosing body keeps everything
-                // else. Scope access into the enclosing module is not modeled.
+                // §23.4: give each nested definition a unique key and
+                // resolve local instantiations before flattening the scopes.
+                fn bind_nested_types(
+                    items: &mut [ast::decl::ModuleItem],
+                    local: &crate::hasher::HashMap<String, String>,
+                ) {
+                    use ast::decl::ModuleItem;
+                    let rename = |id: &mut ast::Identifier| {
+                        if let Some(key) = local.get(&id.name) {
+                            id.name.clone_from(key);
+                        }
+                    };
+                    for item in items {
+                        match item {
+                            ModuleItem::ModuleInstantiation(i) => rename(&mut i.module_name),
+                            ModuleItem::Bind(b) => rename(&mut b.instantiation.module_name),
+                            ModuleItem::GenerateRegion(g) => bind_nested_types(&mut g.items, local),
+                            ModuleItem::GenerateFor(g) => bind_nested_types(&mut g.items, local),
+                            ModuleItem::GenerateIf(g) => {
+                                for (_, branch) in &mut g.branches {
+                                    bind_nested_types(branch, local);
+                                }
+                            }
+                            ModuleItem::GenerateCase(g) => {
+                                for arm in &mut g.arms {
+                                    bind_nested_types(&mut arm.items, local);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
                 fn hoist_nested(
                     m: &mut ast::module::ModuleDeclaration,
+                    inherited: &crate::hasher::HashMap<String, String>,
                     out: &mut Vec<ast::module::ModuleDeclaration>,
                 ) {
-                    // Flat generated modules need no replacement item buffer.
-                    if !m
-                        .items
-                        .iter()
-                        .any(|item| matches!(item, ast::decl::ModuleItem::NestedModule(_)))
-                    {
+                    if !m.items.iter().any(|item| matches!(item, ast::decl::ModuleItem::NestedModule(_))) {
+                        if !inherited.is_empty() {
+                            bind_nested_types(&mut m.items, inherited);
+                        }
                         return;
                     }
+                    let mut local = inherited.clone();
+                    for item in &m.items {
+                        if let ast::decl::ModuleItem::NestedModule(inner) = item {
+                            let name = &inner.name.name;
+                            local.insert(name.clone(), format!("{}::{name}", m.name.name));
+                        }
+                    }
+                    bind_nested_types(&mut m.items, &local);
                     let mut kept = Vec::with_capacity(m.items.len());
                     for item in m.items.drain(..) {
                         if let ast::decl::ModuleItem::NestedModule(inner) = item {
                             let mut inner = *inner;
                             inner.lexical_parent = Some(m.name.name.clone());
-                            hoist_nested(&mut inner, out);
+                            inner.name.name = local[&inner.name.name].clone();
+                            hoist_nested(&mut inner, &local, out);
                             out.push(inner);
                         } else {
                             kept.push(item);
@@ -2854,7 +2894,7 @@ fn parse_and_elaborate(
                     m.items = kept;
                 }
                 let mut nested: Vec<ast::module::ModuleDeclaration> = Vec::new();
-                hoist_nested(&mut m, &mut nested);
+                hoist_nested(&mut m, &crate::hasher::HashMap::default(), &mut nested);
                 for n in nested {
                     let nname = n.name.name.clone();
                     let (unit_s, prec_s) = eff_ts.get(&nname).copied().unwrap_or((tick_s, tick_s));
@@ -4115,6 +4155,7 @@ fn parse_and_elaborate(
                                 span,
                             },
                             selects: Vec::new(),
+                            scoped: false,
                         }],
                         span,
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -4128,6 +4169,7 @@ fn parse_and_elaborate(
                                 span,
                             )),
                             member,
+                            scoped: true,
                         })),
                         span,
                     );
@@ -4760,6 +4802,10 @@ fn parse_and_elaborate(
     elab_phase("class/typedef re-registration", &mut phase_t);
     elaborate::expand_whole_struct_continuous_assigns(&mut elab);
     elab_phase("whole-struct assign expansion", &mut phase_t);
+    // §11.4.11: before any pass that counts or resolves the drivers of an
+    // array element.
+    elaborate::lower_array_conditionals(&mut elab);
+    elab_phase("array conditionals", &mut phase_t);
     // §25.7.4: every connected module's task definitions are in hand.
     elaborate::resolve_exported_tasks(&mut elab)?;
     // §28.8: bidirectional switches need every terminal's drivers in hand.
