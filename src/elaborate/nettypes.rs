@@ -2310,11 +2310,11 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
 
 /// A stage net that elaboration synthesized to carry delays — a delayed
 /// net's driver side `<net>$netdrv` or per-bit stage `<net>$netbit<i>`
-/// (`apply_net_delays`), a delayed driver's own net `<net>$drv<k>` and a
-/// zero-delay tristate driver's control `<net>$drv<k>c`
-/// (`resolve_multi_driver_nets`), a decaying trireg's `<net>$chargedrv` and
-/// `<net>$decay<i>`. Not a design object: dumps and scope
-/// listings leave it out.
+/// (`apply_net_delays`, §28.16), a delayed driver's own net `<net>$drv<k>`
+/// (§10.3.3) and a zero-delay tristate driver's control `<net>$drv<k>c`
+/// (§28.4, §28.7; `resolve_multi_driver_nets`), a decaying trireg's
+/// `<net>$chargedrv` and `<net>$decay<i>` (§6.6.4). Not a design object:
+/// dumps and scope listings leave it out.
 pub fn is_delay_stage_net(name: &str) -> bool {
     let leaf = name.rsplit('.').next().unwrap_or(name);
     let Some(at) = leaf.rfind('$') else {
