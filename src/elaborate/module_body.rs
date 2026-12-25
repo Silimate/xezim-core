@@ -5007,10 +5007,15 @@ pub fn elaborate_module_with_defs(
                 if elab.default_automatic {
                     stmt_rewrite::stamp_automatic_var_decls(&mut stmt);
                 }
-                elab.initial_blocks.push(InitialBlock {
+                let block = InitialBlock {
                     stmt,
                     scope: ic.gen_scope.clone(),
-                });
+                };
+                if ic.is_program {
+                    elab.program_initial_blocks.push(block);
+                } else {
+                    elab.initial_blocks.push(block);
+                }
             }
             // LRM §16.5: module-level `assert/assume/cover property (…)`.
             // Previously the elaborator ignored AssertionItem entirely,
@@ -5469,7 +5474,7 @@ pub fn elaborate_module_with_defs(
             }
         }
         let mut out = HashSet::default();
-        for ib in &elab.initial_blocks {
+        for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks) {
             collect_block_labels(&ib.stmt, &mut out);
         }
         for ab in &elab.always_blocks {
@@ -5477,7 +5482,7 @@ pub fn elaborate_module_with_defs(
         }
         out
     };
-    for ib in &elab.initial_blocks {
+    for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks) {
         validate_stmt_idents(&ib.stmt, &elab, &mut block_labels.clone(), &mut HashSet::default())?;
     }
     for ab in &elab.always_blocks {
@@ -5500,7 +5505,7 @@ pub fn elaborate_module_with_defs(
     // block has an illegal re-assignment.
     if !elab.const_decl_inits.is_empty() {
         let mut write_block_count: HashMap<String, usize> = HashMap::default();
-        for ib in &elab.initial_blocks {
+        for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks) {
             let mut s = HashSet::default();
             collect_written_idents(&ib.stmt, &mut s);
             for n in s {

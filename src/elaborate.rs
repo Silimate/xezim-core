@@ -142,6 +142,7 @@ pub use decl_shapes::*;
 pub(crate) use declaration_order::*;
 use declared_names::*;
 use defparams::*;
+pub(crate) use defparams::resolve_collected_defparams;
 pub use delays::*;
 use dpi_covergroups::*;
 pub use driver_conflicts::*;
@@ -3417,6 +3418,29 @@ pub struct ElaboratedModule {
     pub upward_scopes: Rc<std::cell::RefCell<UpwardScopes>>,
     /// §23.11: bind directives selected for each elaborated host path.
     pub resolved_binds: HashMap<String, Vec<crate::ast::decl::BindDirective>>,
+    /// §23.10.1: upward/absolute/self `defparam`s collected at their
+    /// declaring instances while inlining (value already evaluated in the
+    /// declaring scope). Resolved against the completed scope tree after the
+    /// pass; empty again on each fresh elaboration.
+    #[serde(skip)]
+    pub(crate) collected_defparams: Vec<CollectedDefparam>,
+    /// §23.10.1: root-relative defparams a previous pass resolved from
+    /// `collected_defparams`, re-seeded as the root scope's pending defparams
+    /// so a rebuild pass applies them where the declaring scope's parameters
+    /// are known.
+    #[serde(skip)]
+    pub(crate) seeded_defparams: Vec<PendingDefparam>,
+    /// §23.10.1: the pending defparams that matched no instance of the scope
+    /// they name (an unindexed instance array, an out-of-range element, a
+    /// generate branch that did not elaborate). A bind can still add the
+    /// instance, so the driver errors only for a record that survives the
+    /// bind/defparam fixed point.
+    #[serde(skip)]
+    pub(crate) unmatched_defparams: Vec<(String, PendingDefparam)>,
+    /// §23.10.1: the message for the first collected defparam of this pass
+    /// that resolves to no legal target.
+    #[serde(skip)]
+    pub(crate) illegal_defparam: Option<String>,
     /// Active declarations collected in their elaborated lexical scopes.
     #[serde(skip)]
     pub bind_sites: Vec<(String, crate::ast::decl::BindDirective)>,
@@ -3990,6 +4014,10 @@ impl ElaboratedModule {
             instances: Vec::new(),
             upward_scopes: Rc::default(),
             resolved_binds: HashMap::default(),
+            collected_defparams: Vec::new(),
+            seeded_defparams: Vec::new(),
+            unmatched_defparams: Vec::new(),
+            illegal_defparam: None,
             bind_sites: Vec::new(),
             param_index: Default::default(),
             out_of_class_constraints: HashSet::default(),
@@ -4739,12 +4767,32 @@ struct PreparedView<'a>(&'a PreparedModuleItems);
 /// value already evaluated in the declaring scope, and where it is written
 /// (the target's span and the definition holding it), so an illegal target
 /// is reported at the `defparam` even when the child is in another file.
-#[derive(Clone)]
-struct PendingDefparam {
-    path: Vec<String>,
-    value: Value,
-    span: Span,
-    owner: String,
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingDefparam {
+    pub(crate) path: Vec<String>,
+    pub(crate) value: Value,
+    pub(crate) span: Span,
+    pub(crate) owner: String,
+}
+
+/// §23.10.1: an upward, absolute or self-targeting `defparam` met while a
+/// declaring instance is inlined: the value is already evaluated in that
+/// scope's parameters, and the written path is resolved against the design's
+/// completed scope tree once the pass ends (`resolve_collected_defparams`).
+#[derive(Clone, Debug)]
+pub(crate) struct CollectedDefparam {
+    /// Prefix of the instance whose body declares it ("" = the root).
+    pub(crate) at: String,
+    /// The path as written, segments joined by `.` (an array element index is
+    /// already folded into its segment, parameters evaluated).
+    pub(crate) path: Vec<String>,
+    pub(crate) value: Value,
+    pub(crate) span: Span,
+    pub(crate) owner: String,
+    /// §23.10.1: the generate-block scope the statement sits in lexically,
+    /// within its own definition ("" = module scope). A defparam in or under
+    /// a generate block may only change parameters inside that block.
+    pub(crate) own_gen_scope: String,
 }
 
 /// Static filter indexing every target that any `bind` directive in the

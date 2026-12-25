@@ -420,7 +420,7 @@ pub(super) fn validate_driver_conflicts(
     for ab in &elab.always_blocks {
         add_procedural_writer(elab, &mut writers, &ab.stmt, always_writer_kind(ab.kind), &mut next);
     }
-    for ib in elab.initial_blocks.iter().chain(&elab.final_blocks) {
+    for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks).chain(&elab.final_blocks) {
         // A synthesized unpacked declaration initializer has the same
         // single-writer exemption as a scalar declaration initializer.
         let kind = if synthetic_decl_init_name(&ib.stmt).is_some() {
@@ -540,7 +540,7 @@ pub(crate) fn validate_inlined_procedural_drivers(elab: &ElaboratedModule) -> Re
             add_procedural_writer(elab, &mut writers, &p.stmt, always_writer_kind(p.kind), &mut next);
         }
     }
-    for p in elab.initial_blocks.iter().chain(&elab.final_blocks) {
+    for p in elab.initial_blocks.iter().chain(&elab.program_initial_blocks).chain(&elab.final_blocks) {
         if scopes.contains(p.scope.as_str()) && synthetic_decl_init_name(&p.stmt).is_none() {
             add_procedural_writer(elab, &mut writers, &p.stmt, WriterKind::Other, &mut next);
         }
@@ -789,14 +789,9 @@ fn generated_instantiations(
             ModuleItem::GenerateFor(gf) => {
                 let var = gf.var.clone();
                 let saved = params.get(&var).cloned();
-                let mut i = generate_for_start(gf, params);
-                for _ in 0..10000 {
-                    let mut gv = Value::from_u64(i as u64 as u32 as u64, 32);
-                    gv.is_signed = true;
-                    params.insert(var.clone(), gv);
-                    if eval_const_expr(&gf.cond, params) == 0 {
-                        break;
-                    }
+                // Elaborating the loop reports an endless one.
+                for i in generate_for_values(gf, params).unwrap_or_default() {
+                    params.insert(var.clone(), genvar_value(i));
                     let subst = substitute_genvar_in_items(&gf.items, &var, i);
                     let scope = format!(
                         "{}[{}]",
@@ -804,7 +799,6 @@ fn generated_instantiations(
                         i
                     );
                     generated_body(&rename_decls_in_iter(&subst, &scope), elab, params, visit);
-                    i = generate_for_next(gf, i, params);
                 }
                 match saved {
                     Some(v) => params.insert(var, v),

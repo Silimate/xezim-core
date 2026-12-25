@@ -1207,6 +1207,13 @@ fn inline_instantiations_inner(
     warn_unresolvable_defparams(&module_name, definitions, elab);
     let mut root_defparams = absolute_defparams(&module_name, definitions, &top_params);
     root_defparams.extend(upward_defparams(&module_name, definitions));
+    // §23.10.1: defparams a previous pass resolved from the collected
+    // upward/absolute/self ones — re-seeded here so a rebuild pass applies
+    // them with the declaring scopes' parameters known.
+    root_defparams.extend(elab.seeded_defparams.iter().cloned());
+    // §23.10.1: of two defparams writing the same parameter, the one later
+    // in the source text wins — the application takes the last entry.
+    root_defparams.sort_by_key(|d| (d.span.start, d.span.end));
     // §23.10/§26.3: the snapshot is held once; each scope takes from it only
     // the entries its definition can name (#740). Include single-pass
     // `unit_module_binds` so parameterized bound instantiations see all
@@ -1233,6 +1240,8 @@ fn inline_instantiations_inner(
             kept_bound_ports: false,
         })
     });
+    // The blocks of an instantiated program follow, already rewritten.
+    let own_programs = elab.program_initial_blocks.len();
     let top_meta = inline_module_items(
         elab,
         top_def,
@@ -1450,7 +1459,9 @@ fn inline_instantiations_inner(
         block.stmt = rewrite_root(&block.stmt);
     }
     crate::oom_trace::checkpoint("inline.root_always.ready", &[]);
-    for (index, block) in elab.initial_blocks.iter_mut().enumerate() {
+    let programs = elab.program_initial_blocks.iter_mut().take(own_programs);
+    let initial = elab.initial_blocks.iter_mut().chain(programs);
+    for (index, block) in initial.enumerate() {
         crate::oom_trace::checkpoint("inline.root_initial", &[("block_index", index)]);
         block.stmt = rewrite_root(&block.stmt);
     }
