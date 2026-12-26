@@ -660,6 +660,8 @@ pub(super) fn process_import(
                 for pi in &pkg.items {
                     match pi {
                         PackageItem::Parameter(pd) => {
+                            // An instance's import finds them published.
+                            let _typedefs = (!inline_only).then(|| publish_typedefs(elab));
                             if let ParameterKind::Data {
                                 data_type,
                                 assignments,
@@ -1206,6 +1208,8 @@ pub(super) fn process_import(
                 for pi in &pkg.items {
                     match pi {
                         PackageItem::Parameter(pd) => {
+                            // An instance's import finds them published.
+                            let _typedefs = (!inline_only).then(|| publish_typedefs(elab));
                             if let ParameterKind::Data {
                                 data_type,
                                 assignments,
