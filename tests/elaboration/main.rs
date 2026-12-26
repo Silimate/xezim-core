@@ -6,6 +6,7 @@ mod coll_shapes;
 mod final_procedure_controls;
 mod flat_leaf_inlining;
 mod gated_clk_cell_passthrough;
+mod import_one_class_664;
 mod initializer_names_its_own_variable;
 mod lazy_always_forms;
 mod name_key;
