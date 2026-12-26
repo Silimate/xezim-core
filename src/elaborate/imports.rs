@@ -599,6 +599,33 @@ fn register_bare_struct_param(elab: &mut ElaboratedModule, name: &str, data_type
     elab.packed_struct_fields.insert(name.to_string(), fields);
 }
 
+/// §26.3: an import makes a package class visible under its bare name; it
+/// declares no second class. `drv` and `p::drv` share one table entry, so the
+/// out-of-block bodies `link_extern_methods` attaches through either name
+/// reach both (§8.24). An instance's import (`inline_only`) comes after
+/// `inline_instantiations` has registered every package class, and only binds
+/// the name to it.
+fn register_imported_class(
+    c: &crate::ast::decl::ClassDeclaration,
+    pkg_name: &str,
+    inline_only: bool,
+    elab: &mut ElaboratedModule,
+) {
+    register_class_enum_members(c, elab);
+    register_class_scoped_typedef_aliases(c, Some(pkg_name), elab);
+    let qualified = format!("{pkg_name}::{}", c.name.name);
+    let known = if inline_only {
+        elab.classes.get(&qualified).cloned()
+    } else {
+        None
+    };
+    let cls = known.unwrap_or_else(|| {
+        std::sync::Arc::new(elaborate_class_with_params(c, Some(&elab.parameters)))
+    });
+    elab.classes.insert(qualified, cls.clone());
+    elab.classes.insert(c.name.name.clone(), cls);
+}
+
 pub(super) fn process_import(
     imp: &ImportDeclaration,
     elab: &mut ElaboratedModule,
@@ -973,15 +1000,7 @@ pub(super) fn process_import(
                             found = true;
                         }
                         PackageItem::Class(c) if &c.name.name == sym_name => {
-                            register_class_enum_members(c, elab);
-                            register_class_scoped_typedef_aliases(c, Some(&pkg_name), elab);
-                            elab.classes.insert(
-                                c.name.name.clone(),
-                                std::sync::Arc::new(elaborate_class_with_params(
-                                    c,
-                                    Some(&elab.parameters),
-                                )),
-                            );
+                            register_imported_class(c, pkg_name, inline_only, elab);
                             found = true;
                         }
                         PackageItem::Data(dd)
@@ -1382,15 +1401,7 @@ pub(super) fn process_import(
                             elab.lets.insert(l.name.name.clone(), l.as_ref().clone());
                         }
                         PackageItem::Class(c) if !inline_only => {
-                            register_class_enum_members(c, elab);
-                            register_class_scoped_typedef_aliases(c, Some(&pkg_name), elab);
-                            elab.classes.insert(
-                                c.name.name.clone(),
-                                std::sync::Arc::new(elaborate_class_with_params(
-                                    c,
-                                    Some(&elab.parameters),
-                                )),
-                            );
+                            register_imported_class(c, pkg_name, inline_only, elab);
                         }
                         PackageItem::Data(dd) if !inline_only => {
                             // §7.2.1, §8.25, §26.3: a package variable of a packed type
