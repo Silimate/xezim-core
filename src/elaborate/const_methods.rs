@@ -1,3 +1,6 @@
+//! IEEE 1800-2023 §11.2.1: constant values of built-in method calls on strings,
+//! array parameters and enumerations.
+
 use super::*;
 
 /// §11.2.1: the receiver, name and arguments of a method call that can be a
