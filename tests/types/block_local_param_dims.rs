@@ -345,6 +345,10 @@ fn block_parameters_bound_a_part_select() {
     }
     for body in [
         "initial $display(d[n:0]);",
+        "initial begin int W; $display(d[W:0]); end",
+        "initial begin localparam HI=n; $display(d[HI:0]); end",
+        "initial begin localparam W=3; begin int W; $display(d[W:0]); end end",
+        "program p; initial begin int W; $display(d[W:0]); end endprogram",
         "initial begin begin localparam HI = 3; end $display(d[HI:0]); end",
         "initial begin localparam LO = 0; $display(d[n:LO]); end",
         "initial begin localparam HI = 3; begin int HI; $display(d[HI:0]); end end",

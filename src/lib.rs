@@ -80,6 +80,7 @@ pub mod bits2;
 pub mod decl_types;
 pub mod elaborate;
 mod body_const_params;
+mod config_bind;
 mod body_type_params;
 mod duplicate_definitions;
 mod param_override_lists;
@@ -95,6 +96,7 @@ pub mod pkg_scope;
 pub mod sdf;
 pub mod stdout_sink;
 pub mod upf;
+pub mod vhdl;
 pub mod value;
 pub mod vcd_sink;
 
@@ -445,10 +447,33 @@ pub use value::Value;
 ///         v0xa5: preserve scope resolution on path segments and member access (§8.23).
 ///         v0xa6: specify path pulse limits and styles (§30.7).
 ///         v0xa7: chained predicates and nested program initials (§12.6, §24.3).
-///         v0xb1: downstream wildcard-import relaxation and unconnected-interface-port checks
-///         (downstream's earlier `\x7c`, `\x87`, `\x88`, `\x8b`, `\x8e`, `\x93`, `\x99`, `\x9c`
-///         and `\xb0`) with upstream through `\xa7` (§25.3, §26.3).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb1";
+///         v0xa8: block-level package imports (§26.3) as statements.
+///         v0xa9: elaboration system tasks (§20.11) as module items and in the model.
+///         v0xaa: instance scopes of resolved net drivers (§21.7.4).
+///         v0xab: per-module delay modes (Annex E).
+///         v0xac: randsequence interleaving and recursion limit (§18.17).
+///         v0xad: retain scopes per resolved net and driver.
+///         v0xae: shared specify data and explicit zero-delay stages.
+///         v0xaf: persist external type bindings for function return defaults.
+///         v0xc1: downstream wildcard-import relaxation and unconnected-interface-port checks
+///         (downstream's earlier `\x7c`, `\x87`, `\x88`, `\x8b`, `\x8e`, `\x93`, `\x99`, `\x9c`,
+///         `\xb0` and `\xb1`) with upstream through `\xaf` (§25.3, §26.3).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xc1";
+// Distinguish mixed-language artifacts without changing the SV format.
+// Keep the seven-byte prefix recognized by the CLI artifact detector.
+const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xf7";
+
+fn artifact_magic() -> &'static [u8; 8] {
+    if vhdl::configured() { VHDL_MAGIC } else { XEZIM_BYTECODE_MAGIC }
+}
+
+fn valid_magic(magic: &[u8]) -> Result<bool, String> {
+    if magic == VHDL_MAGIC && !vhdl::enabled() {
+        return Err("VHDL artifact requires --ena-vhd".into());
+    }
+    Ok(magic == XEZIM_BYTECODE_MAGIC || magic == VHDL_MAGIC)
+}
+
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -569,7 +594,7 @@ pub fn write_compiled(elab: &elaborate::ElaboratedModule, path: &str) -> Result<
     let result = if artifact_uncompressed() {
         let f = std::fs::File::create(path).map_err(|e| format!("create '{}': {}", path, e))?;
         let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
-        w.write_all(XEZIM_BYTECODE_MAGIC)
+        w.write_all(artifact_magic())
             .map_err(|e| format!("write '{}': {}", path, e))?;
         bincode::serde::encode_into_std_write(elab, &mut w, xez_bincode_config())
             .map_err(|e| format!("serialize: {}", e))?;
@@ -580,7 +605,7 @@ pub fn write_compiled(elab: &elaborate::ElaboratedModule, path: &str) -> Result<
 
         let f = std::fs::File::create(path).map_err(|e| format!("create '{}': {}", path, e))?;
         let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
-        w.write_all(XEZIM_BYTECODE_MAGIC)
+        w.write_all(artifact_magic())
             .map_err(|e| format!("write '{}': {}", path, e))?;
 
         // Create a wrapper to count bytes written
@@ -600,7 +625,7 @@ pub fn write_compiled(elab: &elaborate::ElaboratedModule, path: &str) -> Result<
             let f2 =
                 std::fs::File::create(path).map_err(|e| format!("create '{}': {}", path, e))?;
             let mut w2 = std::io::BufWriter::with_capacity(1 << 20, f2);
-            w2.write_all(XEZIM_BYTECODE_MAGIC)
+            w2.write_all(artifact_magic())
                 .map_err(|e| format!("write '{}': {}", path, e))?;
             let mut enc2 =
                 zstd::stream::Encoder::new(w2, level).map_err(|e| format!("zstd init: {}", e))?;
@@ -676,7 +701,7 @@ pub fn read_compiled(path: &str) -> Result<Option<elaborate::ElaboratedModule>, 
     if r.read_exact(&mut magic).is_err() {
         return Ok(None);
     }
-    if &magic != XEZIM_BYTECODE_MAGIC {
+    if !valid_magic(&magic)? {
         if let Some(err) = artifact_version_error(&magic) {
             return Err(err);
         }
@@ -723,7 +748,7 @@ pub fn read_compiled_bytes(bytes: &[u8]) -> Result<elaborate::ElaboratedModule, 
         return Err("xezim artifact: payload shorter than magic header".to_string());
     }
     let (magic, body) = bytes.split_at(8);
-    if magic != XEZIM_BYTECODE_MAGIC {
+    if !valid_magic(magic)? {
         let mut m = [0u8; 8];
         m.copy_from_slice(magic);
         if let Some(err) = artifact_version_error(&m) {
@@ -1521,6 +1546,8 @@ pub struct PreprocessedSources {
     /// End-of-pass preprocessor state.
     pub macro_defines: std::collections::HashMap<String, preprocessor::MacroDef>,
     pub module_timescales: std::collections::HashMap<String, (f64, f64)>,
+    /// Annex E.4–E.7: the delay mode directive each design element follows.
+    pub module_delay_modes: std::collections::HashMap<String, u8>,
     pub module_ts_own_file: std::collections::HashSet<String>,
     /// Thread-local directive state the pass recorded (`default_nettype
     /// none`, `unconnected_drive`), replayed on the elaborating thread.
@@ -1586,6 +1613,7 @@ pub fn preprocess_design(
         errors: pp.errors().to_vec(),
         macro_defines: pp.snapshot_defines(),
         module_timescales: pp.module_timescales.clone(),
+        module_delay_modes: pp.module_delay_modes.clone(),
         module_ts_own_file: pp.module_ts_own_file.clone(),
         default_nettype_none: sv_parser::default_nettype_none_seen(),
         unconnected_drive: sv_parser::unconnected_drive_snapshot(),
@@ -2016,12 +2044,18 @@ fn parse_and_elaborate_multi_traced(
         line_maps.push(line_map);
     }
 
-    let (source_macros, module_timescales, module_ts_own_file) = match pre {
-        Some(p) => (p.macro_defines, p.module_timescales, p.module_ts_own_file),
+    let (source_macros, module_timescales, module_ts_own_file, module_delay_modes) = match pre {
+        Some(p) => (
+            p.macro_defines,
+            p.module_timescales,
+            p.module_ts_own_file,
+            p.module_delay_modes,
+        ),
         None => (
             pp.snapshot_defines(),
             pp.module_timescales.clone(),
             pp.module_ts_own_file.clone(),
+            pp.module_delay_modes.clone(),
         ),
     };
     let macro_carry = library_macro_carry();
@@ -2126,6 +2160,8 @@ fn parse_and_elaborate_multi_traced(
     let (texts, files) = elaborate::take_elab_sources();
     let maps = elaborate::take_elab_line_maps();
     let (defs, mut elab) = elaborated?;
+    elab.external_type_keys = pkg_scope::external_type_keys();
+    elab.module_delay_modes = module_delay_modes.into_iter().collect();
     elab.source_texts = texts;
     elab.source_files = files;
     elab.source_line_maps = maps;
@@ -2449,8 +2485,18 @@ fn parse_and_elaborate(
     ),
     String,
 > {
+    // §33.4: `-s cfg` naming a configuration elaborates its design with
+    // the configuration's bindings.
+    let config_top = config_bind::apply(&mut all_descriptions, top_module_name)?;
+    let top_module_name = config_top.as_deref().or(top_module_name);
     // Generate the power intent after the source and relaxed library
     // packages are available, so their types participate in corruption.
+    let vhdl_top = if vhdl::configured() {
+        vhdl::inject(&mut all_descriptions, top_module_name)?
+    } else {
+        None
+    };
+    let top_module_name = vhdl_top.as_deref().or(top_module_name);
     let isolated_ports = upf::inject_with_isolation(&mut all_descriptions, top_module_name)?;
     let _oom_prepare = oom_trace::scope("prepare definitions", "", "", "");
     // Generated text and token batches have been dropped at this boundary.
@@ -4727,6 +4773,13 @@ fn parse_and_elaborate(
         // resident across the second expansion pass (#721).
         drop(bind_resolver);
         for pass in 0..64 {
+            for seed in &defparam_seeds {
+                if let [param] = seed.path.as_slice() {
+                    param_override_lists::check_defparam(
+                        &elab, elab_def, param, seed.span, &seed.owner,
+                    )?;
+                }
+            }
             let binds = std::mem::take(&mut elab.resolved_binds);
             let timescales = std::mem::take(&mut elab.module_timescale_exp);
             let without_timescale = std::mem::take(&mut elab.modules_without_timescale);
@@ -4804,6 +4857,7 @@ fn parse_and_elaborate(
         ));
     }
     elaborate::validate_inlined_procedural_drivers(&elab)?;
+    elaborate::validate_pending_cont_assigns(&elab)?;
     elab_phase("inline instantiations", &mut phase_t);
     // §26.3: a bare `$unit` enum member that a package also declares reads
     // the `$unit` value at run time, not the last package registered.

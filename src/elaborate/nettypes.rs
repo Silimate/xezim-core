@@ -813,6 +813,29 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
     // or type parameter takes from an outer nettype is not a nettype net.
     let hidden =
         |name: &str, tn: &str| elab.shadowed_nettypes.contains(tn) && !elab.nets.contains(name);
+    // §6.6.7(d), §6.7.2: a net whose NETTYPE is a fixed-size unpacked array
+    // (`typedef real TR[5]; nettype TR wTR; wTR w;`) is ONE net of array
+    // type — its drivers are whole arrays and the resolution function folds
+    // them once, returning the whole array. That is the opposite shape from
+    // an unpacked array OF nets (`N a[2]`, scalar nettype `N`), whose
+    // elements resolve independently. The two are told apart by where the
+    // dimensions came from: for the whole-array net every declared
+    // dimension is the nettype's own (published in `typedef_unpacked_dims`
+    // under the nettype name); an array of nets has declarator dimensions
+    // beyond (or instead of) the nettype's.
+    let whole_array_net = |elab: &ElaboratedModule, name: &str| -> bool {
+        let Some(tn) = declared_type_name(elab, name) else {
+            return false;
+        };
+        let Some(tdims) = elab.typedef_unpacked_dims.get(&tn) else {
+            return false;
+        };
+        !tdims.is_empty()
+            && elab
+                .unpacked_decl_dims
+                .get(name)
+                .is_some_and(|d| d.len() == tdims.len())
+    };
     // net name -> resolver, for every signal whose declared type is a nettype.
     let mut net_resolver: HashMap<String, String> = HashMap::default();
     for (name, sig) in &elab.signals {
@@ -889,6 +912,10 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
     let mut elem_resolvers: Vec<(String, String)> = Vec::new();
     for (base, resolver) in &net_resolver {
         if resolver.is_empty() {
+            continue;
+        }
+        // §6.7.2: the elements of a whole-array net are not separate nets.
+        if whole_array_net(elab, base) {
             continue;
         }
         if hetero_interconnect_bases.contains(base) && elab.interconnect_nets.contains(base) {
@@ -1004,11 +1031,11 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                 // delay stages are all per element.
                 let is_resolved_array = net.as_deref().is_some_and(|n| {
                     elab.arrays.contains_key(n)
+                        && !whole_array_net(elab, n)
                         && net_resolver.get(n).is_some_and(|r| !r.is_empty())
                 });
                 if is_resolved_array
-                    && ca.delay_fall().is_none()
-                    && ca.delay_off().is_none()
+                    && has_one_delay_value(&ca)
                     && let Some(parts) = element_array_assign_parts(&ca, elab)
                     && parts.iter().all(|part| {
                         driver_net(elab, &part.lhs_expr(), ca.origin().map_or("", |(_, scope)| scope.as_ref()))
@@ -1254,9 +1281,9 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
         // Split whole-array drivers (including delayed ones) into per-element
         // parts so they enter per-element resolution and `<elem>$drv<k>` staging.
         let whole_parts: Option<Vec<ContinuousAssignment>> = if elab.arrays.contains_key(&lhs_name)
+            && !whole_array_net(elab, &lhs_name)
             && net_resolver.get(&lhs_name).is_some_and(|r| !r.is_empty())
-            && ca.delay_fall().is_none()
-            && ca.delay_off().is_none()
+            && has_one_delay_value(&ca)
             && !matches!(ca.lhs_expr().kind, ExprKind::Index { .. })
         {
             element_array_assign_parts(&ca, elab)
@@ -1403,7 +1430,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
         if dsu_rep[root_id as usize] == idx as u32
             && !net_resolver[name].is_empty()
             && !comp_drivers.contains_key(name)
-            && !is_unpacked_array_name(elab, name)
+            && (!is_unpacked_array_name(elab, name) || whole_array_net(elab, name))
             && !clock_driven.contains(&root_id)
         {
             comp_order.push(name.clone());
@@ -2124,6 +2151,15 @@ pub(super) fn unmarked_driver(rhs: &Expression) -> Option<&Expression> {
     }
 }
 
+/// §10.3.3: a driver of a user-defined nettype carries at most one delay
+/// value. An explicit zero delay (`#0`) elaborates as a zero rise and a zero
+/// fall delay and is still that one value. The resolver path keeps only the
+/// rise delay, so it resolves the elements of such a driver undelayed, as it
+/// does a scalar net's.
+fn has_one_delay_value(ca: &ContinuousAssignment) -> bool {
+    ca.delay_off().is_none() && ca.delay_fall().is_none_or(|f| f == 0 && ca.delay() == 0)
+}
+
 pub(super) fn is_strength_marker(name: &str) -> bool {
     matches!(name, "$__drive" | "$__weak" | "$__pull" | "$__supply")
 }
@@ -2159,9 +2195,11 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
         };
         let concat = is_concat_lvalue(&f.lhs);
         // An output port connected to a concatenation is an implied
-        // continuous assignment (§23.3.3.2) without a source statement.
+        // continuous assignment (§23.3.3.2) without a source statement. An
+        // explicit zero delay (§4.9.1) stages like no delay; any other delay
+        // keeps the assignment as it is.
         if (ca.origin().is_none() && !concat)
-            || cont_assign_has_own_delay(ca)
+            || !cont_assign_delays_are_zero(ca)
             || !rhs_needs_vpi_stage(&f.rhs, concat)
         {
             return nets;
@@ -2277,8 +2315,14 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
         let value = unmarked_driver(&rhs)
             .expect("a staged driver has a value")
             .clone();
-        elab.continuous_assigns
-            .push(ContinuousAssignment::with_same_metadata(target, value, &ca));
+        // §4.9.1: the stage takes the value at once. An explicit zero delay
+        // stays on the assignment from the stage to the net, so the net
+        // still updates late.
+        let mut to_stage = ContinuousAssignment::with_same_metadata(target, value, &ca);
+        to_stage.set_delay_fall(None);
+        to_stage.set_delay_off(None);
+        to_stage.set_gate_delay_fall(None);
+        elab.continuous_assigns.push(to_stage);
         for (net, stage) in nets.iter().zip(&stages) {
             // Keep strength on the contribution consumed by the resolver.
             let mut contribution = rhs.clone();
@@ -2302,11 +2346,13 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
 
 /// A stage net that elaboration synthesized to carry delays — a delayed
 /// net's driver side `<net>$netdrv` or per-bit stage `<net>$netbit<i>`
-/// (`apply_net_delays`), a delayed driver's own net `<net>$drv<k>`
-/// (`resolve_multi_driver_nets`), a decaying trireg's `<net>$chargedrv` and
-/// `<net>$decay<i>` — or a predicate of a conditional of arrays, to read it
-/// once (`<array>$arraysel<i>`, `lower_array_conditionals`). Not a design
-/// object: dumps and scope listings leave it out.
+/// (`apply_net_delays`, §28.16), a delayed driver's own net `<net>$drv<k>`
+/// (§10.3.3) and a zero-delay tristate driver's control `<net>$drv<k>c`
+/// (§28.4, §28.7; `resolve_multi_driver_nets`), a decaying trireg's
+/// `<net>$chargedrv` and `<net>$decay<i>` (§6.6.4) — or a predicate of a
+/// conditional of arrays, to read it once (`<array>$arraysel<i>`,
+/// `lower_array_conditionals`). Not a design object: dumps and scope
+/// listings leave it out.
 pub fn is_delay_stage_net(name: &str) -> bool {
     let leaf = name.rsplit('.').next().unwrap_or(name);
     let Some(at) = leaf.rfind('$') else {
@@ -2322,6 +2368,10 @@ pub fn is_delay_stage_net(name: &str) -> bool {
         || numbered("decay")
         || numbered("netbit")
         || numbered("drv")
+        || tail
+            .strip_suffix('c')
+            .and_then(|t| t.strip_prefix("drv"))
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
         || numbered("vpidrv")
         || numbered("arraysel")
         || numbered("structdelay")

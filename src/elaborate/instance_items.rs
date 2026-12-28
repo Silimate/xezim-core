@@ -451,6 +451,12 @@ pub(super) fn inline_instantiation_items(
                                         parent_local_names,
                                         interface_map,
                                     );
+                                    scope_actual_named_casts(
+                                        &mut rewritten_e,
+                                        prefix,
+                                        &parent_scope_types,
+                                        &elab.typedef_types,
+                                    );
                                     resolve_upward_module_name(
                                         &mut rewritten_e,
                                         parent_local_names,
@@ -652,6 +658,12 @@ pub(super) fn inline_instantiation_items(
                                         parent_port_map,
                                         parent_local_names,
                                         interface_map,
+                                    );
+                                    scope_actual_named_casts(
+                                        &mut rewritten_e,
+                                        prefix,
+                                        &parent_scope_types,
+                                        &elab.typedef_types,
                                     );
                                     // See the named-connection site above.
                                     let if_derived = path_head_name(e)
@@ -7213,6 +7225,9 @@ pub(super) fn inline_instantiation_items(
                 // The actuals themselves are read from the finished table
                 // below (`InputPortActual`), not copied out of it here.
                 let mut input_actuals: Vec<(String, usize, bool)> = Vec::new();
+                // The bounds of the input ports connected to a concatenation,
+                // taken before port elision drops their nets.
+                let mut concat_bounds: Vec<(String, (i64, i64))> = Vec::new();
                 for pname in rewrite_port_map.keys() {
                     if matches!(
                         prepared_sub.port_directions.get(pname.as_str()),
@@ -7229,6 +7244,16 @@ pub(super) fn inline_instantiation_items(
                                 .get(&formal)
                                 .is_some_and(|s| !s.is_real && !s.value.has_xz());
                         let name_start = formal.len() - pname.len();
+                        // §6.3.1: a 2-state port reads x and z as 0, which
+                        // the net behind it does not.
+                        if !two_state
+                            && rewrite_port_map.get(pname.as_str()).is_some_and(|e| {
+                                matches!(e.kind, ExprKind::Concatenation(_) | ExprKind::Paren(_))
+                            })
+                            && let Some(bounds) = expr_rewrite::single_bit_bounds(&formal, elab)
+                        {
+                            concat_bounds.push((pname.to_string(), bounds));
+                        }
                         input_actuals.push((formal, name_start, two_state));
                     }
                 }
@@ -7467,6 +7492,21 @@ pub(super) fn inline_instantiation_items(
                     }
                     rewrite_port_map.extend(concat_bits);
                 }
+                // A constant select of an input port connected to a concatenation
+                // reads the net behind it.
+                let concat_parts: Vec<_> = concat_bounds
+                    .iter()
+                    .filter_map(|(name, bounds)| {
+                        let parts = expr_rewrite::input_concat_parts(
+                            rewrite_port_map.get(name)?,
+                            *bounds,
+                            local_params,
+                            elab,
+                        )?;
+                        Some((expr_rewrite::port_parts_key(name), parts))
+                    })
+                    .collect();
+                rewrite_port_map.extend(concat_parts);
                 let rewrite_port_map = Rc::new(rewrite_port_map);
                 for (formal, name_start, two_state) in input_actuals {
                     let actual = match displaced_actuals.remove(&formal[name_start..]) {
@@ -7746,6 +7786,19 @@ pub(super) fn inline_instantiation_items(
                         _ => None,
                     })
                     .collect();
+                // §18.3/§23.9: each class's lexical enclosing-scope names
+                // in the source definition (generate chain, genvar, checker
+                // formals), recovered before flattening lost them. Only
+                // computed when a class actually carries a constraint.
+                let class_scopes = if body_classes.iter().any(|c| {
+                    c.items
+                        .iter()
+                        .any(|it| matches!(it, ClassItem::Constraint(_)))
+                }) {
+                    class_constraint_scopes(&sub_mod)
+                } else {
+                    HashMap::default()
+                };
                 let extern_bodies = ExternBodies::of(&prepared_sub.effective_items);
                 for (sub_item_at, (sub_item, body_src)) in prepared_sub
                     .effective_items
@@ -8012,13 +8065,24 @@ pub(super) fn inline_instantiation_items(
                         }
                     }
                     if let ModuleItem::ClassDeclaration(cd) = sub_item {
+                        // §18.3/§23.9: the class's enclosing scope is its
+                        // lexical chain in the instantiated definition —
+                        // never a sibling instance's, a sibling generate
+                        // block's, or the parent module's declarations,
+                        // whatever order instances were inlined in.
+                        let fallback;
+                        let enclosing = match class_scopes.get(&(cd.span.start, cd.span.end)) {
+                            Some(names) => names,
+                            None => {
+                                fallback = enclosing_constraint_names(&sub_mod);
+                                &fallback
+                            }
+                        };
                         validate_class_constraints_in_body(
                             cd,
                             Some(definitions),
                             &body_classes,
-                            Some(&elab.enum_members),
-                            Some(&elab),
-                            Some(&inst_prefix),
+                            enclosing,
                         )?;
                         // §8.3, §23.9: a class of a generate block reads the
                         // block's data by its key, this instance's (`u.a.k`).
@@ -8289,29 +8353,17 @@ pub(super) fn inline_instantiation_items(
                         }
                     }
                     if let ModuleItem::SpecifyBlock(sb) = sub_item {
-                        // Delays evaluate in the INSTANCE's parameter scope:
-                        // a specparam-valued delay (`(a => y) = tpd;`) read
-                        // the flat map, missed its bare name and became 0.
-                        let delay_vals: Vec<Vec<u64>> = sb
-                            .paths
-                            .iter()
-                            .map(|p| {
-                                p.delays
-                                    .iter()
-                                    .chain(&p.pulse_limits)
-                                    .map(|d| eval_const_expr(d, &sub_merged_params))
-                                    .collect()
-                            })
-                            .collect();
-                        elaborate_module_paths(elab, &sb.paths, &delay_vals, &|e| {
-                            rewrite_expr(
-                                e,
-                                &inst_prefix,
-                                &rewrite_port_map,
-                                &prepared_sub.local_names,
-                                &sub_interface_map,
-                            )
-                        });
+                        if let BodySource::Specify(source) = body_src {
+                            let values = source.values(sb, &sub_merged_params);
+                            elaborate_specify(
+                                elab,
+                                sb,
+                                source,
+                                values,
+                                Some(&pend_ctx),
+                                sub_mod_name,
+                            );
+                        }
                         // §15.6 delayed nets: drive `delayed_net = source` as a
                         // zero-delay continuous assign in the instance scope so
                         // the cell's functional clock/data path (which reads
@@ -8334,55 +8386,6 @@ pub(super) fn inline_instantiation_items(
                             );
                             elab.continuous_assigns
                                 .push(ContinuousAssignment::plain(lhs, rhs));
-                        }
-                        if !sb.timing_checks.is_empty() {
-                            let scope = inst_prefix.strip_suffix('.').unwrap_or(&inst_prefix);
-                            let timing_consts: Vec<Vec<Option<i64>>> = sb
-                                .timing_checks
-                                .iter()
-                                .map(|tc| {
-                                    let limits = timing_check_limit_args(&tc.name);
-                                    let flags = timing_check_flag_args(&tc.name);
-                                    tc.args
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, a)| {
-                                            let a = a.as_ref()?;
-                                            if !limits.contains(&i) && !flags.contains(&i) {
-                                                return None;
-                                            }
-                                            let v = eval_const_expr_val(
-                                                &a.expr,
-                                                &sub_merged_params,
-                                            );
-                                            if v.is_real {
-                                                let f = v.to_f64();
-                                                f.is_finite().then(|| f.round() as i64)
-                                            } else if v.has_xz() {
-                                                None
-                                            } else {
-                                                v.to_i64()
-                                            }
-                                        })
-                                        .collect()
-                                })
-                                .collect();
-                            elaborate_timing_checks(
-                                elab,
-                                &sb.timing_checks,
-                                scope,
-                                sub_mod_name,
-                                &timing_consts,
-                                &|e| {
-                                    rewrite_expr(
-                                        e,
-                                        &inst_prefix,
-                                        &rewrite_port_map,
-                                        &prepared_sub.local_names,
-                                        &sub_interface_map,
-                                    )
-                                },
-                            );
                         }
                     }
                     if let ModuleItem::AliasDecl(terms) = sub_item
@@ -8444,6 +8447,27 @@ pub(super) fn inline_instantiation_items(
                                 elab.pending_initial.push(pending);
                             }
                         }
+                    }
+                    // §20.11: an elaboration task of the instance, or of one
+                    // of its generate blocks the expansion selected, in the
+                    // instance's scope (`u.L[1].c`), its arguments read there.
+                    if let ModuleItem::ElabSystemTask(t) = sub_item {
+                        let mut scope = pend_ctx.prefix.trim_end_matches('.').to_string();
+                        if !t.gen_scope.is_empty() {
+                            if !scope.is_empty() {
+                                scope.push('.');
+                            }
+                            scope.push_str(&t.gen_scope);
+                        }
+                        record_elab_system_task(elab, t, scope, |a| {
+                            rewrite_expr(
+                                a,
+                                &pend_ctx.prefix,
+                                &pend_ctx.port_map,
+                                &pend_ctx.local_names,
+                                &pend_ctx.interface_map,
+                            )
+                        });
                     }
                     if let ModuleItem::FinalConstruct(fc) = sub_item {
                         validate_final_procedure(&fc.stmt)?;

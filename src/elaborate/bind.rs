@@ -143,6 +143,7 @@ impl DesignNames {
 
     pub(crate) fn register_package(&mut self, p: &crate::ast::module::PackageDeclaration) {
         self.definitions.insert(p.name.name.clone());
+        let _scope = super::ParamPackage::enter(&p.name.name);
         let mut names = HashSet::default();
         let params = param_scope(
             p.items.iter().filter_map(|it| match it {
@@ -303,6 +304,17 @@ impl DesignNames {
                         .iter()
                         .any(|f| f != package && self.package_declares_at(f, name, depth + 1))
             })
+        })
+    }
+
+    pub(super) fn package_local(&self, owner: &str, name: &str) -> Option<bool> {
+        Some(self.packages.get(owner)?.contains(name) || self.unit_declares(name))
+    }
+
+    pub(super) fn imports_name(&self, import: &ImportDeclaration, name: &str) -> bool {
+        import.items.iter().any(|item| {
+            item.item.as_ref().is_none_or(|member| member.name == name)
+                && self.package_declares(&item.package.name, name)
         })
     }
 
@@ -1421,6 +1433,10 @@ impl<'a> Binder<'a> {
             ModuleItem::AliasDecl(a) => self.with_pos("alias", |b| {
                 a.iter_mut().for_each(|e| b.expr(e));
             }),
+            // §20.11: an elaboration task's arguments are expressions of its scope.
+            ModuleItem::ElabSystemTask(t) => self.with_pos("elaboration task", |b| {
+                t.args.iter_mut().for_each(|e| b.expr(e));
+            }),
             // Other definitions with their own trees: §23.4, §17.2. Their
             // lexically enclosing names are found upward (§23.8.1).
             ModuleItem::NestedModule(m) => {
@@ -2089,6 +2105,22 @@ impl<'a> Binder<'a> {
                 self.hide_enums(&t.data_type);
                 return;
             }
+            // §26.3: a block import makes its names visible from here to the
+            // block's end; the name tables find the package item.
+            StatementKind::Import(i) => {
+                for it in &i.items {
+                    match &it.item {
+                        Some(n) => self.hide(&n.name, Hide::Import),
+                        None => {
+                            if let Some(names) = self.names.packages.get(&it.package.name) {
+                                self.hidden
+                                    .extend(names.iter().map(|n| (n.clone(), Hide::Import, None, None)));
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             StatementKind::Coverpoint { expr, .. } => self.with_pos("covergroup", |b| b.expr(expr)),
             StatementKind::Cross { items, .. } => {
                 self.with_pos("covergroup", |b| items.iter_mut().for_each(|e| b.expr(e)))
@@ -2096,7 +2128,11 @@ impl<'a> Binder<'a> {
             StatementKind::WaitOrder {
                 events, pass, fail, ..
             } => {
-                self.with_pos("wait-order", |b| events.iter().for_each(|e| _ = b.ident(e)));
+                self.with_pos("wait-order", |b| {
+                    for e in events.iter() {
+                        b.expr(&mut crate::ast::stmt::wait_order_event(e));
+                    }
+                });
                 if let Some(s) = pass {
                     self.stmt(s);
                 }
