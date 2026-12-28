@@ -1290,7 +1290,23 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
                         for d in declarators {
                             // An unresolved initializer cannot prove that a
                             // select is constant, even when an outer name is.
-                            let v = d.init.as_ref().and_then(|e| const_value(e, &inner, elab));
+                            let init = d.init.as_ref();
+                            let v = init.and_then(|e| const_value(e, &inner, elab));
+                            // silimate: unless it names no variable: then the
+                            // parameter is constant, only not folded here
+                            // (`int'(R)` of a real `R`), and any value will do
+                            let v = v.or_else(|| {
+                                let mut variable = false;
+                                for_each_sub_expr(init?, &mut |x| {
+                                    if let ExprKind::Ident(h) = &x.kind {
+                                        let n = &h.path[0].name.name;
+                                        variable |= h.path.len() == 1
+                                            && !inner.contains_key(n)
+                                            && elab.signals.contains_key(n);
+                                    }
+                                });
+                                (!variable).then_some(1)
+                            });
                             if let Some(v) = v {
                                 let mut value = Value::from_u64(v as u64, 64);
                                 value.is_signed = true;
