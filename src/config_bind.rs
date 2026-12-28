@@ -55,7 +55,10 @@ pub(crate) fn apply(
         }
         return Ok(None);
     };
-    for c in configs.values() {
+    // silimate: in name order, so the first error is the same in every run
+    let mut all: Vec<_> = configs.values().collect();
+    all.sort_by_key(|c| &c.name.name);
+    for c in all {
         check(c)?;
     }
     let mut binder = Binder::new(descs, &configs);

@@ -14,6 +14,7 @@ mod class_constraint_scope_names_871;
 mod class_param_unpacked_range_dims;
 mod class_ref_signature;
 mod class_typedef_assoc_key;
+mod config_error_order;
 mod const_fn_package_body_calls;
 mod const_fn_same_name_modules;
 mod const_function_block_local_shadow;

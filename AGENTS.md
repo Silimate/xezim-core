@@ -94,8 +94,9 @@ src/sdf/                  SDF parser + annotator (IEEE 1497-2001): IOPATH/INTERC
 src/vhdl/                 VHDL (IEEE 1076-2008; 1076-2019 with --std=19, in development)
                           (foreign.rs: SV instances of VHDL entities, found and rewritten):
                           cst/ parses through rust_hdl's vhdl_lang parser, vendored and
-                          patched in vhdl-lang/ (README.md lists the patches; cst/ is its
-                          only user) and converts to the own AST; sema/ analyses to a typed
+                          patched in vhdl-lang/ (README.md lists the patches;
+                          sv-parse calls it directly), and converts to the own AST;
+                          sema/ analyses to a typed
                           HIR (config.rs: component binding and configurations; ceval.rs:
                           static evaluation, function bodies interpreted; mixed.rs: SV
                           parameters and modules for mixed designs; generics.rs:
