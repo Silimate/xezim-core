@@ -74,15 +74,28 @@ fn const_fn_array_pattern_actual<P: ParamLookup>(
         if items.len() > dim.len() + usize::from(default.is_some()) {
             return None;
         }
-        // silimate: this fill places items by order; leave a pattern with
-        // index or type keys to the general evaluation (§10.9.1)
-        if items.iter().any(|it| {
-            !matches!(it, AssignmentPatternItem::Ordered(_) | AssignmentPatternItem::Default(_))
-        }) {
-            return None;
+        // silimate: an element given by its index goes there (§10.9.1)
+        let ends = (*dim.first()?, *dim.last()?);
+        let mut keyed = HashMap::default();
+        for it in items {
+            let (index, v) = match it {
+                AssignmentPatternItem::Keyed(k, v) => {
+                    (const_eval_pattern_index_env(k, Some(env), ends)?, v)
+                }
+                // `'{K: v}`, with a constant K, parses as a member name
+                AssignmentPatternItem::Named(k, v) => {
+                    (const_eval_i64_with_params_env(&make_ident_expr(&k.name), Some(env))?, v)
+                }
+                AssignmentPatternItem::Typed(..) => return None,
+                _ => continue,
+            };
+            if index < ends.0.min(ends.1) || index > ends.0.max(ends.1) {
+                return None;
+            }
+            keyed.insert(index, v);
         }
-        for _ in dim {
-            match ordered.next() {
+        for index in dim {
+            match keyed.get(index).copied().or_else(|| ordered.next()) {
                 Some(item) => leaves(item, rest, elem, env, out)?,
                 None => {
                     let item = default?;

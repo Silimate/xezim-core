@@ -32,9 +32,16 @@ module top; c #(.S("hello"), .A('{1, 2, 3})) u(); endmodule"#;
 fn a_pattern_with_index_keys_keeps_its_elements() {
     let design = xezim_core::parse_and_elaborate_multi(
         &["module top;
-  function automatic int pick(int a[2], int i); return a[i]; endfunction
-  localparam int A = pick('{0: 7, default: 1}, 0), B = pick('{0: 7, default: 1}, 1);
-  localparam int C = pick('{1: 5, 0: 3}, 0), D = pick('{default: 9}, 1);
+  localparam int K = 1;
+  function automatic int up(int a[3], int i); return a[i]; endfunction
+  function automatic int down(int a[2:0], int i); return a[i]; endfunction
+  function automatic int grid(int a[2][2], int i, int j); return a[i][j]; endfunction
+  localparam int A = up('{0: 7, default: 1}, 0), B = up('{0: 7, default: 1}, 2);
+  localparam int C = up('{2: 5, 0: 3, 1: 4}, 2), D = up('{K: 6, default: 2}, 1);
+  localparam int E = down('{0: 7, default: 1}, 0), F = down('{0: 7, default: 1}, 2);
+  localparam int G = grid('{1: '{0: 8, default: 9}, default: 4}, 1, 0);
+  localparam int H = grid('{1: '{0: 8, default: 9}, default: 4}, 0, 1);
+  localparam int I = up('{default: 9}, 1), J = up('{4, 5, 6}, 1);
 endmodule"
             .to_string()],
         Some("top"),
@@ -44,7 +51,10 @@ endmodule"
     )
     .expect("elaborate")
     .1;
-    for (name, want) in [("A", 7), ("B", 1), ("C", 3), ("D", 9)] {
+    for (name, want) in [
+        ("A", 7), ("B", 1), ("C", 5), ("D", 6), ("E", 7),
+        ("F", 1), ("G", 8), ("H", 4), ("I", 9), ("J", 5),
+    ] {
         assert_eq!(design.parameters[name].to_u64(), Some(want), "{name}");
     }
 }
