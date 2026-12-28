@@ -74,6 +74,13 @@ fn const_fn_array_pattern_actual<P: ParamLookup>(
         if items.len() > dim.len() + usize::from(default.is_some()) {
             return None;
         }
+        // silimate: this fill places items by order; leave a pattern with
+        // index or type keys to the general evaluation (§10.9.1)
+        if items.iter().any(|it| {
+            !matches!(it, AssignmentPatternItem::Ordered(_) | AssignmentPatternItem::Default(_))
+        }) {
+            return None;
+        }
         for _ in dim {
             match ordered.next() {
                 Some(item) => leaves(item, rest, elem, env, out)?,

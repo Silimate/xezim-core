@@ -21,7 +21,9 @@ impl<'a> Parser<'a> {
         // §33.4.1.1: one design statement, before every rule.
         let mut design = Vec::new();
         if self.eat(TokenKind::KwDesign).is_some() {
-            while !self.at(TokenKind::Semicolon) && !self.at(TokenKind::Eof) {
+            // silimate: only a name starts a cell; another token (a missing `;`)
+            // was reported forever (§33.4.1.1)
+            while self.at(TokenKind::Identifier) || self.at(TokenKind::EscapedIdentifier) {
                 design.push(self.parse_cell_ref());
             }
             self.expect(TokenKind::Semicolon);

@@ -64,3 +64,18 @@ fn not_and_nexttime_end_before_it() {
         assert_eq!(shape(written), shape(grouped), "{written}");
     }
 }
+
+// silimate: §16.9.6, Table 16-3
+#[test]
+fn intersect_binds_before_not_nexttime_and_and() {
+    for (written, grouped) in [
+        ("not a intersect b", "not (a intersect b)"),
+        ("nexttime a intersect b", "nexttime (a intersect b)"),
+        ("a and b intersect c", "a and (b intersect c)"),
+        ("a intersect b and c", "(a intersect b) and c"),
+        ("a intersect b ##1 c", "a intersect (b ##1 c)"),
+    ] {
+        assert_eq!(shape(written), shape(grouped), "{written}");
+    }
+}
+// /silimate

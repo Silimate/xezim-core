@@ -1295,6 +1295,7 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
                             // silimate: unless it names no variable: then the
                             // parameter is constant, only not folded here
                             // (`int'(R)` of a real `R`), and any value will do
+                            // (§6.20.1, §11.5.1)
                             let v = v.or_else(|| {
                                 let mut variable = false;
                                 for_each_sub_expr(init?, &mut |x| {

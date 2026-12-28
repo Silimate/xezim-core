@@ -27,6 +27,29 @@ module top; c #(.S("hello"), .A('{1, 2, 3})) u(); endmodule"#;
     design.parameters[name].clone()
 }
 
+// silimate: §10.9.1, §13.4.3
+#[test]
+fn a_pattern_with_index_keys_keeps_its_elements() {
+    let design = xezim_core::parse_and_elaborate_multi(
+        &["module top;
+  function automatic int pick(int a[2], int i); return a[i]; endfunction
+  localparam int A = pick('{0: 7, default: 1}, 0), B = pick('{0: 7, default: 1}, 1);
+  localparam int C = pick('{1: 5, 0: 3}, 0), D = pick('{default: 9}, 1);
+endmodule"
+            .to_string()],
+        Some("top"),
+        &[],
+        &["keys.sv".to_string()],
+        &[],
+    )
+    .expect("elaborate")
+    .1;
+    for (name, want) in [("A", 7), ("B", 1), ("C", 3), ("D", 9)] {
+        assert_eq!(design.parameters[name].to_u64(), Some(want), "{name}");
+    }
+}
+// /silimate
+
 #[test]
 fn methods_of_parameters_fold() {
     for (name, want) in [("u.L", 3), ("u.M", 5), ("u.T", 6), ("u.U", 15)] {
