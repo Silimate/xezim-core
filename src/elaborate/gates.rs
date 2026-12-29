@@ -612,18 +612,17 @@ fn expand_gate_array(gi: &GateInstantiation, elab: &ElaboratedModule) -> GateIns
         input: false,
     };
     let mut expanded = gi.clone();
-    expanded.instances = ai_expand_gate_instances(&gi.instances, cx);
+    expanded.instances = ai_expand_gate_array(gi, cx);
     expanded
 }
 
 pub(super) fn gate_inst_to_assigns(gi: &GateInstantiation, elab: &mut ElaboratedModule) {
+    let expanded = expand_gate_array(gi, elab);
+    let gi = &expanded;
     // §28.8 bidirectional switches: record, don't lower to an assign.
-    // silimate: before the expansion, whose bit selects the switch pass drops
     if record_tran_switches(gi, elab, elab.default_net_type, |e| e.clone()) {
         return;
     }
-    let expanded = expand_gate_array(gi, elab);
-    let gi = &expanded;
     // Gate delay (`buf #(4)`) — pre-scaled to ticks by the module-delay
     // rewrite; carried onto the lowered cont-assign, whose delayed-update
     // path models the §28.9 single-delay INERTIAL behavior (a pulse

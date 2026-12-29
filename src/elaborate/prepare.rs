@@ -520,11 +520,8 @@ pub(super) fn ai_expand_instance_arrays(
     };
     for item in items.iter_mut() {
         if let ModuleItem::GateInstantiation(gi) = item {
-            // silimate: the switch pass drops the bit selects of an expanded `tran` array
-            if !is_tran_switch(&gi.gate_type)
-                && gi.instances.iter().any(|g| !g.dimensions.is_empty())
-            {
-                gi.instances = ai_expand_gate_instances(&gi.instances, cx);
+            if gi.instances.iter().any(|g| !g.dimensions.is_empty()) {
+                gi.instances = ai_expand_gate_array(gi, cx);
             }
             continue;
         }
