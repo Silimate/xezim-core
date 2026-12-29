@@ -118,6 +118,7 @@ mod semantic_checks;
 mod spans;
 mod specify;
 mod stmt_rewrite;
+mod string_args;
 mod streaming_serde;
 mod type_param_subst;
 mod type_props;
@@ -3012,6 +3013,13 @@ pub struct ElaboratedModule {
     /// checker elaborators; not serialized.
     #[serde(skip)]
     pub(crate) constraint_scope_stack: Vec<HashSet<String>>,
+    /// §27.6: the generate-block scopes enclosing the item slice being
+    /// elaborated, outermost first (`g`, `h[1]`), so a declaration the
+    /// elaborator itself registers for a block — a loop iteration's
+    /// implicit localparam (§27.4) — takes the block's full flat key.
+    /// Pushed/popped by the generate elaborators; not serialized.
+    #[serde(skip)]
+    pub(crate) gen_scope_stack: Vec<String>,
     /// Static/package-scope variable initializers. Scheduled at time 0 ahead of
     /// any `initial` block (and the lazy-prefix `pending_initial`), so package
     /// globals (e.g. riscv-dv's `supported_isa[$] = {...}`) are populated before
@@ -3075,6 +3083,9 @@ pub struct ElaboratedModule {
     /// arrays are excluded (handled by the `bool` flag above).
     #[serde(default)]
     pub assoc_index_widths: HashMap<String, (u32, bool)>,
+    /// Integral keys that discard X/Z during assignment conversion (§7.8.4).
+    #[serde(default)]
+    pub assoc_two_state_keys: HashSet<String>,
     /// Wildcard `[*]` associative arrays (§7.8.1).
     #[serde(default)]
     pub wildcard_assoc_arrays: HashSet<String>,
@@ -3936,6 +3947,7 @@ impl ElaboratedModule {
             default_automatic: false,
             constraint_scope_names: HashSet::default(),
             constraint_scope_stack: Vec::new(),
+            gen_scope_stack: Vec::new(),
             static_init_blocks: Vec::new(),
             late_static_init_blocks: Vec::new(),
             program_initial_blocks: Vec::new(),
@@ -3949,6 +3961,7 @@ impl ElaboratedModule {
             associative_arrays: HashMap::default(),
             assoc_elem_widths: HashMap::default(),
             assoc_index_widths: HashMap::default(),
+            assoc_two_state_keys: HashSet::default(),
             wildcard_assoc_arrays: HashSet::default(),
             assoc_key_struct_types: HashMap::default(),
             classes: HashMap::default(),
