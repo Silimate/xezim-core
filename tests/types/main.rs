@@ -1,6 +1,7 @@
 //! Integration tests linked together to share one test executable.
 
 mod array_parameter_patterns;
+mod bits_of_member_in_constant_contexts;
 mod block_local_param_dims;
 mod body_struct_localparam;
 mod coll_shapes_typedef_rows;
