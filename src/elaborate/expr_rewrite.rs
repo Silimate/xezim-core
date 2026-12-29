@@ -1206,6 +1206,7 @@ pub(super) fn rewrite_expr_impl<'a>(
                 type_args_text: module_class_scope::spec_args_text(
                     type_args_text,
                     prefix,
+                    port_map,
                     local_names,
                 ),
             }))
@@ -1973,6 +1974,10 @@ pub(super) fn rewrite_constraint_item(
         ),
         ConstraintItem::Unique { exprs, span } => ConstraintItem::Unique {
             exprs: exprs.iter().map(rx).collect(),
+            span: *span,
+        },
+        ConstraintItem::DisableSoft { expr, span } => ConstraintItem::DisableSoft {
+            expr: rx(expr),
             span: *span,
         },
     }
