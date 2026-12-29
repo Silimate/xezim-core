@@ -1545,6 +1545,22 @@ fn covergroup_iff_guard_all_bin_kinds() {
     assert_eq!(ast.matches("iff_guard: Some").count(), 7, "{ast}");
 }
 
+/// silimate: §19.5.1.2, §7.12: an array method and its `with` clause are the
+/// set of a bin; a filter on another set stays an error.
+#[test]
+fn covergroup_bin_set_from_an_array_method() {
+    let source = |set: &str| {
+        format!("module top; int q[$], v; covergroup cg; cp: coverpoint v {{ bins b[] = {set}; }} endgroup endmodule")
+    };
+    for set in ["q.find() with (item > 1)", "q.unique with (item % 2)", "cp with (item > 1)"] {
+        let result = parse(&source(set));
+        assert!(result.errors.is_empty(), "{set}: {:?}", result.errors);
+    }
+    for set in ["q with (item > 1)", "q.size() with (item > 1)"] {
+        assert!(!parse(&source(set)).errors.is_empty(), "{set}");
+    }
+}
+
 /// §19.5: a guard built from the loosest expression operators lands in
 /// the guard whole — `->` and `<->` (Table 11-2), `||`, and an `inside`
 /// set before the bins body — and the coverpoint expression survives.

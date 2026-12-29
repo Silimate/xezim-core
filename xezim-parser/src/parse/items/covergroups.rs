@@ -1,5 +1,28 @@
 use super::*;
 
+/// silimate: §7.12.1, §7.12.5: an array method that returns a queue, with its
+/// `with` clause.
+fn is_array_method_with(e: &crate::ast::expr::Expression) -> bool {
+    use crate::ast::expr::ExprKind;
+    let ExprKind::WithClause { expr, .. } = &e.kind else {
+        return false;
+    };
+    let method = match &expr.kind {
+        ExprKind::Call(call) => &call.func,
+        _ => expr,
+    };
+    let name = match &method.kind {
+        ExprKind::Ident(h) if h.path.len() > 1 => &h.path[h.path.len() - 1].name.name,
+        ExprKind::MemberAccess(m) => &m.member.name,
+        _ => return false,
+    };
+    matches!(
+        name.as_str(),
+        "find" | "find_index" | "find_first" | "find_first_index" | "find_last"
+            | "find_last_index" | "min" | "max" | "unique" | "unique_index" | "map"
+    )
+}
+
 impl<'a> Parser<'a> {
     /// The LRM guard syntax is `iff ( expression )` (§19.5, §19.6); the
     /// unparenthesized spelling real code uses is accepted for
@@ -618,6 +641,9 @@ impl<'a> Parser<'a> {
                                     set_guard = guard;
                                     if matches!(e.kind, crate::ast::expr::ExprKind::Empty) {
                                         self.skip_bin_body_to_semicolon();
+                                    } else if is_array_method_with(&e) {
+                                        // silimate: `q.find() with (..)` is itself the set
+                                        set_expr = Some(e);
                                     } else if let crate::ast::expr::ExprKind::WithClause {
                                         expr,
                                         filter,

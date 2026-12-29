@@ -590,9 +590,11 @@ fn expand_gate_array(gi: &GateInstantiation, elab: &ElaboratedModule) -> GateIns
         .map(|(name, &(lo, hi, _))| (name.clone(), vec![(lo, hi)]))
         .collect();
     let mut packed: HashMap<String, (Vec<(i64, i64)>, u32)> = HashMap::default();
+    // silimate: the range of a vector may be in its typedef
+    let types = ai_tls_typedef_types();
     for (name, signal) in &elab.signals {
         if let Some(shape) = decl_shape_of(name)
-            && let Some(dims) = packed_full_dims_of(&shape.data_type, &elab.parameters)
+            && let Some(dims) = ai_packed_full_dims(&shape.data_type, &elab.parameters, &types)
             && !dims.is_empty()
         {
             packed.insert(name.clone(), (dims, signal.width));
@@ -615,12 +617,13 @@ fn expand_gate_array(gi: &GateInstantiation, elab: &ElaboratedModule) -> GateIns
 }
 
 pub(super) fn gate_inst_to_assigns(gi: &GateInstantiation, elab: &mut ElaboratedModule) {
-    let expanded = expand_gate_array(gi, elab);
-    let gi = &expanded;
     // §28.8 bidirectional switches: record, don't lower to an assign.
+    // silimate: before the expansion, whose bit selects the switch pass drops
     if record_tran_switches(gi, elab, elab.default_net_type, |e| e.clone()) {
         return;
     }
+    let expanded = expand_gate_array(gi, elab);
+    let gi = &expanded;
     // Gate delay (`buf #(4)`) — pre-scaled to ticks by the module-delay
     // rewrite; carried onto the lowered cont-assign, whose delayed-update
     // path models the §28.9 single-delay INERTIAL behavior (a pulse
