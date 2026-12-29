@@ -525,7 +525,12 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                     _ => break,
                 }
             }
+            // §20.6.2, §7.2: a member of a declared variable by its declared
+            // type first, see `$bits` in `const_eval_i64_with_params`.
+            let declared =
+                decl_member_bits(inner, Some(params)).and_then(|b| u32::try_from(b).ok());
             let w: u32 = match &inner.kind {
+                _ if declared.is_some() => declared.unwrap_or(0),
                 // §6.16: a character of a `string` parameter is a `byte`.
                 ExprKind::Index { expr: base, .. } if names_string_param(base, params) => 8,
                 // §7.4.5/§20.6.2: an element or slice of a declared variable

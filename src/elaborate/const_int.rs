@@ -1238,7 +1238,13 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                         _ => break,
                     }
                 }
+                // §20.6.2, §7.2: a member of a declared variable, or a select of
+                // one, has the width that its declared type gives it. The field
+                // layouts below are kept by a variable's name alone, so theirs
+                // may be that of another module's variable.
+                let declared = decl_member_bits(inner, params);
                 match &inner.kind {
+                    _ if declared.is_some() => declared,
                     // §6.16: a character of a `string` parameter is a `byte`.
                     ExprKind::Index { expr: base, .. }
                         if params.is_some_and(|p| names_string_param(base, p)) =>
