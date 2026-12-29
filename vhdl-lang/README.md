@@ -21,7 +21,7 @@ files here stay under the MPL-2.0; changes are marked with a comment starting
 - `vhdl_lang/Cargo.toml`: `vhdl_lang_macros` taken from `../vhdl_lang_macros`;
   the benchmark and integration-test targets (not vendored) removed.
 - `vhdl_lang/Cargo.toml`: `enum-map` 2.7.3 instead of 3.1.0, which needs rustc
-  1.95 (xezim-core's MSRV is 1.92); the crate uses only `enum_map!`, `Enum` and
+  1.95 (xezim-core's MSRV was 1.92); the crate uses only `enum_map!`, `Enum` and
   `EnumMap`, which are the same in both.
 - `syntax/type_declaration.rs`: `range implementation_defined` (as the IEEE
   P1076 sources of STD.STANDARD write INTEGER, REAL and TIME) is accepted and
@@ -37,6 +37,9 @@ files here stay under the MPL-2.0; changes are marked with a comment starting
   both as TODOs).
 - `syntax/type_declaration.rs`: `pure function` declarations in protected
   types.
+- `syntax/subprogram.rs`: `parse_subprogram_declaration` is used only by
+  upstream's unit tests, since protected types parse their subprograms through
+  `parse_subprogram`; it may be dead code outside them.
 - `syntax/design_unit.rs`: a token that cannot start a design unit is
   reported and skipped to the next design unit; it used to discard the whole
   file.

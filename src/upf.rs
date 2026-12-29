@@ -14791,7 +14791,8 @@ upf_query_object_properties PD UPF_POWER_STATES
         assert!(report.contains("property is available through the HDL information model"));
     }
 
-    // silimate: the report is the same in every run
+    /// silimate: IEEE 1801 §6.14, §9.1 b): the messages about supply nets come
+    /// in the same order in every run.
     #[test]
     fn supply_net_messages_keep_their_order() {
         let mut upf = "set_design_top top\n".to_string();

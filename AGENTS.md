@@ -205,9 +205,9 @@ Keep that surface stable — `xezim` and `xezim-b` both depend on it.
   current xezim" error instead of deserializing garbage.
 - **Artifacts are zstd-compressed bincode 2** (serde, standard configuration).
   Default level 3 (overridable via `set_zstd_level`). The magic/version check runs before decompression.
-- **Logging routing**: output goes through `log_println`/`log_eprintln`
-  (`src/lib.rs`) so the caller's `-l` fd-level redirect works — it captures
-  DPI/VPI C output too. Bare `println!`/`eprintln!` bypasses `--log`.
+- **Logging routing**: the caller's `-l` redirects the stdout and stderr file
+  descriptors, so it captures `log_println`/`log_eprintln` (`src/lib.rs`), bare
+  `println!`/`eprintln!` and DPI/VPI C output alike.
 - **Wide-value storage**: `Value` keeps ≤64-bit values inline (a `u64` value/mask
   pair, no heap); wider values own packed value/XZ planes in `WidePlanes`.
   `packed_value.rs` retains a separate packed representation; do not assume
