@@ -28,6 +28,7 @@ mod literal_pattern_index;
 mod type_actual_dimensions;
 mod negative_literal_text;
 mod nested_member_select;
+mod package_function_names;
 mod packed_body_localparam_geometry;
 mod packed_memory_limit;
 mod packed_struct_array_const_select_248;
