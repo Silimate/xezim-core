@@ -153,7 +153,8 @@ fn const_fn_array_pattern_actual<P: ParamLookup>(
 /// packed by the formal's type (the instance's own types first). `None` for
 /// any other actual or formal.
 pub(super) fn const_fn_struct_pattern_actual<P: ParamLookup>(
-    port: Option<&crate::ast::decl::FunctionPort>,
+    fd: &FunctionDeclaration,
+    index: usize,
     expr: &Expression,
     params: Option<&P>,
     elab: &ElaboratedModule,
@@ -161,7 +162,7 @@ pub(super) fn const_fn_struct_pattern_actual<P: ParamLookup>(
     if !matches!(expr.kind, ExprKind::AssignmentPattern(_)) {
         return None;
     }
-    let port = port?;
+    let port = fd.ports.get(index)?;
     if let Some(value) = const_fn_array_pattern_actual(port, expr, params, elab) {
         return Some(value);
     }
@@ -172,16 +173,21 @@ pub(super) fn const_fn_struct_pattern_actual<P: ParamLookup>(
     let empty = HashMap::default();
     let snapshot = params.map(ParamLookup::to_hashmap);
     let base = snapshot.as_deref().unwrap_or(&empty);
-    let value = pack_struct_const_value(
-        inlined.as_ref().unwrap_or(&port.data_type),
-        expr,
-        base,
-        &elab.typedefs,
-        &elab.typedef_types,
-    )?;
-    // That packs one structure, not the elements of an array of them.
-    let array = is_struct_array_type(&port.data_type, elab);
-    (!array || value.is_nonzero() == Some(false)).then_some(value)
+    let (typedefs, types) = (&elab.typedefs, &elab.typedef_types);
+    let geom = ParamEnv::Overlay {
+        base: &elab.parameters,
+        top: base,
+    };
+    // §10.9.1: every element of an array of structures, for a function that
+    // is evaluated with such arrays.
+    let whole = whole_type(&port.data_type, elab);
+    if struct_arrays_apply(fd, geom, elab)
+        && let Some(value) = pack_packed_array_const_value(&whole, expr, base, typedefs, types)
+    {
+        return Some(value);
+    }
+    let dt = inlined.as_ref().unwrap_or(&port.data_type);
+    pack_struct_const_value(dt, expr, base, typedefs, types)
 }
 
 pub(super) fn const_function_actual<P: ParamLookup>(
@@ -506,8 +512,7 @@ impl StructArraysCall {
     /// right: their functions got as far as statements read wrongly here.
     fn enter(fd: &FunctionDeclaration, geom: ParamEnv, elab: &ElaboratedModule) -> Self {
         let prev = CONST_FN_STRUCT_ARRAYS.get();
-        let arrays = prev != Some(false) && uses_struct_arrays(fd, geom, elab);
-        CONST_FN_STRUCT_ARRAYS.set(Some(arrays));
+        CONST_FN_STRUCT_ARRAYS.set(Some(struct_arrays_apply(fd, geom, elab)));
         Self { prev }
     }
 }
@@ -536,6 +541,12 @@ fn uses_struct_arrays(fd: &FunctionDeclaration, geom: ParamEnv, elab: &Elaborate
     types().any(|dt| matches!(dt, DataType::TypeReference { .. }) && is_struct_array_type(dt, elab))
         && fd.ports.iter().all(|port| port.dimensions.is_empty())
         && types().all(|dt| plain_type(dt, false, geom, elab))
+}
+
+/// Whether a call of `fd` from here is evaluated with arrays of structures
+/// (`StructArraysCall::enter`).
+fn struct_arrays_apply(fd: &FunctionDeclaration, geom: ParamEnv, elab: &ElaboratedModule) -> bool {
+    CONST_FN_STRUCT_ARRAYS.get() != Some(false) && uses_struct_arrays(fd, geom, elab)
 }
 
 /// Whether the function being evaluated is one of `uses_struct_arrays`.
@@ -971,18 +982,21 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         value
     }
 
-    /// The integer `new` that `++` or `--` gives the variable of value `old`.
-    /// It has the variable's width and sign (§11.4.2, §6.11.3) in a function
-    /// with arrays of structures, which was not evaluated before. In any other
-    /// function it is an unsigned 32-bit value, as it was: a loop that counts
-    /// down to 0 is left to the run time there, and with it the statements
-    /// that this evaluator reads wrongly.
-    fn stepped(new: i64, old: &Value) -> Value {
+    /// The value that `++` (`up`) or `--` gives the variable of value `old`.
+    /// It keeps the variable's width, sign and x (§11.4.2, §6.11.3, §11.4.3)
+    /// in a function with arrays of structures, which was not evaluated
+    /// before. In any other function it is an unsigned 32-bit value, as it
+    /// was: a loop that counts down to 0 is left to the run time there, and
+    /// with it the statements that this evaluator reads wrongly.
+    fn stepped(up: bool, old: &Value) -> Value {
         if in_struct_arrays_call() {
-            let mut new = Value::from_u64(new as u64, 64);
-            new.is_signed = true;
+            let mut one = Value::from_u64(1, old.width);
+            one.is_signed = old.is_signed;
+            let new = if up { old.add(&one) } else { old.sub(&one) };
             return store_value(new, old);
         }
+        let step = if up { 1 } else { -1 };
+        let new = old.to_i64().unwrap_or(0).wrapping_add(step);
         Value::from_u64(new as u64, 32)
     }
 
@@ -1206,8 +1220,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             let index = eval_fn_expr(index, locals, elab, depth)?;
             let value = locals.get_mut(name)?;
             let slot = index
-                .to_i64()
-                .filter(|_| !index.has_xz())
+                .to_index()
                 .and_then(|i| const_fn_packed_slot(name, value.width, i as u64));
             // §11.5.1: a write where the index is x or out of range has no
             // effect.
@@ -1938,13 +1951,8 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                                     locals.insert(n, Value::from_f64(nf));
                                     return Some(Flow::Normal);
                                 }
-                                let cur = cur_v.to_i64().unwrap_or(0);
-                                let nv = if matches!(op, UnaryOp::PostIncr | UnaryOp::PreIncr) {
-                                    cur + 1
-                                } else {
-                                    cur - 1
-                                };
-                                locals.insert(n, stepped(nv, &cur_v));
+                                let up = matches!(op, UnaryOp::PostIncr | UnaryOp::PreIncr);
+                                locals.insert(n, stepped(up, &cur_v));
                                 return Some(Flow::Normal);
                             }
                         }
@@ -1989,13 +1997,8 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                             locals.insert(n, Value::from_f64(nf));
                             return Some(());
                         }
-                        let cur = cur_v.to_i64().unwrap_or(0);
-                        let nv = if matches!(op, UnaryOp::PostIncr | UnaryOp::PreIncr) {
-                            cur + 1
-                        } else {
-                            cur - 1
-                        };
-                        locals.insert(n, stepped(nv, &cur_v));
+                        let up = matches!(op, UnaryOp::PostIncr | UnaryOp::PreIncr);
+                        locals.insert(n, stepped(up, &cur_v));
                         return Some(());
                     }
                 }
@@ -3074,9 +3077,7 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
                 // §10.9.2, §13.5: a pattern actual of a packed-struct formal
                 // is packed by the formal's members, by name or position
                 // (#680); the support check below admits no pattern.
-                if let Some(v) =
-                    const_fn_struct_pattern_actual(fd.ports.get(argv.len()), &a, params, elab)
-                {
+                if let Some(v) = const_fn_struct_pattern_actual(&fd, argv.len(), &a, params, elab) {
                     argv.push(v);
                     continue;
                 }

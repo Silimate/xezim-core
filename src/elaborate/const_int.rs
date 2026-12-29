@@ -312,7 +312,7 @@ pub(super) fn const_eval_user_call(
     for a in args {
         // A pattern actual of a packed-struct formal (#680), as in a constant.
         if let Some(v) =
-            const_fn_struct_pattern_actual(fd.ports.get(argv.len()), a, Some(&actual_env), &shell)
+            const_fn_struct_pattern_actual(&fd, argv.len(), a, Some(&actual_env), &shell)
         {
             argv.push(v);
             continue;
