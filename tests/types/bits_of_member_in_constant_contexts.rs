@@ -337,6 +337,25 @@ fn names_shared_with_types_and_packages() {
     assert_eq!(m.parameters.get("u.F").and_then(|v| v.to_i64()), Some(6));
 }
 
+/// §26.3: `p::t` is what the package `p` declares, and `p.t` a member of the
+/// variable `p`.
+#[test]
+fn a_variable_named_like_a_package() {
+    let m = elaborate(
+        "package p;\n\
+           typedef logic [7:0] t;\n\
+           typedef struct packed { logic [4:0] x; } s_t;\n\
+         endpackage\n\
+         module top;\n\
+           typedef struct packed { logic t; logic [2:0] s_t; } v_t;\n\
+           v_t p;\n\
+           localparam int A = $bits(p::t), B = $bits(p.t), C = $bits(p::s_t), D = $bits(p.s_t);\n\
+         endmodule\n",
+    );
+    let value = |n: &str| m.parameters.get(n).and_then(|v| v.to_i64());
+    assert_eq!(["A", "B", "C", "D"].map(value), [8, 1, 5, 3].map(Some));
+}
+
 /// §11.4.12: the operands of a concatenation, each by its declared type, in
 /// an instance and in a localparam of the top module.
 #[test]
