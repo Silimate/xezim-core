@@ -7,6 +7,7 @@ mod body_struct_localparam;
 mod coll_shapes_typedef_rows;
 mod conditional_array_assign;
 mod const_fn_call_member_select;
+mod const_fn_struct_array_writes;
 mod const_fn_struct_cast;
 mod const_function_locals_737;
 mod const_packed_param_part_select;

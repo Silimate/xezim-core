@@ -1,0 +1,277 @@
+//! IEEE 1800-2023 §13.4.3, §7.4.1, §7.2, §11.5.1: a variable of a constant
+//! function whose type is a packed array of structures named by a typedef
+//! (`r_t [2:0]`, or a typedef of it) has all of its elements, as a formal, a
+//! local or the function's result. It was one element wide: a function read
+//! 0 in the others, and a parameter set from a function that fills such an
+//! array (`m[i] = '{…}`) was zeros.
+//!
+//! A function with a variable that the evaluator does not read as declared
+//! (a signed member, a member with elements) is left to the run time.
+//!
+//! Every expected value agrees with the run-time value of Verilator 5.046.
+
+const TYPES: &str = "\
+  typedef struct packed { logic v; logic [7:0] a; } r_t;
+  typedef r_t [2:0] map_t;
+  typedef r_t [0:2] up_t;
+  typedef r_t [4:2] high_t;
+  typedef enum logic [1:0] { OFF, SLOW, FAST = 3 } mode_t;
+  typedef struct packed { mode_t k; r_t r; logic [3:0] z; } n_t;
+  function automatic int twice(int n); return 2 * n; endfunction
+  function automatic map_t next(map_t m); m[1] = m[0]; return m; endfunction
+  function automatic logic [7:0] sum(r_t r); return r.a + r.v; endfunction
+  function automatic int bits(logic [7:0] m); return m[1] * 10 + m[2]; endfunction
+  function automatic int ones(int n);
+    logic [8:0] v; int c; v = n; c = 0;
+    for (int i = 0; i < 9; i++) if (v[i]) c += 1;
+    return c;
+  endfunction
+  function automatic int total(map_t m);
+    int s; s = 0;
+    for (int i = 0; i < 3; i++) if (m[i].v) s += m[i].a;
+    return s;
+  endfunction
+";
+
+fn elaborate(src: String) -> xezim_core::ElaboratedModule {
+    xezim_core::parse_and_elaborate_multi(&[src.clone()], Some("top"), &[], &["top.sv".into()], &[])
+        .unwrap_or_else(|e| panic!("{e}\n{src}"))
+        .1
+}
+
+/// Check the parameters set from calls with 3 of functions that `cases` gives
+/// (result type, body, value), declared in a package, in the top module and in
+/// an instance; `@` in a body is the result variable.
+fn check(cases: &[(&str, &str, u128)]) {
+    let mut functions = String::new();
+    let mut calls = String::new();
+    for (i, (ty, body, _)) in cases.iter().enumerate() {
+        let body = body.replace('@', &format!("f{i}"));
+        functions += &format!("  function automatic {ty} f{i}(int n); {body} endfunction\n");
+        calls += &format!("  localparam {ty} L{i} = f{i}(3);\n");
+    }
+    for (scope, prefix, src) in [
+        (
+            "package",
+            "",
+            format!(
+                "package p;\n{TYPES}{functions}endpackage\nmodule top; import p::*;\n{calls}endmodule\n"
+            ),
+        ),
+        (
+            "top module",
+            "",
+            format!("module top;\n{TYPES}{functions}{calls}endmodule\n"),
+        ),
+        (
+            "instance",
+            "u.",
+            format!(
+                "module kid;\n{TYPES}{functions}{calls}endmodule\nmodule top; kid u(); endmodule\n"
+            ),
+        ),
+    ] {
+        let m = elaborate(src);
+        for (i, (ty, body, want)) in cases.iter().enumerate() {
+            let got = m.parameters.get(&format!("{prefix}L{i}"));
+            let got = got.map(|v| v.to_bin_string()).unwrap_or_default();
+            assert_eq!(
+                got,
+                format!("{want:00$b}", got.len()),
+                "{scope}: {ty} f; {body}"
+            );
+        }
+    }
+}
+
+/// §10.9.2: a pattern for an element, with calls and conditions among its
+/// items, in a descending, an ascending and a high range.
+#[test]
+fn patterns_for_an_element() {
+    check(&[
+        (
+            "map_t",
+            "map_t m; m = '0; m[n - 1] = '{v: n > 2, a: twice(n) + (n > 5 ? 1 : 2)}; return m;",
+            0x4200000,
+        ),
+        (
+            "map_t",
+            "map_t m; m = '1; for (int k = 0; k < 2; k++) m[1 + k] = '{a: twice(8'(4 + k)), v: k == 1}; return m;",
+            0x42811ff,
+        ),
+        (
+            "n_t [1:0]",
+            "n_t [1:0] m; for (int k = 0; k < 2; k++) m[k] = '{k: mode_t'(1 + k), r: {1'b1, 8'(twice(k))}, z: '1}; return m;",
+            0x2817b00f,
+        ),
+        (
+            "map_t",
+            "map_t m; m = '1; m[1] = '{0, twice(n)}; return m;",
+            0x7fc0dff,
+        ),
+        ("map_t", "@ = '0; @[1] = '{v: 1, a: sum(9'h1f0)};", 0x3e200),
+        ("up_t", "@ = '1; @[0] = '{v: 1, a: n};", 0x40fffff),
+        ("high_t", "@ = '1; @[4] = '{v: 0, a: n}; @[2] = 7;", 0xffe07),
+    ]);
+}
+
+/// Whole elements, the variable in a copy, a fill, a concatenation, a slice,
+/// a shift and `$bits`, and its members read.
+#[test]
+fn whole_variables() {
+    check(&[
+        (
+            "map_t",
+            "map_t m; map_t k; m = 27'h5a3c917; k = m; return k;",
+            0x5a3c917,
+        ),
+        ("map_t", "map_t m; m = '1; return m;", 0x7ffffff),
+        (
+            "map_t",
+            "map_t m = 27'h5a3c917; m = {m[0], m[2], m[1]}; return m;",
+            0x45ed1e4,
+        ),
+        (
+            "logic [17:0]",
+            "map_t m; m = 27'h5a3c917; return m[2:1];",
+            0x2d1e4,
+        ),
+        (
+            "map_t",
+            "map_t m; m = 27'h5a3c917; m = m << 4; return m;",
+            0x23c9170,
+        ),
+        ("int", "map_t m; m = 0; return $bits(m);", 27),
+        (
+            "int",
+            "map_t m; m = 27'h5a3c917; return m[2].v * 1000 + m[1].a;",
+            1228,
+        ),
+        (
+            "int",
+            "map_t m; mode_t k; r_t r; m = 27'h5a3c917; k = FAST; r = m[k - 1]; return r.a;",
+            0x68,
+        ),
+    ]);
+}
+
+/// The variable, or an element of it, passed to another function.
+#[test]
+fn arguments_and_results() {
+    check(&[
+        (
+            "map_t",
+            "map_t m; m = 27'h5a3c917; return next(m);",
+            0x5a22f17,
+        ),
+        (
+            "logic [7:0]",
+            "map_t m; m = 27'h5a3c917; return sum(m[1]);",
+            0xe5,
+        ),
+        ("map_t", "return next(next(27'h5a0ff));", 0x5feff),
+        ("int", "map_t m; m = 27'h5a3c917; return total(m);", 355),
+    ]);
+}
+
+/// A function that is given such an array by a parameter's value.
+#[test]
+fn an_argument_in_a_parameter_value() {
+    let src = format!(
+        "module top;\n{TYPES}
+  localparam map_t M = 27'h5a3c917;
+  localparam int A = total(M), B = total(27'h5a3c917), C = bits(M[0]);
+  localparam map_t N = next(M);
+endmodule
+"
+    );
+    let m = elaborate(src);
+    let value = |n: &str| m.parameters.get(n).and_then(|v| v.to_u64());
+    assert_eq!(
+        ["A", "B", "C", "N"].map(value),
+        [Some(355), Some(355), Some(11), Some(0x5a22f17)]
+    );
+}
+
+/// §23.9: a vector of a called function that has the name of the caller's
+/// array is not one: its index selects a bit.
+#[test]
+fn a_vector_named_like_the_callers_array() {
+    check(&[
+        ("int", "map_t m; m = '0; m[0] = 2; return bits(m[0]);", 10),
+        (
+            "int",
+            "map_t v; v = 27'h5a3c917; v[1] = 5; return ones(v[1]) * 100 + v[2].a;",
+            304,
+        ),
+    ]);
+}
+
+/// A function without such an array keeps the evaluation it had, with all that
+/// it calls. In one, a loop that counts down to 0 is given up only after
+/// 100,000 steps, or at the first call without a value. With a value, each of
+/// these steps made the call.
+#[test]
+fn a_call_in_a_loop_that_counts_down() {
+    let src = format!(
+        "module top;\n{TYPES}
+  function automatic map_t make(int n); map_t m; m = '0; m[1] = '{{1, n}}; return m; endfunction
+  function automatic int f(int n);
+    int s; s = n;
+    for (int i = 2; i >= 0; i--) s += int'(make(i) >> 9);
+    return s;
+  endfunction
+  localparam int A = f(1);
+endmodule
+"
+    );
+    let start = std::time::Instant::now();
+    elaborate(src);
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+/// §11.5.1: a write where the index is out of range or x has no effect.
+/// Verilator has no x, and writes another element for a negative index.
+#[test]
+fn an_index_out_of_range() {
+    check(&[
+        (
+            "map_t",
+            "map_t m; int i; m = 27'h5a3c917; i = 3; m[i] = '1; m[i] = '{1, 2}; return m;",
+            0x5a3c917,
+        ),
+        (
+            "map_t",
+            "map_t m; int i; m = 27'h5a3c917; i = -1; m[i] = '1; return m;",
+            0x5a3c917,
+        ),
+        (
+            "map_t",
+            "map_t m; logic [1:0] k; m = 27'h5a3c917; k = 'x; m[k] = '0; return m;",
+            0x5a3c917,
+        ),
+    ]);
+}
+
+/// §11.4.2: a step keeps the width and the sign of a variable beside such an
+/// array.
+#[test]
+fn a_step_of_another_variable() {
+    check(&[
+        (
+            "int",
+            "map_t m; logic [2:0] c; m = '0; c = 0; c--; m[1] = 1; return c + m[1];",
+            8,
+        ),
+        (
+            "int",
+            "map_t m; int c; m = '0; c = -5; c++; m[1] = 1; return c / 2 < 0 ? m[1] : 0;",
+            1,
+        ),
+        (
+            "int",
+            "map_t m; logic [71:0] w; m = '0; w = 0; w--; m[1] = 1; return 4 * w[71] + 2 * (w > 1) + m[1];",
+            7,
+        ),
+    ]);
+}
