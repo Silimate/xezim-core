@@ -3094,8 +3094,8 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
         resistive: bool,
     }
     let mut parsed: Vec<ParsedSwitch> = Vec::with_capacity(switches.len());
-    // silimate: successive switches of one kind between the same two nets (an array) are
-    // one, which conducts when any does. Folded one by one, each doubled the drivers.
+    // silimate: §28.8: successive switches of one kind between the same two nets (an
+    // array) are one, which conducts when any does. Each one folded doubled the drivers.
     let mut controls: Vec<Vec<Option<Expression>>> = Vec::new();
     let mut all_terminals: HashSet<String> = HashSet::default();
     let mut cond_terminals: HashSet<String> = HashSet::default();
@@ -3663,8 +3663,8 @@ mod tran_switch_dsu_tests {
         }
     }
 
-    /// silimate: a later switch between the same nets also passes the drivers
-    /// that a switch in between brought.
+    /// silimate: §28.8: a later switch between the same nets also passes the
+    /// drivers that a switch in between brought.
     #[test]
     fn a_repeated_switch_passes_what_came_between() {
         let mut elab = ElaboratedModule::new("top".into());

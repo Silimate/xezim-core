@@ -590,7 +590,7 @@ fn expand_gate_array(gi: &GateInstantiation, elab: &ElaboratedModule) -> GateIns
         .map(|(name, &(lo, hi, _))| (name.clone(), vec![(lo, hi)]))
         .collect();
     let mut packed: HashMap<String, (Vec<(i64, i64)>, u32)> = HashMap::default();
-    // silimate: the range of a vector may be in its typedef
+    // silimate: §6.18, §7.4.1: the range of a vector may be in its typedef
     let types = ai_tls_typedef_types();
     for (name, signal) in &elab.signals {
         if let Some(shape) = decl_shape_of(name)

@@ -642,7 +642,7 @@ impl<'a> Parser<'a> {
                                     if matches!(e.kind, crate::ast::expr::ExprKind::Empty) {
                                         self.skip_bin_body_to_semicolon();
                                     } else if is_array_method_with(&e) {
-                                        // silimate: `q.find() with (..)` is itself the set
+                                        // silimate: §19.5.1.2: `q.find() with (..)` is itself the set
                                         set_expr = Some(e);
                                     } else if let crate::ast::expr::ExprKind::WithClause {
                                         expr,

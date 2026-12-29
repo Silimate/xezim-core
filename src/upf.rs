@@ -3732,8 +3732,8 @@ fn parse_upf_file(
                     }
                 }
                 if group.len() >= 2 {
-                    // silimate: a function missing from one set comes from another; sets on
-                    // two different nets keep them, since joining nets is not modelled
+                    // silimate: IEEE 1801 §6.10: a function missing from one set comes from
+                    // another; sets on two nets keep them, since joining nets is not modelled
                     let mut nets: Vec<(String, String)> = Vec::new();
                     for set in group.iter().filter_map(|key| model.supply_sets.get(key)) {
                         let rails = [("power", &set.power), ("ground", &set.ground)];
@@ -3768,7 +3768,7 @@ fn parse_upf_file(
                     if let Some((dom_name, slot)) = handle.rsplit_once('.') {
                         if let Some(first) = members.first() {
                             let ss_key = first.clone();
-                            // silimate: `handle` is scoped already
+                            // silimate: IEEE 1801 §6.10: `handle` is scoped already
                             let dom_key = dom_name.to_string();
                             if let Some(existing) = model
                                 .associations
@@ -4480,8 +4480,8 @@ fn parse_upf_file(
                         strategy.name
                     ));
                 }
-                // silimate: the element's own reset is not known here, and the generic
-                // UPF_GENERIC_ASYNC_SET_RESET is a signal that no design declares
+                // silimate: IEEE 1801 §6.53: the element's own reset is not known here, and
+                // the generic UPF_GENERIC_ASYNC_SET_RESET is a signal that no design declares
                 if let Some(effect @ ("retained_value" | "output_value")) = strategy.async_set_reset_effect.as_deref() {
                     model.warnings.push(format!(
                         "set_retention '{}': -async_set_reset_effect {effect} has no effect in this subset",
