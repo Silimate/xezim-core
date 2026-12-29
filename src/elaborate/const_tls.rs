@@ -1454,6 +1454,9 @@ fn decl_select_chain(
     params: &dyn ParamLookup,
 ) -> Option<(String, Vec<DeclSelect>)> {
     let (inner, step) = match &e.kind {
+        // §26.3: `p::t` is what the package `p` declares, not a member of a
+        // variable `p`.
+        ExprKind::MemberAccess(m) if m.scoped => return None,
         ExprKind::MemberAccess(bx_member_access1) => { let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member); (expr, DeclSelect::Member(member.name.clone())) },
         ExprKind::Index { expr, .. } => (expr, DeclSelect::Element),
         ExprKind::RangeSelect(bx_range_select) => {let (expr, kind, left, right) = (&bx_range_select.expr, &bx_range_select.kind, &bx_range_select.left, &bx_range_select.right);
@@ -1523,7 +1526,7 @@ pub(super) fn decl_member_bits<P: ParamLookup>(e: &Expression, params: Option<&P
             ExprKind::MemberAccess(m) => &m.expr,
             ExprKind::Index { expr, .. } => expr,
             ExprKind::RangeSelect(part) => &part.expr,
-            ExprKind::Ident(h) if h.root.is_none() => break h,
+            ExprKind::Ident(h) if h.root.is_none() && !h.path.iter().any(|s| s.scoped) => break h,
             _ => return None,
         };
     };
