@@ -150,6 +150,10 @@ thread_local! {
     pub(super) static CONST_FN_ARRAY_LOCALS: std::cell::RefCell<
         HashMap<String, (Vec<Vec<i64>>, u32, bool)>,
     > = std::cell::RefCell::new(HashMap::default());
+    /// The `string` formals, locals and return variable of a running const
+    /// function (§6.16), whose values have their own lengths.
+    pub(super) static CONST_FN_STRING_LOCALS: std::cell::RefCell<HashSet<String>>
+        = std::cell::RefCell::new(HashSet::default());
     /// Const-eval support for packed-array element select `a[i]` on an
     /// array-of-structs parameter: `name → element bit-width`. Lets
     /// `eval_const_expr_val` slice element `i` (`[i*elem_w +: elem_w]`) out of a
@@ -181,6 +185,13 @@ thread_local! {
     /// a character, in the scope that wrote it (`names_string_param`).
     static DEF_PARAMS_TLS: std::cell::RefCell<HashMap<String, HashMap<String, bool>>>
         = std::cell::RefCell::new(HashMap::default());
+    /// The declared types of the parameters whose type can be an enumeration,
+    /// under `definition.name` and `pkg::name`; see `enum_param_type`.
+    static DEF_TYPED_PARAMS_TLS: std::cell::RefCell<HashMap<String, DataType>>
+        = std::cell::RefCell::new(HashMap::default());
+    /// The package whose parameters are being evaluated; see `ParamPackage`.
+    static PARAM_PACKAGE_TLS: std::cell::RefCell<Option<String>>
+        = const { std::cell::RefCell::new(None) };
     static PKG_STRING_PARAMS_TLS: std::cell::RefCell<HashSet<String>>
         = std::cell::RefCell::new(HashSet::default());
     /// The definition `elaborate_module_with_defs` is elaborating: the scope
@@ -226,6 +237,11 @@ thread_local! {
     /// shell shares it, so a call no longer copies every typedef (#721).
     pub(super) static TYPEDEF_TYPES_TLS: std::cell::RefCell<Option<SharedMap<DataType>>>
         = const { std::cell::RefCell::new(None) };
+    /// The unpacked dimensions of the typedefs (`typedef int t[3]`), by the
+    /// names `typedef_unpacked_dims` has. Taken once with the types.
+    pub(super) static TYPEDEF_DIMS_TLS:
+        std::cell::RefCell<HashMap<String, Vec<crate::ast::types::UnpackedDimension>>>
+        = std::cell::RefCell::new(HashMap::default());
     /// Matching widths. A miss in `resolve_type_width` is 32 bits, which
     /// zero-extends a 10-bit packed array and moves ascending element 0 off
     /// the bits that hold the value. Shared the same way.
@@ -244,6 +260,7 @@ pub(crate) fn reset_const_eval_snapshots() {
     DEF_IMPORTS_TLS.with(|c| c.borrow_mut().clear());
     TYPEDEF_TYPES_TLS.with(|c| *c.borrow_mut() = None);
     TYPEDEF_WIDTHS_TLS.with(|c| *c.borrow_mut() = None);
+    TYPEDEF_DIMS_TLS.with(|c| c.borrow_mut().clear());
 }
 
 /// Install the global package/$unit parameter snapshot consulted by const-eval
@@ -272,7 +289,38 @@ pub(super) fn set_typedef_widths_tls(widths: &TypedefTable) {
     TYPEDEF_WIDTHS_TLS.with(|c| *c.borrow_mut() = Some(widths.shared_map()));
 }
 
+/// The tables `publish_typedefs` replaced, put back when this is dropped.
+pub(super) struct PublishedTypedefs {
+    types: Option<SharedMap<DataType>>,
+    widths: Option<Rc<HashMap<String, u32>>>,
+}
+
+impl Drop for PublishedTypedefs {
+    fn drop(&mut self) {
+        TYPEDEF_TYPES_TLS.with(|c| *c.borrow_mut() = self.types.take());
+        TYPEDEF_WIDTHS_TLS.with(|c| *c.borrow_mut() = self.widths.take());
+    }
+}
+
+/// §10.9, §26.3: let the constant evaluator read `elab`'s typedefs while it
+/// evaluates a package item (`localparam int N = $countones(word_t'{n: 1})`).
+/// The snapshots are otherwise taken once every package is complete, and the
+/// constant read 0. Hold the result for the evaluation only: a typedef
+/// written while the tables are shared copies them.
+#[must_use]
+pub(super) fn publish_typedefs(elab: &ElaboratedModule) -> PublishedTypedefs {
+    PublishedTypedefs {
+        types: TYPEDEF_TYPES_TLS.with(|c| c.replace(Some(elab.typedef_types.clone()))),
+        widths: TYPEDEF_WIDTHS_TLS.with(|c| c.replace(Some(elab.typedefs.shared_map()))),
+    }
+}
+
 /// Look up `name` in the global parameter fallback (package/$unit params).
+/// Read the package/$unit parameter table as a whole.
+pub(super) fn param_fallback_with<T>(read: impl FnOnce(&HashMap<String, Value>) -> T) -> T {
+    PARAM_FALLBACK_TLS.with(|c| read(&c.borrow()))
+}
+
 pub(super) fn param_fallback_get(name: &str) -> Option<Value> {
     PARAM_FALLBACK_TLS.with(|c| c.borrow().get(name).cloned())
 }
@@ -331,12 +379,27 @@ pub(super) fn imported_parameter<P: ParamLookup>(name: &str, params: &P) -> Opti
 /// innermost definition that imports it decides, from the one that wrote the
 /// expression outward (`ImportScope`).
 fn imported_item<P: ParamLookup>(root: &str, selects: &str, params: &P) -> Option<Value> {
+    imported_from(root, selects, params).map(|(_, value)| value)
+}
+
+/// §26.3: the package that the definition being read imports the parameter
+/// `name` from. See `imported_item`.
+pub(super) fn param_import_package<P: ParamLookup>(name: &str, params: &P) -> Option<String> {
+    imported_from(name, "", params).map(|(pkg, _)| pkg)
+}
+
+fn imported_from<P: ParamLookup>(
+    root: &str,
+    selects: &str,
+    params: &P,
+) -> Option<(String, Value)> {
     let read = |pkg: &str| {
         let key = format!("{pkg}::{root}{selects}");
         params
             .get(&key)
             .cloned()
             .or_else(|| param_fallback_get(&key))
+            .map(|value| (pkg.to_string(), value))
     };
     let map = params
         .as_hashmap_base()
@@ -486,6 +549,22 @@ pub(super) fn tls_is_string_param(name: &str) -> bool {
     STRING_PARAMS_TLS.with(|c| c.borrow().contains(name))
 }
 
+/// While alive, bare names are read in the parameter declarations of a
+/// package (`declared_param`).
+pub(super) struct ParamPackage(Option<String>);
+
+impl ParamPackage {
+    pub(super) fn enter(package: &str) -> Self {
+        Self(PARAM_PACKAGE_TLS.with(|c| c.replace(Some(package.to_string()))))
+    }
+}
+
+impl Drop for ParamPackage {
+    fn drop(&mut self) {
+        PARAM_PACKAGE_TLS.with(|c| *c.borrow_mut() = self.0.take());
+    }
+}
+
 /// §6.16, §6.18: `name`, declared in the scope being read, is a `string`
 /// parameter. For a type that names a typedef of `string`, which the
 /// declaration scan in `register_definition_params` cannot resolve.
@@ -512,14 +591,25 @@ pub(super) fn register_definition_params<'a, 'd: 'a>(
     TOP_DEF_TLS.with(|c| *c.borrow_mut() = top.to_string());
     DEF_PARAMS_TLS.with(|c| c.borrow_mut().clear());
     PKG_STRING_PARAMS_TLS.with(|c| c.borrow_mut().clear());
+    DEF_TYPED_PARAMS_TLS.with(|c| c.borrow_mut().clear());
+    let record_type = |scope: String, dt: &DataType| {
+        if matches!(dt, DataType::TypeReference { .. } | DataType::Enum(_)) {
+            DEF_TYPED_PARAMS_TLS.with(|c| c.borrow_mut().insert(scope, dt.clone()));
+        }
+    };
     let is_string = |dt: &DataType| matches!(dt, DataType::Simple { kind: SimpleType::String, .. });
     for def in defs {
         if let Definition::Package(p) = def {
             for item in &p.items {
                 if let crate::ast::decl::PackageItem::Parameter(pd) = item
                     && let ParameterKind::Data { data_type, assignments } = &pd.kind
-                    && is_string(data_type)
                 {
+                    for a in assignments {
+                        record_type(format!("{}::{}", p.name.name, a.name.name), data_type);
+                    }
+                    if !is_string(data_type) {
+                        continue;
+                    }
                     PKG_STRING_PARAMS_TLS.with(|c| {
                         let mut c = c.borrow_mut();
                         for a in assignments {
@@ -540,6 +630,7 @@ pub(super) fn register_definition_params<'a, 'd: 'a>(
         for pd in def.params().iter().chain(body) {
             if let ParameterKind::Data { data_type, assignments } = &pd.kind {
                 for a in assignments {
+                    record_type(format!("{}.{}", def.name(), a.name.name), data_type);
                     *own.entry(a.name.name.clone()).or_default() |= is_string(data_type);
                 }
             }
@@ -579,7 +670,53 @@ fn scope_definition(params: Option<usize>) -> String {
 /// another module has a `string` parameter of the same name. Otherwise it
 /// may name a package's parameter (`import p::*`).
 pub(super) fn names_string_param<P: ParamLookup + ?Sized>(base: &Expression, params: &P) -> bool {
-    let in_package = |key: &str| PKG_STRING_PARAMS_TLS.with(|c| c.borrow().contains(key));
+    declared_param(
+        base,
+        params,
+        |name| CONST_FN_STRING_LOCALS.with(|c| c.borrow().contains(name)).then_some(true),
+        |def, name| {
+            DEF_PARAMS_TLS.with(|c| c.borrow().get(def).and_then(|ps| ps.get(name).copied()))
+        },
+        |key| PKG_STRING_PARAMS_TLS.with(|c| c.borrow().contains(key)).then_some(true),
+    ) == Some(true)
+}
+
+/// §6.19.5: the enumeration type of the parameter `base` names, by the same
+/// scope rules as `names_string_param`.
+pub(super) fn enum_param_type<P: ParamLookup + ?Sized>(
+    base: &Expression,
+    params: &P,
+    types: Option<&SharedMap<DataType>>,
+) -> Option<DataType> {
+    let declared = declared_param(
+        base,
+        params,
+        |_| None,
+        |def, name| {
+            DEF_TYPED_PARAMS_TLS.with(|c| c.borrow().get(&format!("{def}.{name}")).cloned())
+        },
+        |key| DEF_TYPED_PARAMS_TLS.with(|c| c.borrow().get(key).cloned()),
+    )?;
+    let resolve = |types: &SharedMap<DataType>| {
+        let ty = resolve_typedef_chain(&declared, types);
+        matches!(ty, DataType::Enum(_)).then(|| ty.clone())
+    };
+    types
+        .and_then(resolve)
+        .or_else(|| TYPEDEF_TYPES_TLS.with(|c| c.borrow().as_ref().and_then(resolve)))
+        .or_else(|| matches!(declared, DataType::Enum(_)).then(|| declared.clone()))
+}
+
+/// What `own(definition, name)` and `in_package("pkg::name")` record about
+/// the parameter `base` names (`P`, `pkg::P`), by the definition that wrote
+/// the expression, then by its imports (§26.3).
+fn declared_param<P: ParamLookup + ?Sized, T>(
+    base: &Expression,
+    params: &P,
+    local: impl Fn(&str) -> Option<T>,
+    own: impl Fn(&str, &str) -> Option<T>,
+    in_package: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
     match &base.kind {
         ExprKind::Ident(h) if h.root.is_none() && h.path.iter().all(|s| s.selects.is_empty()) => {
             match h.path.as_slice() {
@@ -589,13 +726,21 @@ pub(super) fn names_string_param<P: ParamLookup + ?Sized>(base: &Expression, par
                     let map = params
                         .as_hashmap_base()
                         .map(|m| m as *const HashMap<String, Value> as usize);
-                    let def = scope_definition(map);
-                    let own = DEF_PARAMS_TLS
-                        .with(|c| c.borrow().get(&def).and_then(|ps| ps.get(name).copied()));
-                    own.unwrap_or_else(|| {
+                    // A local of the constant function being evaluated.
+                    if let Some(found) = local(name) {
+                        return Some(found);
+                    }
+                    // In a package's own parameter declarations.
+                    let package = PARAM_PACKAGE_TLS.with(|c| c.borrow().clone());
+                    if let Some(found) =
+                        package.and_then(|pkg| in_package(&format!("{pkg}::{name}")))
+                    {
+                        return Some(found);
+                    }
+                    own(&scope_definition(map), name).or_else(|| {
                         DEF_IMPORTS_TLS.with(|imports| {
                             let imports = imports.borrow();
-                            let Some(imports) = imports.get(&def) else { return false };
+                            let imports = imports.get(&scope_definition(map))?;
                             if let Some((pkg, _)) = imports
                                 .iter()
                                 .find(|(_, item)| item.as_deref() == Some(name))
@@ -607,17 +752,18 @@ pub(super) fn names_string_param<P: ParamLookup + ?Sized>(base: &Expression, par
                                 .filter(|(_, item)| item.is_none())
                                 .filter_map(|(pkg, _)| {
                                     let key = format!("{pkg}::{name}");
-                                    let is_string = in_package(&key);
-                                    (is_string
+                                    let declared = in_package(&key);
+                                    (declared.is_some()
                                         || params.get(&key).is_some()
                                         || param_fallback_get(&key).is_some())
-                                        .then_some(is_string)
+                                        .then_some(declared)
                                 });
-                            matches.next() == Some(true) && matches.next().is_none()
+                            let first = matches.next()?;
+                            if matches.next().is_some() { None } else { first }
                         })
                     })
                 }
-                _ => false,
+                _ => None,
             }
         }
         // `pkg::P` parses as a member access of the package name.
@@ -627,9 +773,9 @@ pub(super) fn names_string_param<P: ParamLookup + ?Sized>(base: &Expression, par
             {
                 in_package(&format!("{}::{}", h.path[0].name.name, access.member.name))
             }
-            _ => false,
+            _ => None,
         },
-        _ => false,
+        _ => None,
     }
 }
 
@@ -1438,6 +1584,7 @@ pub(super) fn expr_mentions_bits(e: &Expression) -> bool {
             expr_mentions_bits(left) || expr_mentions_bits(right)
         }
         ExprKind::Unary { operand, .. } => expr_mentions_bits(operand),
+        ExprKind::Concatenation(parts) => parts.iter().any(expr_mentions_bits),
         ExprKind::Paren(inner) => expr_mentions_bits(inner),
         _ => false,
     }
@@ -1582,8 +1729,8 @@ pub(super) fn prebind_bits_of_signals(
                 )
             }) {
                 out.kind = ExprKind::Number(Box::new(NumberLiteral::Integer {
-                    size: None,
-                    signed: false,
+                    size: Some(32),
+                    signed: true,
                     base: crate::ast::expr::NumberBase::Decimal,
                     value: w.to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(None),
@@ -1608,6 +1755,9 @@ pub(super) fn prebind_bits_of_signals(
         };
     }
     match &mut out.kind {
+        ExprKind::Concatenation(parts) => {
+            for part in parts { *part = rb!(part); }
+        }
         ExprKind::Binary { left, right, .. } => {
             **left = rb!(left);
             **right = rb!(right);
@@ -1641,6 +1791,22 @@ fn bits_of_signal_expr(
     struct_fields: &crate::shared_names::SharedSliceMap<(String, u32, u32)>,
     arrays: &HashMap<String, (i64, i64, u32)>,
 ) -> Option<u32> {
+    // §11.6: arithmetic and conditional operands use the larger width.
+    // A real signal stores a floating value, but contributes 64 bits.
+    let width = |e: &Expression| {
+        bits_of_signal_expr(e, signals, params, prefix, typedefs, typedef_types, struct_fields, arrays)
+            .or_else(|| const_self_width(e, params))
+    };
+    match &arg.kind {
+        ExprKind::Paren(e) => return width(e),
+        ExprKind::Binary { op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul |
+            BinaryOp::Div | BinaryOp::Mod | BinaryOp::BitAnd | BinaryOp::BitOr |
+            BinaryOp::BitXor | BinaryOp::BitXnor, left, right } =>
+            return Some(width(left)?.max(width(right)?)),
+        ExprKind::Conditional { then_expr, else_expr, .. } =>
+            return Some(width(then_expr)?.max(width(else_expr)?)),
+        _ => {}
+    }
     // §20.6.2: a concatenation's width is the sum of its operands.
     // Instance-port substitution can leave operands named by their stored
     // signals or replaced by literals, so check both sources of width.

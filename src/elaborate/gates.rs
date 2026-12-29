@@ -344,9 +344,72 @@ pub(super) fn rewrite_module_item_subst(
             }
             ModuleItem::AssertionItem(new_a)
         }
+        // §17.2/§18.3: a class in the checker body reads the formals from
+        // its constraints, property initializers and method bodies; without
+        // substitution the constraint named the formal itself, which no
+        // enclosing scope declares.
+        ModuleItem::ClassDeclaration(cd) => {
+            let mut new_cd = cd.as_ref().clone();
+            subst_checker_class(&mut new_cd, subst);
+            ModuleItem::ClassDeclaration(Box::new(new_cd))
+        }
         // Other item kinds are passed through unchanged — extending
         // this map is straightforward when a real testbench needs it.
         other => other.clone(),
+    }
+}
+
+/// Checker-formal substitution inside a class declaration (see
+/// `rewrite_module_item_subst`).
+fn subst_checker_class(
+    c: &mut crate::ast::decl::ClassDeclaration,
+    subst: &HashMap<String, Expression>,
+) {
+    use crate::ast::decl::{ClassItem, ClassMethodKind};
+    let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let empty_iface: HashMap<String, String> = HashMap::default();
+    for item in &mut c.items {
+        match item {
+            ClassItem::Constraint(k) => {
+                let k = std::sync::Arc::make_mut(k);
+                k.items = k
+                    .items
+                    .iter()
+                    .map(|i| rewrite_constraint_item(i, "", subst, &empty, &empty_iface))
+                    .collect();
+            }
+            ClassItem::Property(pr) => {
+                for d in &mut pr.declarators {
+                    if let Some(init) = &d.init {
+                        d.init = Some(Box::new(rewrite_expr(
+                            init,
+                            "",
+                            subst,
+                            &empty,
+                            &empty_iface,
+                        )));
+                    }
+                }
+            }
+            ClassItem::Method(m) => {
+                let (ports, items) = match &mut m.kind {
+                    ClassMethodKind::Function(f)
+                    | ClassMethodKind::Extern(f)
+                    | ClassMethodKind::PureVirtual(f) => (&f.ports, &mut f.items),
+                    ClassMethodKind::Task(t) => (&t.ports, &mut t.items),
+                };
+                // A formal or local of the method hides the checker's.
+                let locals: std::collections::HashSet<String> =
+                    ports.iter().map(|p| p.name.name.clone()).collect();
+                *items = items
+                    .iter()
+                    .map(|st| rewrite_stmt(st, "", subst, &locals, &empty_iface))
+                    .collect::<Vec<_>>()
+                    .into();
+            }
+            ClassItem::Class(inner) => subst_checker_class(inner, subst),
+            _ => {}
+        }
     }
 }
 
@@ -367,6 +430,38 @@ pub(super) fn ident_flat_name(e: &Expression) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// §10.3: every net/variable a continuous-assign LHS drives, as flat
+/// names — through a concatenation and through bit/part selects, so the
+/// §10.3.3/§10.3.4 legality checks see `assign (strong0, weak1) {a, b} = …`
+/// and `assign (strong0, weak1) a[0] = …`, not only a plain identifier.
+pub(super) fn cont_assign_lhs_names(e: &Expression) -> Vec<String> {
+    fn walk(e: &Expression, out: &mut Vec<String>) {
+        match &e.kind {
+            ExprKind::Concatenation(parts) => {
+                for part in parts {
+                    walk(part, out);
+                }
+            }
+            ExprKind::Replication(rep) => {
+                for part in &rep.exprs {
+                    walk(part, out);
+                }
+            }
+            ExprKind::Index { expr, .. } => walk(expr, out),
+            ExprKind::RangeSelect(sel) => walk(&sel.expr, out),
+            ExprKind::Paren(inner) => walk(inner, out),
+            _ => {
+                if let Some(n) = ident_flat_name(e) {
+                    out.push(n);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(e, &mut out);
+    out
 }
 
 /// True when a continuous-assign drive strength is entirely WEAK (pull/weak/
@@ -726,6 +821,18 @@ pub(super) fn lower_udp_instances(
             continue;
         }
 
+        // §29.8, §28.3.5: an input terminal may be any expression. The
+        // simulator reads a terminal as one bit of a net, so any other
+        // expression drives a hidden net that takes its place. Without it the
+        // instance was dropped and its output left at `z`.
+        if hi.dimensions.is_empty() {
+            for (i, term) in terms.iter_mut().enumerate().skip(1) {
+                if !udp_terminal_is_bit(elab, term) {
+                    *term = udp_terminal_net(elab, &inst_path, i, term);
+                }
+            }
+        }
+
         // Instance array `u[...]` — expand to one UdpInstance per element,
         // bit-selecting the matching wire bit of every terminal. In normal
         // flows the module-array pass (`ai_expand_instances`) has already
@@ -804,6 +911,96 @@ pub(super) fn lower_udp_instances(
         }
     }
     Ok(())
+}
+
+/// Whether the UDP input terminal `e` is a constant or one bit of a net or
+/// variable, which the simulator reads without a net of its own.
+fn udp_terminal_is_bit(elab: &ElaboratedModule, e: &Expression) -> bool {
+    match &e.kind {
+        ExprKind::Paren(inner) => udp_terminal_is_bit(elab, inner),
+        ExprKind::Number(_) => true,
+        ExprKind::Ident(_) | ExprKind::Index { .. } => {
+            let mut base = e;
+            let mut selects = 0;
+            while let ExprKind::Index { expr, index } = &base.kind {
+                if !is_constant_index(elab, index) {
+                    return false;
+                }
+                base = expr;
+                selects += 1;
+            }
+            let ExprKind::Ident(h) = &base.kind else {
+                return false;
+            };
+            for select in h.path.iter().flat_map(|s| &s.selects) {
+                if !is_constant_index(elab, select) {
+                    return false;
+                }
+                selects += 1;
+            }
+            let name = h
+                .path
+                .iter()
+                .map(|s| s.name.name.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            // A whole vector gives its least significant bit (§28.3.5).
+            selects > 0
+                || elab
+                    .signals
+                    .get(&name)
+                    .is_none_or(|signal| signal.width == 1)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `index` is a constant, also one that names no bit: x, or past 64
+/// bits (§11.5.1).
+fn is_constant_index(elab: &ElaboratedModule, index: &Expression) -> bool {
+    let mut constant = true;
+    for_each_sub_expr(index, &mut |e| match &e.kind {
+        ExprKind::Ident(h) => {
+            let name = &h.path[0].name.name;
+            constant &= h.path.len() == 1 && elab.parameters.contains_key(name);
+        }
+        ExprKind::Call(_) | ExprKind::SystemCall(_) | ExprKind::MemberAccess(_) => {
+            constant = false;
+        }
+        _ => {}
+    });
+    constant || const_eval_i64_with_params(index, Some(&elab.parameters)).is_some()
+}
+
+/// The hidden net of input terminal `index` of the UDP instance `inst_path`,
+/// driven by the terminal's expression.
+fn udp_terminal_net(
+    elab: &mut ElaboratedModule,
+    inst_path: &str,
+    index: usize,
+    terminal: &Expression,
+) -> Expression {
+    let mut name = format!("{inst_path}.__xz_terminal_{index}");
+    while elab.signals.contains_key(&name) {
+        name.push('_');
+    }
+    store_implicit_net(elab, name.clone(), NetType::Wire);
+    elab.implicit_nets.remove(&name);
+    let mut net = make_ident_expr(&name);
+    net.span = terminal.span;
+    elab.continuous_assigns.push(ContinuousAssignment::with_extras(
+        net.clone(),
+        terminal.clone(),
+        0,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ));
+    net
 }
 
 /// A plain decimal integer-literal expression (for synthesized bit-selects).

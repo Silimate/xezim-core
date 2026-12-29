@@ -1119,11 +1119,15 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
     use crate::ast::expr::{ExprKind, Expression, RangeKind};
     use crate::ast::stmt::{Statement, StatementKind};
 
-    /// The value of a constant expression; `locals` holds the parameters
-    /// that the enclosing blocks declare (§6.20.1).
-    fn const_value(e: &Expression, elab: &ElaboratedModule, locals: &HashMap<String, Value>) -> Option<i64> {
-        let env = ParamEnv::Overlay { base: &elab.parameters, top: locals };
-        const_eval_i64_with_params_env(e, Some(&env))
+    // A variable can hide a module parameter as well as a block parameter.
+    // Copy the visible environment only when the block changes a binding.
+    fn const_value(e: &Expression, locals: &HashMap<String, Value>, elab: &ElaboratedModule) -> Option<i64> {
+        if expr_mentions_bits(e) {
+            let bound = prebind_bits_of_signals(e, &elab.signals, locals, "", &elab.typedefs,
+                &elab.typedef_types, &elab.packed_struct_fields, &elab.arrays);
+            return const_eval_i64_with_params(&bound, Some(locals));
+        }
+        const_eval_i64_with_params(e, Some(locals))
     }
     /// The rule applies to a PACKED vector only. A queue, dynamic, unpacked
     /// or associative array, and a string, take variable slice bounds
@@ -1158,7 +1162,7 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
                 }
                 match kind {
                     RangeKind::Constant => {
-                        if const_value(left, elab, locals).is_none() || const_value(right, elab, locals).is_none() {
+                        if const_value(left, locals, elab).is_none() || const_value(right, locals, elab).is_none() {
                             return Err(span_error(
                                 elab,
                                 e.span,
@@ -1169,7 +1173,7 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
                         }
                     }
                     RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                        if const_value(right, elab, locals).is_none() {
+                        if const_value(right, locals, elab).is_none() {
                             return Err(span_error(
                                 elab,
                                 e.span,
@@ -1284,13 +1288,33 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
                 for x in stmts {
                     if let StatementKind::ParamDecl { declarators, .. } = &x.kind {
                         for d in declarators {
-                            // Any value will do for one that can't be folded
-                            // here: the declaration makes it a constant.
+                            // An unresolved initializer cannot prove that a
+                            // select is constant, even when an outer name is.
                             let init = d.init.as_ref();
-                            let v = init.and_then(|e| const_value(e, elab, &inner)).unwrap_or(1);
-                            let mut value = Value::from_u64(v as u64, 64);
-                            value.is_signed = true;
-                            inner.to_mut().insert(d.name.name.clone(), value);
+                            let v = init.and_then(|e| const_value(e, &inner, elab));
+                            // silimate: unless it names no variable: then the
+                            // parameter is constant, only not folded here
+                            // (`int'(R)` of a real `R`), and any value will do
+                            // (§6.20.1, §11.5.1)
+                            let v = v.or_else(|| {
+                                let mut variable = false;
+                                for_each_sub_expr(init?, &mut |x| {
+                                    if let ExprKind::Ident(h) = &x.kind {
+                                        let n = &h.path[0].name.name;
+                                        variable |= h.path.len() == 1
+                                            && !inner.contains_key(n)
+                                            && elab.signals.contains_key(n);
+                                    }
+                                });
+                                (!variable).then_some(1)
+                            });
+                            if let Some(v) = v {
+                                let mut value = Value::from_u64(v as u64, 64);
+                                value.is_signed = true;
+                                inner.to_mut().insert(d.name.name.clone(), value);
+                            } else if inner.contains_key(&d.name.name) {
+                                inner.to_mut().remove(&d.name.name);
+                            }
                         }
                     }
                     // §23.9: a variable hides an outer block's parameter of the
@@ -1311,7 +1335,7 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
             _ => Ok(()),
         }
     }
-    let locals = &HashMap::default();
+    let locals = &elab.parameters;
     for ca in &elab.continuous_assigns {
         walk_expr(&ca.lhs_expr(), elab, locals)?;
         walk_expr(&ca.rhs_expr(), elab, locals)?;

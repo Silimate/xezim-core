@@ -5,8 +5,16 @@ use super::{Parser, compact_syntax_list};
 use crate::ast::Identifier;
 use crate::ast::Span;
 use crate::ast::expr::*;
+use crate::ast::stmt::Edge;
 use crate::diagnostics::Diagnostic;
 use crate::lexer::token::TokenKind;
+
+/// Table 16-3 (§16.12): the operand of `always`, `s_eventually`, `if`-`else`
+/// and the abort operators, the lowest of all, extends as far right as it can
+/// (`if (c) a |-> b` guards the whole implication).
+const SVA_PROPERTY_OPERAND: u8 = 1;
+/// The operand of `not` and `nexttime`, which bind tighter than `and`.
+const SVA_NOT_OPERAND: u8 = 5;
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_expression(&mut self) -> Expression {
@@ -680,6 +688,7 @@ impl<'a> Parser<'a> {
             // Member access: .ident, a keyword member (arr.and,
             // arr.unique), or a legacy-named member (u.int).
             if self.at(TokenKind::Dot) {
+                self.diagnose_class_new_receiver(&lhs);
                 self.bump();
                 let member = self.parse_binding_name();
                 // Method call: .method(args)
@@ -2225,12 +2234,12 @@ impl<'a> Parser<'a> {
                         .to_string(),
                 );
                 self.bump();
-                self.parse_expr_bp(3)
+                self.parse_expr_bp(SVA_PROPERTY_OPERAND)
             }
             TokenKind::KwS_eventually => {
                 let start = self.current_span().start;
                 self.bump();
-                let operand = self.parse_expr_bp(3);
+                let operand = self.parse_expr_bp(SVA_PROPERTY_OPERAND);
                 Expression::new(
                     ExprKind::Unary {
                         op: UnaryOp::SEventually,
@@ -2249,7 +2258,7 @@ impl<'a> Parser<'a> {
             TokenKind::KwS_always | TokenKind::KwAlways => {
                 let start = self.current_span().start;
                 self.bump();
-                let operand = self.parse_expr_bp(3);
+                let operand = self.parse_expr_bp(SVA_PROPERTY_OPERAND);
                 Expression::new(
                     ExprKind::Unary {
                         op: UnaryOp::SAlways,
@@ -2274,7 +2283,7 @@ impl<'a> Parser<'a> {
                 } else {
                     Self::sva_int("1", self.span_from(start))
                 };
-                let operand = self.parse_expr_bp(3);
+                let operand = self.parse_expr_bp(SVA_NOT_OPERAND);
                 let span = self.span_from(start);
                 let strong = strong && !Self::sva_property_ast(&operand);
                 let delayed = Self::sva_bin(BinaryOp::HashHash, count, operand, span);
@@ -2296,7 +2305,7 @@ impl<'a> Parser<'a> {
             TokenKind::KwNot => {
                 let start = self.current_span().start;
                 self.bump();
-                let operand = self.parse_expr_bp(3);
+                let operand = self.parse_expr_bp(SVA_NOT_OPERAND);
                 Self::sva_marker("$sva_not", vec![operand], self.span_from(start))
             }
             TokenKind::KwFirst_match => {
@@ -2378,7 +2387,7 @@ impl<'a> Parser<'a> {
                 }
                 let cond = self.parse_expr_bp(0);
                 let _ = self.eat(TokenKind::RParen);
-                let then_p = self.parse_expr_bp(3);
+                let then_p = self.parse_expr_bp(SVA_PROPERTY_OPERAND);
                 let then_arm = Expression::new(
                     ExprKind::Binary {
                         op: BinaryOp::OrMinusArrow,
@@ -2391,7 +2400,7 @@ impl<'a> Parser<'a> {
                     return then_arm;
                 }
                 self.bump();
-                let else_p = self.parse_expr_bp(3);
+                let else_p = self.parse_expr_bp(SVA_PROPERTY_OPERAND);
                 let not_cond = Expression::new(
                     ExprKind::Unary {
                         op: UnaryOp::LogNot,
@@ -2872,6 +2881,117 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// §16.8, §17.2, A.2.10: does an event expression start here, as the
+    /// actual or the default of a formal of type `event`? An ordinary
+    /// expression holds no edge keyword outside the parentheses of a call, so
+    /// one before the end of the argument decides (`posedge clk`,
+    /// `rst or negedge clk`, `(posedge clk iff en)`).
+    pub(super) fn at_event_actual(&self) -> bool {
+        let edge = |k: TokenKind| {
+            matches!(k, TokenKind::KwPosedge | TokenKind::KwNegedge | TokenKind::KwEdge)
+        };
+        let mut n = 0;
+        while self.kind_ahead(n) == TokenKind::LParen {
+            n += 1;
+        }
+        if edge(self.kind_ahead(n)) {
+            return true;
+        }
+        let mut depth = 0usize;
+        for n in 0.. {
+            match self.kind_ahead(n) {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                TokenKind::Comma | TokenKind::Semicolon | TokenKind::At if depth == 0 => {
+                    return false;
+                }
+                TokenKind::Eof => return false,
+                k if depth == 0 && edge(k) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// §16.8.2, §17.2, A.2.10: an event expression as the actual argument of a
+    /// formal of type `event`, `q(posedge clk or negedge rst iff en)`. It is
+    /// carried as marker calls: `$__posedge(e)`, `$__negedge(e)` or
+    /// `$__edge(e)` for an edge, `$__event(e)` for any change, each with the
+    /// `iff` guard as a second argument, and `$__event_or(...)` around the
+    /// terms of a list. Substituting the formal into an event control turns
+    /// them back into its terms.
+    pub(super) fn parse_event_actual(&mut self) -> Expression {
+        let start = self.current_span().start;
+        // An operand is an expression, not a sequence: `or` after it is not a
+        // sequence operator.
+        let saved_sva = std::mem::replace(&mut self.in_sva_seq, false);
+        let mut events = self.parse_event_expression_term();
+        while self.eat(TokenKind::KwOr).is_some() {
+            events.extend(self.parse_event_expression_term());
+        }
+        self.in_sva_seq = saved_sva;
+        let marker = |name: &str, args, span| {
+            Expression::new(
+                ExprKind::SystemCall(Box::new(SystemCallData { name: name.to_string(), args })),
+                span,
+            )
+        };
+        let mut terms: Vec<Expression> = events
+            .into_iter()
+            .map(|event| {
+                let name = match event.edge {
+                    Some(Edge::Posedge) => "$__posedge",
+                    Some(Edge::Negedge) => "$__negedge",
+                    Some(Edge::Edge) => "$__edge",
+                    None => "$__event",
+                };
+                let args = std::iter::once(event.expr).chain(event.iff).collect();
+                marker(name, args, event.span)
+            })
+            .collect();
+        if terms.len() == 1 {
+            terms.remove(0)
+        } else {
+            marker("$__event_or", terms, self.span_from(start))
+        }
+    }
+
+    /// §8.7/A.2.4: `class_new` (`new`, `new(args)`, `new src`,
+    /// `Class::new(args)`) is not an expression — it appears only as an
+    /// assignment right-hand side or a declaration initializer, where the
+    /// left-hand side determines the type. A member selected on it
+    /// (`(new txn).set_addr(7)`) therefore has no legal meaning; it used
+    /// to parse and evaluate to a null handle.
+    fn diagnose_class_new_receiver(&mut self, lhs: &Expression) {
+        // §5.6.1: parse_identifier strips the backslash from an escaped
+        // identifier, but its source span still includes it.
+        fn keyword(id: &crate::ast::Identifier) -> bool {
+            id.name == "new" && id.span.end.checked_sub(id.span.start) == Some(3)
+        }
+        fn is_class_new(e: &Expression) -> bool {
+            match &e.kind {
+                ExprKind::Paren(inner) => is_class_new(inner),
+                ExprKind::ShallowCopy { .. } => true,
+                ExprKind::Ident(h) => h.path.len() == 1 && keyword(&h.path[0].name),
+                ExprKind::MemberAccess(bx) => keyword(&bx.member),
+                ExprKind::Call(bx) => is_class_new(&bx.func),
+                _ => false,
+            }
+        }
+        if crate::strict_checks() && is_class_new(lhs) {
+            self.diagnostics.push(Diagnostic::error(
+                "a class constructor ('new') is not an expression and cannot \
+                 be the receiver of a member select (IEEE 1800 §8.7)",
+                lhs.span,
+            ));
+        }
+    }
+
     pub(super) fn parse_call_args(&mut self) -> Vec<Expression> {
         self.parse_call_args_inner(false)
     }
@@ -2932,7 +3052,9 @@ impl<'a> Parser<'a> {
             } else if self.eat(TokenKind::Dot).is_some() {
                 let name = self.parse_binding_name();
                 let expr = if self.eat(TokenKind::LParen).is_some() {
-                    let e = if !self.at(TokenKind::RParen) {
+                    let e = if self.in_sva_seq && !sampled_clock && self.at_event_actual() {
+                        Some(Box::new(self.parse_event_actual()))
+                    } else if !self.at(TokenKind::RParen) {
                         Some(Box::new(self.parse_expression()))
                     } else {
                         None
@@ -2946,6 +3068,8 @@ impl<'a> Parser<'a> {
                     ExprKind::NamedArg(Box::new(NamedArgData { name, expr })),
                     self.span_from(start),
                 ));
+            } else if self.in_sva_seq && !sampled_clock && self.at_event_actual() {
+                args.push(self.parse_event_actual());
             } else {
                 // §16.9.3: arguments are expressions even inside a property;
                 // an explicit @ clock is a sampled-function argument here.
@@ -3498,8 +3622,12 @@ impl<'a> Parser<'a> {
         };
         self.expect(TokenKind::RBracket);
         let unbounded = matches!(hi.kind, ExprKind::Dollar);
-        let operand = self.parse_expr_bp(3);
+        let operand = self.parse_expr_bp(SVA_PROPERTY_OPERAND);
         let span = self.span_from(start);
+        let operand = match kind {
+            TokenKind::KwAlways | TokenKind::KwS_always => Self::sva_boolean_property(operand),
+            _ => operand,
+        };
         match kind {
             TokenKind::KwEventually | TokenKind::KwS_eventually => {
                 if kind == TokenKind::KwEventually && unbounded {
@@ -3566,6 +3694,42 @@ impl<'a> Parser<'a> {
                 };
                 Self::sva_marker(marker, vec![delayed], span)
             }
+        }
+    }
+
+    /// `e` with each `and`, `or` and `|->` of Boolean operands written as the
+    /// Boolean it is at one clock tick. A property built from these alone is
+    /// decided within the tick, so `always [m:n]` can repeat it.
+    fn sva_boolean_property(e: Expression) -> Expression {
+        let span = e.span;
+        match e.kind {
+            ExprKind::Paren(x) => {
+                Expression::new(ExprKind::Paren(Box::new(Self::sva_boolean_property(*x))), span)
+            }
+            ExprKind::Binary { op, left, right }
+                if matches!(op, BinaryOp::SvaAnd | BinaryOp::SeqOr | BinaryOp::OrMinusArrow) =>
+            {
+                let left = Self::sva_boolean_property(*left);
+                let right = Self::sva_boolean_property(*right);
+                if Self::sva_temporal_ast(&left) || Self::sva_temporal_ast(&right) {
+                    return Self::sva_bin(op, left, right, span);
+                }
+                match op {
+                    BinaryOp::SvaAnd => Self::sva_bin(BinaryOp::LogAnd, left, right, span),
+                    BinaryOp::SeqOr => Self::sva_bin(BinaryOp::LogOr, left, right, span),
+                    // An antecedent that is x does not match.
+                    _ => {
+                        let unmatched = Self::sva_bin(
+                            BinaryOp::CaseNeq,
+                            Self::sva_not(left, span),
+                            Self::sva_int("0", span),
+                            span,
+                        );
+                        Self::sva_bin(BinaryOp::LogOr, unmatched, right, span)
+                    }
+                }
+            }
+            kind => Expression::new(kind, span),
         }
     }
 
@@ -3704,7 +3868,7 @@ impl<'a> Parser<'a> {
         }
         let cond = self.parse_expr_bp(0);
         self.expect(TokenKind::RParen);
-        let body = self.parse_expr_bp(1);
+        let body = self.parse_expr_bp(SVA_PROPERTY_OPERAND);
         Self::sva_marker(marker, vec![cond, body], self.span_from(start))
     }
 
@@ -3862,7 +4026,9 @@ impl<'a> Parser<'a> {
             // `until` / `s_until` over `(left and right)` by the infix loop.
             TokenKind::KwUntil_with => Some((BinaryOp::Until, 2, 3)),
             TokenKind::KwS_until_with => Some((BinaryOp::SUntil, 2, 3)),
-            TokenKind::KwIntersect => Some((BinaryOp::Intersect, 4, 5)),
+            // silimate: tighter than `and`, so `not a intersect b` is
+            // `not (a intersect b)` (§16.9.6, Table 16-3)
+            TokenKind::KwIntersect => Some((BinaryOp::Intersect, 5, 6)),
             // §16.9 sequence `and`/`or` — only inside a property/sequence body
             // (the `in_sva_seq` flag), else `or` is an event-list separator and
             // `and` a gate primitive. Bind just above intersect/below throughout.

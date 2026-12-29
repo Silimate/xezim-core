@@ -32,7 +32,7 @@ mod exported_tasks;
 pub use exported_tasks::resolve_exported_tasks;
 mod module_class_scope;
 mod net_drivers;
-use net_drivers::{cont_assign_has_own_delay, cont_assign_net_span, fixed_net_cell};
+use net_drivers::{cont_assign_delays_are_zero, cont_assign_net_span, fixed_net_cell};
 pub use net_drivers::{
     apply_alias_overlays, apply_net_delays, continuous_assign_delay_select, resolve_bidirectional_switches,
     resolve_multi_driver_nets, stage_delayed_sdf_inputs, unify_alias_nets,
@@ -43,6 +43,8 @@ mod prepared_bodies;
 #[cfg(test)]
 mod prepared_bodies_tests;
 pub(crate) mod unit_storage;
+#[cfg(test)]
+mod upward_path_heads_tests;
 #[cfg(test)]
 mod upward_scopes_tests;
 pub(crate) mod relaxed_static;
@@ -63,6 +65,7 @@ mod collections;
 mod const_exprs;
 mod const_functions;
 mod const_int;
+mod const_methods;
 mod const_tls;
 mod const_values;
 mod decl_shapes;
@@ -72,7 +75,9 @@ mod defparams;
 mod delays;
 mod dpi_covergroups;
 mod driver_conflicts;
-pub(crate) use driver_conflicts::validate_inlined_procedural_drivers;
+pub(crate) use driver_conflicts::{
+    validate_inlined_procedural_drivers, validate_pending_cont_assigns,
+};
 mod enums;
 mod expr_rewrite;
 mod expr_typing;
@@ -81,6 +86,8 @@ mod fork_checks;
 pub use fork_checks::validate_class_fork_rules;
 mod gates;
 mod gen_renames;
+mod elab_system_tasks;
+use elab_system_tasks::record_elab_system_task;
 mod generate;
 mod hier_names;
 mod legacy_initializers;
@@ -133,6 +140,7 @@ pub use class_typedefs::*;
 pub use classes::*;
 pub use collections::*;
 use const_exprs::*;
+use const_methods::*;
 pub(crate) use const_functions::*;
 pub use const_int::*;
 pub use const_tls::*;
@@ -1108,7 +1116,9 @@ pub type DelayExpressions = Box<[Option<Expression>; 3]>;
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ContinuousAssignDelays {
     /// §10.3.3 fall delay (transition to 0) when it differs in form from
-    /// `delay`; `None` for the single-delay form.
+    /// `delay`; `None` for the single-delay form, except that an explicit
+    /// zero delay (`#0`) is kept as `#(0, 0)`, `Some(0)`, so it stays
+    /// distinct from no delay (§4.9.1).
     pub delay_fall: Option<u64>,
     /// §10.3.3 turn-off delay (transition to z).
     pub delay_off: Option<u64>,
@@ -1752,52 +1762,6 @@ pub struct UdpInstance {
     pub span: crate::ast::Span,
 }
 
-/// IEEE 1800-2017 §31 timing check of one instance, flattened: terminals,
-/// conditions and the notifier are rewritten into the parent namespace (the
-/// simulator resolves them like a UDP terminal), and the limit and flag
-/// arguments are evaluated.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct TimingCheckInstance {
-    /// System task name (`$setuphold`).
-    pub name: String,
-    /// Instance scope (`u_a.u_b`), empty for the top module.
-    pub scope: String,
-    /// Module definition (locates its source file for diagnostics).
-    pub def_name: String,
-    /// Arguments in source order, `None` where omitted.
-    pub args: Vec<Option<crate::ast::decl::TimingCheckArg>>,
-    /// Per argument: a limit in simulation ticks, or an integer flag
-    /// (`timing_check_limit_args` / `timing_check_flag_args`).
-    pub consts: Vec<Option<i64>>,
-    pub span: crate::ast::Span,
-}
-
-/// One §30.4 module path into a destination net, flattened.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ModulePath {
-    /// §30.5 delay per output transition, in ticks, in Table 30-3 order:
-    /// 0->1, 1->0, 0->z, z->1, 1->z, z->0, 0->x, x->1, 1->x, x->0, x->z,
-    /// z->x (see `path_transition_index`).
-    pub delays: [u64; 12],
-    /// Input terminals, flat names.
-    pub srcs: Vec<String>,
-    /// §30.4.4 condition in the flat namespace; `None` = always enabled.
-    pub cond: Option<Expression>,
-    /// Unqualified condition and input edge for SDF path matching.
-    pub cond_text: Option<String>,
-    pub edge: Option<String>,
-    /// §30.4.4.3 `ifnone`: enabled only while no conditional path from the
-    /// same input is.
-    pub ifnone: bool,
-    /// §30.7.1 `PATHPULSE$` reject and error limits, in ticks.
-    #[serde(default)]
-    pub pulse_limits: Option<[u64; 2]>,
-    /// §30.7.4 pulse style of the output (`PULSE_ONDETECT`,
-    /// `PULSE_SHOWCANCELLED`).
-    #[serde(default)]
-    pub pulse_style: u8,
-}
-
 /// An always block for combinatorial logic.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AlwaysBlock {
@@ -1809,6 +1773,22 @@ pub struct AlwaysBlock {
     /// signal's name fails when a port-connected clock collapses to the
     /// parent's signal.
     #[serde(default)]
+    pub scope: String,
+}
+
+/// IEEE 1800-2023 §20.11: an elaboration system task (`$fatal`, `$error`,
+/// `$warning`, `$info`) at module or generate level that elaboration took:
+/// a module item of the design, or of a generate block the design selected.
+/// The simulator reports each one, in elaboration order, before time 0, and
+/// runs nothing after a `$fatal` or `$error` one.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ElabSystemTaskCall {
+    /// `$fatal`, `$error`, `$warning` or `$info`.
+    pub name: String,
+    /// The arguments in the item's scope, each constant one folded to a literal.
+    pub args: Vec<Expression>,
+    /// Hierarchical scope of the item relative to the root (`u.L[1].c`), empty
+    /// for an item of the root module itself.
     pub scope: String,
 }
 
@@ -2750,7 +2730,8 @@ pub struct ElaboratedClass {
     pub assoc_key_struct_props: HashMap<String, DataType>,
     #[serde(default)]
     pub static_assoc_key_struct_props: HashMap<String, DataType>,
-    /// §8.25: the KEY type of an instance assoc member whose packed range
+    /// §20.6.1: integral atom keys of static and instance associative properties.
+    /// Also §8.25: the key type of an instance assoc member whose packed range
     /// depends on a class parameter (`logic [7:0] m[a_t]` with
     /// `typedef logic [AW-1:0] a_t;`). `assoc_index_props` holds the width at
     /// the DEFAULT parameters; construction re-sizes the key from this type
@@ -2947,6 +2928,14 @@ pub struct ElaboratedModule {
     pub tick_s: f64,
     /// Default structural-delay mode carried by a user-written artifact.
     pub artifact_delay_mode: Option<u8>,
+    /// Source span and instance scope of each folded driver in net order.
+    /// Instances of one module share spans, even on the same resolved net.
+    #[serde(default)]
+    pub resolved_driver_scopes: crate::hasher::HashMap<String, Vec<(u32, u32, std::sync::Arc<str>)>>,
+    /// Annex E.4–E.7: the `delay_mode_*` directive each module definition
+    /// was declared under (codes of `sv_parser::DELAY_MODE_DIRECTIVES`).
+    #[serde(default)]
+    pub module_delay_modes: crate::hasher::HashMap<String, u8>,
     /// Whether the compile command disabled specify paths and checks.
     pub artifact_nospecify: bool,
     pub signals: SharedNameMap<Signal>,
@@ -3003,10 +2992,26 @@ pub struct ElaboratedModule {
     /// max-time exit) and before any VCD/coverage flush.
     #[serde(default)]
     pub final_blocks: Vec<InitialBlock>,
+    /// §20.11 elaboration system tasks, in elaboration order.
+    #[serde(default)]
+    pub elab_system_tasks: Vec<ElabSystemTaskCall>,
     /// True while elaborating the top-level items (or generate blocks) of an
     /// `automatic` module, interface, or program (§6.21). Not serialized.
     #[serde(skip)]
     pub(crate) default_automatic: bool,
+    /// §18.3/§23.9: the direct-item, port and header-parameter names of the
+    /// definition being elaborated, for validating a class declared in it
+    /// (or in a generate/checker scope inside it) against its enclosing
+    /// scope only. Set once per `elaborate_module_with_defs`; not serialized.
+    #[serde(skip)]
+    pub(crate) constraint_scope_names: HashSet<String>,
+    /// §18.3/§23.9: the direct-item names of each generate/checker scope
+    /// enclosing the item slice being elaborated, outermost first, so a
+    /// class in a nested generate block still sees the outer block's
+    /// declarations (and its genvar). Pushed/popped by the generate and
+    /// checker elaborators; not serialized.
+    #[serde(skip)]
+    pub(crate) constraint_scope_stack: Vec<HashSet<String>>,
     /// Static/package-scope variable initializers. Scheduled at time 0 ahead of
     /// any `initial` block (and the lazy-prefix `pending_initial`), so package
     /// globals (e.g. riscv-dv's `supported_isa[$] = {...}`) are populated before
@@ -3216,6 +3221,8 @@ pub struct ElaboratedModule {
     /// 2D unpacked arrays: name -> ((dim1_lo,dim1_hi),(dim2_lo,dim2_hi),elem_width).
     pub arrays_2d: HashMap<String, ((i64, i64), (i64, i64), u32)>,
     pub packages: HashSet<String>,
+    /// §23.9: package and compilation-unit types indexed by Bound::external_type.
+    pub external_type_keys: Vec<String>,
     /// §26.3: declaring package of each package-scope subroutine's BARE key
     /// (`name` → `pkg`). Used by the runtime to keep a bare sibling call from
     /// inside a package subroutine in ITS package when two packages contest
@@ -3908,6 +3915,8 @@ impl ElaboratedModule {
             default_net_types: HashMap::default(),
             tick_s: default_tick_s(),
             artifact_delay_mode: None,
+            resolved_driver_scopes: Default::default(),
+            module_delay_modes: Default::default(),
             artifact_nospecify: false,
             signals: SharedNameMap::default(),
             typed_decls: HashMap::default(),
@@ -3923,7 +3932,10 @@ impl ElaboratedModule {
             always_blocks: Vec::new(),
             initial_blocks: Vec::new(),
             final_blocks: Vec::new(),
+            elab_system_tasks: Vec::new(),
             default_automatic: false,
+            constraint_scope_names: HashSet::default(),
+            constraint_scope_stack: Vec::new(),
             static_init_blocks: Vec::new(),
             late_static_init_blocks: Vec::new(),
             program_initial_blocks: Vec::new(),
@@ -3976,6 +3988,7 @@ impl ElaboratedModule {
             queue_vars: HashSet::default(),
             arrays_2d: HashMap::default(),
             packages: HashSet::default(),
+            external_type_keys: Vec::new(),
             pkg_subr_owner: HashMap::default(),
             pkg_var_decls: HashMap::default(),
             pkg_var_init_blocks: Vec::new(),

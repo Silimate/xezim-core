@@ -3,6 +3,7 @@
 mod case_optional_storage;
 mod chapter6_strength_syntax;
 mod checker_free_variable;
+mod config_design_unterminated;
 mod constructor_call_arguments_1643;
 mod dist_default;
 mod formal_type_inheritance;
@@ -20,6 +21,7 @@ mod paren_size_cast;
 mod parenless_subroutine_call;
 mod port_decl_escaped_name_after_type;
 mod prototype_return_packed_dims;
+mod wait_order_event_names;
 mod size_probe;
 mod solve_before_size;
 mod tf_body_port_packed_user_type;

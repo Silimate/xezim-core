@@ -340,11 +340,19 @@ fn block_parameters_bound_a_part_select() {
         "initial begin localparam HI = 3; $display(d[HI:0]); end",
         "always_comb begin localparam N = W / 2, HI = N - 1; if (d[HI:0] != 0) begin n = d[HI+1 -: N]; end end",
         "initial begin localparam HI = $clog2(W); begin localparam LO = HI - 2; d[HI:LO] = 0; end end",
+        // silimate: constants that the check does not fold
+        "initial begin localparam real R = 3.0; localparam int HI = int'(R); $display(d[HI:0]); end",
+        "initial begin localparam HI = \"A\" - 62; $display(d[HI:0]); end",
+        // /silimate
     ] {
         elaborate(body).unwrap_or_else(|e| panic!("{body}: {e}"));
     }
     for body in [
         "initial $display(d[n:0]);",
+        "initial begin int W; $display(d[W:0]); end",
+        "initial begin localparam HI=n; $display(d[HI:0]); end",
+        "initial begin localparam W=3; begin int W; $display(d[W:0]); end end",
+        "program p; initial begin int W; $display(d[W:0]); end endprogram",
         "initial begin begin localparam HI = 3; end $display(d[HI:0]); end",
         "initial begin localparam LO = 0; $display(d[n:LO]); end",
         "initial begin localparam HI = 3; begin int HI; $display(d[HI:0]); end end",
