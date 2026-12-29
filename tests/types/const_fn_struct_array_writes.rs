@@ -8,13 +8,17 @@
 //! A function with a variable that the evaluator does not read as declared
 //! (a signed member, a member with elements) is left to the run time.
 //!
-//! Every expected value agrees with the run-time value of Verilator 5.046.
+//! Every expected value agrees with the run-time value of Verilator 5.046,
+//! but for two that follow §11.5.1 and §11.4.3 instead: it writes a part of
+//! the array at an index that is x or out of range, and a step of a variable
+//! with x bits gives it a known value there.
 
 const TYPES: &str = "\
   typedef struct packed { logic v; logic [7:0] a; } r_t;
   typedef r_t [2:0] map_t;
   typedef r_t [0:2] up_t;
   typedef r_t [4:2] high_t;
+  typedef r_t [-1:-3] below_t;
   typedef enum logic [1:0] { OFF, SLOW, FAST = 3 } mode_t;
   typedef struct packed { mode_t k; r_t r; logic [3:0] z; } n_t;
   function automatic int twice(int n); return 2 * n; endfunction
@@ -193,6 +197,59 @@ endmodule
     );
 }
 
+/// §10.9.1, §13.5: a pattern as the actual of such an array stands for all of
+/// its elements, also for a function that does not read them.
+#[test]
+fn a_pattern_as_an_argument() {
+    let calls = [
+        ("seven('{default: '1})", 7),
+        ("seven('{'{1, 2}, '{1, 3}, '{1, 4}})", 7),
+        ("seven('{default: '0})", 7),
+        ("seven(M)", 7),
+        ("beside('{default: '1}, '{1, 6})", 6),
+        ("total('{default: '1})", 765),
+        ("total('{'{1, 2}, '{1, 3}, '{1, 4}})", 9),
+        ("total('{2: '{1, 2}, 0: '{a: 9, v: 1}, default: '0})", 11),
+        ("total('{default: '{1, W}})", 12),
+        ("total('{default: '0})", 0),
+        ("total(M)", 355),
+        ("last('{'{1, 2}, '{1, 3}, '{1, 4}})", 2),
+        ("last_up('{'{1, 2}, '{1, 3}, '{1, 4}})", 4),
+    ];
+    let functions = "
+  function automatic int seven(map_t m); return 7; endfunction
+  function automatic int beside(map_t m, r_t r); return r.a; endfunction
+  function automatic int last(map_t m); return m[2].a; endfunction
+  function automatic int last_up(up_t m); return m[2].a; endfunction
+";
+    let mut items = String::from("  localparam int W = 4;\n");
+    for (i, (call, want)) in calls.iter().enumerate() {
+        items += &format!(
+            "  localparam int L{i} = {call};\n  if ({call} == {want}) begin : g{i} logic hit; end\n"
+        );
+    }
+    let own = format!("{TYPES}{functions}  localparam map_t M = 27'h5a3c917;\n");
+    for (prefix, src) in [
+        (
+            "",
+            format!("package p;\n{own}endpackage\nmodule top; import p::*;\n{items}endmodule\n"),
+        ),
+        ("", format!("module top;\n{own}{items}endmodule\n")),
+        (
+            "u.",
+            format!("module kid;\n{own}{items}endmodule\nmodule top; kid u(); endmodule\n"),
+        ),
+    ] {
+        let m = elaborate(src.clone());
+        for (i, (call, want)) in calls.iter().enumerate() {
+            let got = m.parameters.get(&format!("{prefix}L{i}"));
+            assert_eq!(got.and_then(|v| v.to_i64()), Some(*want), "{call} in {src}");
+            let hit = m.signals.contains_key(&format!("{prefix}g{i}.hit"));
+            assert!(hit, "if ({call}) in {src}");
+        }
+    }
+}
+
 /// §23.9: a vector of a called function that has the name of the caller's
 /// array is not one: its index selects a bit.
 #[test]
@@ -250,11 +307,53 @@ fn an_index_out_of_range() {
             "map_t m; logic [1:0] k; m = 27'h5a3c917; k = 'x; m[k] = '0; return m;",
             0x5a3c917,
         ),
+        (
+            "map_t",
+            "map_t m; logic [1:0] k; m = 27'h5a3c917; k = 2'bz1; m[k] = '0; m[2'b0x] = '{1, 2}; return m;",
+            0x5a3c917,
+        ),
     ]);
 }
 
-/// §11.4.2: a step keeps the width and the sign of a variable beside such an
-/// array.
+/// §11.5.1: every bit of an index counts, and its sign only when it is signed.
+#[test]
+fn an_index_wider_than_the_array_needs() {
+    check(&[
+        (
+            "map_t",
+            "map_t m; m = 27'h5a3c917; m[72'h100000000000000000] = '{1, 2}; return m;",
+            0x5a3c917,
+        ),
+        (
+            "map_t",
+            "map_t m; logic [71:0] k; m = 27'h5a3c917; k = 72'h100000000000000001; m[k] = '0; return m;",
+            0x5a3c917,
+        ),
+        (
+            "map_t",
+            "map_t m; logic [71:0] k; m = 27'h5a3c917; k = 1; m[k] = '{1, 2}; return m;",
+            0x5a20517,
+        ),
+        (
+            "below_t",
+            "below_t m; logic [63:0] k; m = 27'h5a3c917; k = 64'hfffffffffffffffe; m[k] = '{1, 2}; return m;",
+            0x5a3c917,
+        ),
+        (
+            "below_t",
+            "below_t m; logic signed [71:0] k; m = 27'h5a3c917; k = -2; m[k] = '{1, 2}; return m;",
+            0x5a20517,
+        ),
+        (
+            "below_t",
+            "below_t m; int k; m = 27'h5a3c917; k = -2; m[k] = '{1, 2}; return m;",
+            0x5a20517,
+        ),
+    ]);
+}
+
+/// §11.4.2, §11.4.3: a step keeps the width and the sign of a variable beside
+/// such an array, and makes one with x bits x.
 #[test]
 fn a_step_of_another_variable() {
     check(&[
@@ -272,6 +371,43 @@ fn a_step_of_another_variable() {
             "int",
             "map_t m; logic [71:0] w; m = '0; w = 0; w--; m[1] = 1; return 4 * w[71] + 2 * (w > 1) + m[1];",
             7,
+        ),
+        (
+            "logic [71:0]",
+            "map_t m; logic [71:0] w; m = '0; w = 72'h800000000000000000; w++; return w;",
+            0x800000000000000001,
+        ),
+        (
+            "logic [71:0]",
+            "map_t m; logic [71:0] w; m = '0; w = 72'h800000000000000000; --w; return w;",
+            0x7fffffffffffffffff,
+        ),
+        (
+            "logic [71:0]",
+            "map_t m; logic [71:0] w; m = '0; w = '1; ++w; return w;",
+            0,
+        ),
+        (
+            "logic [63:0]",
+            "map_t m; longint w; m = '0; w = 64'h7fffffffffffffff; w++; return w;",
+            0x8000000000000000,
+        ),
+        (
+            "logic [63:0]",
+            "map_t m; longint w; m = '0; w = 64'h8000000000000000; w--; return w;",
+            0x7fffffffffffffff,
+        ),
+        (
+            "int",
+            "map_t m; int c; m = '0; c = 0;\n\
+             for (logic [71:0] w = 72'h800000000000000001; w > 72'h7ffffffffffffffffe; w--) c++;\n\
+             return c;",
+            3,
+        ),
+        (
+            "int",
+            "map_t m; logic [3:0] w; m = '0; w = 4'b1x01; w++; return w === 4'bxxxx ? 1 : 2;",
+            1,
         ),
     ]);
 }
