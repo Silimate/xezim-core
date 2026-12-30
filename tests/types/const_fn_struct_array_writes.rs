@@ -11,7 +11,8 @@
 //! Every expected value agrees with the run-time value of Verilator 5.046,
 //! but for two that follow §11.5.1 and §11.4.3 instead: it writes a part of
 //! the array at an index that is x or out of range, and a step of a variable
-//! with x bits gives it a known value there.
+//! with x bits gives it a known value there. It has no x or z for the tests
+//! that are about them, which follow §6.11.2 and §7.2.1.
 
 const TYPES: &str = "\
   typedef struct packed { logic v; logic [7:0] a; } r_t;
@@ -21,7 +22,18 @@ const TYPES: &str = "\
   typedef r_t [-1:-3] below_t;
   typedef enum logic [1:0] { OFF, SLOW, FAST = 3 } mode_t;
   typedef struct packed { mode_t k; r_t r; logic [3:0] z; } n_t;
+  typedef enum bit [1:0] { NO, ONE, ALL = 3 } two_t;
+  typedef struct packed { bit [7:0] a; } bits_t;
+  typedef bits_t [2:0] all_t;
+  typedef struct packed { bit [3:0] b; logic [3:0] l; } mix_t;
+  typedef mix_t [1:0] mixes_t;
+  typedef struct packed { two_t e; bits_t n; mix_t m; logic v; } in_t;
+  typedef in_t [0:1] ins_t;
+  typedef bit [3:0] row_t [2];
   function automatic int twice(int n); return 2 * n; endfunction
+  function automatic logic [3:0] high(mixes_t m); return m[1].b; endfunction
+  function automatic mixes_t same(mixes_t m); return m; endfunction
+  function automatic logic [3:0] low(mix_t k); return k.l; endfunction
   function automatic map_t next(map_t m); m[1] = m[0]; return m; endfunction
   function automatic logic [7:0] sum(r_t r); return r.a + r.v; endfunction
   function automatic int bits(logic [7:0] m); return m[1] * 10 + m[2]; endfunction
@@ -44,15 +56,25 @@ fn elaborate(src: String) -> xezim_core::ElaboratedModule {
 }
 
 /// Check the parameters set from calls with 3 of functions that `cases` gives
-/// (result type, body, value), declared in a package, in the top module and in
-/// an instance; `@` in a body is the result variable.
+/// (result type, body, value); `@` in a body is the result variable.
 fn check(cases: &[(&str, &str, u128)]) {
+    let cases = cases.iter().map(|(ty, body, want)| {
+        let want = format!("{want:b}");
+        [ty, "int n", body, "3", &want].map(String::from)
+    });
+    check_calls(&cases.collect::<Vec<_>>());
+}
+
+/// The same for calls with other formals and actuals. Each case is the result
+/// type, the formals, the body, the actuals and the value's digits; the
+/// functions are declared in a package, in the top module and in an instance.
+fn check_calls(cases: &[[String; 5]]) {
     let mut functions = String::new();
     let mut calls = String::new();
-    for (i, (ty, body, _)) in cases.iter().enumerate() {
+    for (i, [ty, formals, body, actuals, _]) in cases.iter().enumerate() {
         let body = body.replace('@', &format!("f{i}"));
-        functions += &format!("  function automatic {ty} f{i}(int n); {body} endfunction\n");
-        calls += &format!("  localparam {ty} L{i} = f{i}(3);\n");
+        functions += &format!("  function automatic {ty} f{i}({formals}); {body} endfunction\n");
+        calls += &format!("  localparam {ty} L{i} = f{i}({actuals});\n");
     }
     for (scope, prefix, src) in [
         (
@@ -76,13 +98,13 @@ fn check(cases: &[(&str, &str, u128)]) {
         ),
     ] {
         let m = elaborate(src);
-        for (i, (ty, body, want)) in cases.iter().enumerate() {
+        for (i, [ty, formals, body, actuals, want]) in cases.iter().enumerate() {
             let got = m.parameters.get(&format!("{prefix}L{i}"));
             let got = got.map(|v| v.to_bin_string()).unwrap_or_default();
             assert_eq!(
                 got,
-                format!("{want:00$b}", got.len()),
-                "{scope}: {ty} f; {body}"
+                format!("{want:0>0$}", got.len()),
+                "{scope}: {ty} f({formals}); {body} with {actuals}"
             );
         }
     }
@@ -545,4 +567,98 @@ fn a_step_of_another_variable() {
         ),
         ("int", "map_t m; m = '0; @ = 'x; @++; return @;", 1),
     ]);
+}
+
+/// §6.11.2, §7.2.1: an x or z becomes 0 in a two-state variable, on every way
+/// in, and in a two-state member of a structure that also has four-state ones,
+/// when a pattern or an assignment writes the member.
+#[test]
+fn x_and_z_stored_in_two_state_bits() {
+    check_x_and_z(
+        "
+    // Formals: a pattern, a plain value, a vector and an unpacked array.
+    all_t | all_t m | return m; | '{'{a: '#}, '{8'h1#}, '{a: 2}} | 000000000001000000000010
+    all_t | all_t m | return m; | 24'h##1#02 | 000000000001000000000010
+    mixes_t | mixes_t m | return m; | '{'{b: '#, l: '#}, '{4'b1#01, 4'b1#01}} | 0000####10011#01
+    logic [3:0] | bit [3:0] w, mixes_t m | return w; | 4'b1#01, 0 | 1001
+    logic [3:0] | row_t w, mixes_t m | return w[1]; | '{0, 4'b1#01}, 0 | 1001
+    // Initializers and whole variables.
+    all_t | int n | all_t m = '#; return m; | 3 | 0
+    all_t | int n | all_t m; m = '#; return m; | 3 | 0
+    all_t | int n | all_t m; m = {8'h1#, 8'h##, 8'd2}; return m; | 3 | 000100000000000000000010
+    logic [3:0] | int n | all_t m; bit [3:0] w; m = '0; w = 4'b1#01; return w; | 3 | 1001
+    logic [1:0] | int n | all_t m; two_t e; m = '0; e = two_t'(2'b#1); return e; | 3 | 01
+    logic [3:0] | int n | all_t m; bit [3:0] w; m = '0; w = 5; w ^= 4'b1#00; return w; | 3 | 1001
+    // Elements, by a pattern and by a value.
+    all_t | int n | all_t m; m = '1; m[1] = '{a: '#}; return m; | 3 | 111111110000000011111111
+    all_t | int n | all_t m; m = '1; m[1] = 8'b##1; return m; | 3 | 111111110000000111111111
+    mixes_t | int n | mixes_t m; m = '1; m[n - 2] = '{b: '#, l: '#}; return m; | 3 | 0000####11111111
+    ins_t | int n | ins_t m; m = '0; m[0] = '{two_t'(2'b1#), '#, 8'h0#, '#}; return m; | 3 | 10000000000000#####0000000000000000000
+    logic [3:0] | int n | all_t m; row_t w; m = '0; w[0] = '0; w[1] = 4'b1#01; return w[1]; | 3 | 1001
+    // Members, bits and parts of another variable.
+    mix_t | int n | mixes_t m; mix_t k; m = '0; k = '1; k.b = '#; k.l = '#; return k; | 3 | 0000####
+    logic [3:0] | int n | all_t m; bit [3:0] w; m = '0; w = '1; w[1] = 1'b#; return w; | 3 | 1101
+    logic [7:0] | int n | all_t m; bit [7:0] w; m = '0; w = '1; w[6:3] = 4'b1##0; return w; | 3 | 11000111
+    logic [7:0] | int n | all_t m; bit [7:0] w; m = '0; w = '1; w[2 +: 3] = '#; return w; | 3 | 11100011
+    // A loop variable, a step and the result.
+    int | int n | all_t m; int c; m = '0; c = 0; for (bit [3:0] i = 4'b#001; i < 3; i++) c++; return c; | 3 | 10
+    all_t | int n | return '#; | 3 | 0
+    mixes_t | int n | return '{'{b: '#, l: '#}, 8'h1#}; | 3 | 0000####0001####
+    two_t | all_t m | return two_t'(2'b1#); | 0 | 10
+    bit [3:0] | all_t m | @ = '#; @++; | 0 | 0001
+        ",
+    );
+}
+
+/// §7.2.1: a structure with four-state members keeps x and z in all its bits
+/// when it is written as a whole, and gives 0 for them when a two-state member
+/// is read.
+#[test]
+fn x_and_z_read_from_two_state_members() {
+    check_x_and_z(
+        "
+    logic [7:0] | int n | mixes_t m; m = '#; return m[1]; | 3 | ########
+    logic [7:0] | int n | mixes_t m; m = '#; return {m[1].b, m[1].l}; | 3 | 0000####
+    logic [7:0] | int n | mixes_t m; mix_t k; m = '#; k = m[n - 3]; return {k.b, k.l}; | 3 | 0000####
+    logic [7:0] | mixes_t m, mix_t k | return {m[1].b, k.b}; | 16'h####, 8'h1# | 1
+    logic [7:0] | mixes_t m, mix_t k | return {m[0].b, k.b}; | '{'0, 8'h##}, 8'h1# | 1
+    // Selects of a member.
+    logic [3:0] | int n | mixes_t m; m = '#; return {m[1].b[0], m[1].b[2:1], m[1].l[3]}; | 3 | 000#
+    logic [1:0] | int n | mixes_t m; mix_t k; m = '0; k = '#; return {k.b[n - 1], k.l[n]}; | 3 | 0#
+    // A nested structure, two-state or not, and an enumeration.
+    logic [16:0] | int n | ins_t m; in_t k; m = '#; k = m[0]; return {k.n, k.n.a, m[1].v}; | 3 | 0000000000000000#
+    logic [15:0] | int n | ins_t m; m = '#; return {m[1].m, m[1].m.b, m[1].m.l}; | 3 | ########0000####
+    logic [3:0] | int n | ins_t m; in_t k; m = '#; k = '#; return {k.e, m[1].e}; | 3 | 0
+    // In a condition, as an index and compared.
+    int | int n | mixes_t m; m = '#; if (m[1].b == 0) return 1; return 2; | 3 | 1
+    int | int n | mixes_t m; m = '#; return m[1].b < 3 ? 1 : 2; | 3 | 1
+    int | int n | mixes_t m; logic [7:0] w; m = '#; w = 6; return w[m[1].b + 1]; | 3 | 1
+    int | int n | mixes_t m; m = '1; m[0] = '#; m[m[0].b] = 8'h25; return m[0]; | 3 | 100101
+    int | int n | mixes_t m; m = '#; return (m[1].b === 4'd0) + 2 * (m[1].l === 4'b####); | 3 | 11
+    // Written as a whole, then in a member.
+    logic [7:0] | int n | mixes_t m; mix_t k; m = '0; k = '#; k.b = 5; return {k.b, k.l}; | 3 | 0101####
+    // Read as a whole, by the function, its caller and one without an array.
+    mix_t | int n | mixes_t m; mix_t k; m = '0; k = '#; return k; | 3 | ########
+    logic [3:0] | int n | mixes_t m; mix_t k; m = '0; k = '#; return low(k); | 3 | ####
+    // A loop that starts at 0 and has a statement that is not evaluated.
+    int | int n | mixes_t m; for (int unsigned i = '#; i < 1; i++) m = '{'0, '0}; return n; | 3 | 11
+    // Through another function with such an array.
+    logic [3:0] | int n | mixes_t m; m = '#; return high(m); | 3 | 0
+    logic [3:0] | int n | mixes_t m; m = '#; m = same(m); return m[1].b; | 3 | 0
+        ",
+    );
+}
+
+/// Check cases (`check_calls`), one a line with ` | ` between the parts, with x
+/// and with z for each `#`.
+fn check_x_and_z(cases: &str) {
+    let with = |digit| {
+        let cases = cases.lines().map(str::trim);
+        let cases = cases.filter(|case| !case.is_empty() && !case.starts_with("//"));
+        cases.map(move |case| {
+            let parts: Vec<_> = case.split(" | ").map(|s| s.replace('#', digit)).collect();
+            parts.try_into().unwrap()
+        })
+    };
+    check_calls(&with("x").chain(with("z")).collect::<Vec<_>>());
 }
