@@ -531,10 +531,8 @@ impl StructArraysCall {
         let arrays = struct_arrays_apply(fd, geom, elab);
         let mut two_state = HashSet::default();
         if arrays {
-            let result = (fd.name.name.name.clone(), fd.return_type.clone());
             two_state = declared_types(fd)
                 .into_iter()
-                .chain([result])
                 .filter(|(_, dt)| {
                     is_type_two_state_resolved(&whole_type(dt, elab), &elab.typedef_types)
                 })
@@ -557,27 +555,103 @@ impl Drop for StructArraysCall {
 
 /// §7.4.1, §13.4.3: whether `fd` has a packed array of structures that a
 /// typedef names (`r_t [2:0]`, or a typedef of it) and only plain variables
-/// (`plain_type`). `resolve_typedef_chain` ends at the structure, so such an
-/// array had the storage of one element. A function with any other variable
-/// keeps that storage and the value it gave: with the whole array it would be
-/// evaluated further, up to what this evaluator reads wrongly.
+/// (`plain_type`), of one type for each name (`one_type_per_name`).
+/// `resolve_typedef_chain` ends at the structure, so such an array had the
+/// storage of one element. A function with any other variable keeps that
+/// storage and the value it gave: with the whole array it would be evaluated
+/// further, up to what this evaluator reads wrongly.
 fn uses_struct_arrays(fd: &FunctionDeclaration, geom: ParamEnv, elab: &ElaboratedModule) -> bool {
     let declared = declared_types(fd);
-    let types = || declared.values().chain([&fd.return_type]);
-    types().any(|dt| matches!(dt, DataType::TypeReference { .. }) && is_struct_array_type(dt, elab))
+    let array = |dt: &DataType| {
+        matches!(dt, DataType::TypeReference { .. }) && is_struct_array_type(dt, elab)
+    };
+    declared.iter().any(|(_, dt)| array(dt))
         && fd.ports.iter().all(|port| port.dimensions.is_empty())
-        && types().all(|dt| plain_type(dt, false, geom, elab))
+        && declared
+            .iter()
+            .all(|(_, dt)| plain_type(dt, false, geom, elab))
+        && one_type_per_name(&declared, geom, elab)
 }
 
-/// The types of the formals and the variables of `fd`, by name.
-fn declared_types(fd: &FunctionDeclaration) -> HashMap<String, DataType> {
-    let mut declared = HashMap::default();
-    for item in &fd.items {
-        collect_stmt_declared_types(item, &mut declared);
-    }
+/// The name and the type of each declaration of `fd`: the formals, the
+/// variables of every block and loop, and the result.
+fn declared_types(fd: &FunctionDeclaration) -> Vec<(String, DataType)> {
     let formals = fd.ports.iter();
-    declared.extend(formals.map(|port| (port.name.name.clone(), port.data_type.clone())));
+    let mut declared: Vec<_> = formals
+        .map(|port| (port.name.name.clone(), port.data_type.clone()))
+        .collect();
+    for item in &fd.items {
+        for_each_declaration(item, &mut |name, dt| {
+            let index = DataType::IntegerAtom {
+                kind: crate::ast::types::IntegerAtomType::Int,
+                signing: None,
+                span: crate::ast::Span::dummy(),
+            };
+            declared.push((name.to_string(), dt.unwrap_or(index)));
+        });
+    }
+    declared.push((fd.name.name.name.clone(), fd.return_type.clone()));
     declared
+}
+
+/// Whether every declaration of a name has the same type (`type_shape`), as
+/// `int i` of several loops has. This evaluator keeps one value, one layout
+/// and one state for a name, so it cannot tell two such variables apart.
+fn one_type_per_name(
+    declared: &[(String, DataType)],
+    geom: ParamEnv,
+    elab: &ElaboratedModule,
+) -> bool {
+    let mut types: HashMap<&str, &DataType> = HashMap::default();
+    declared
+        .iter()
+        .all(|(name, dt)| match types.insert(name, dt) {
+            Some(other) => {
+                let shape = type_shape(dt, geom, elab);
+                shape.is_some() && shape == type_shape(other, geom, elab)
+            }
+            None => true,
+        })
+}
+
+/// The kind, bounds, sign and state of a type of `plain_type`, with those of
+/// its members, to compare it with another. `None` for any other type and
+/// when a bound has no value here.
+fn type_shape(dt: &DataType, geom: ParamEnv, elab: &ElaboratedModule) -> Option<String> {
+    let whole = whole_type(dt, elab);
+    let value = |e: &Expression| const_eval_i64_with_params_env(e, Some(&geom));
+    let (kind, dimensions) = match &whole {
+        DataType::IntegerVector { dimensions, .. } => ("vector".to_string(), &dimensions[..]),
+        DataType::IntegerAtom { kind, .. } => (format!("{kind:?}"), &[][..]),
+        DataType::Enum(e) => {
+            let mut kind = "enum".to_string();
+            if let Some(base) = &e.base_type {
+                kind += &type_shape(base, geom, elab)?;
+            }
+            for m in &e.members {
+                kind += &format!(" {} {:?}", m.name.name, m.init.as_ref().map(value));
+            }
+            (kind, &e.dimensions[..])
+        }
+        DataType::Struct(su) => {
+            let mut kind = "struct".to_string();
+            for m in &su.members {
+                let names = m.declarators.iter().map(|d| d.name.name.as_str());
+                let names = names.collect::<Vec<_>>();
+                kind += &format!(" {names:?} {}", type_shape(&m.data_type, geom, elab)?);
+            }
+            (kind, &su.dimensions[..])
+        }
+        _ => return None,
+    };
+    let bounds = dimensions.iter().map(|dimension| match dimension {
+        PackedDimension::Range { left, right, .. } => Some((value(left)?, value(right)?)),
+        _ => None,
+    });
+    let bounds = bounds.collect::<Option<Vec<_>>>()?;
+    let signed = is_type_signed_resolved(&whole, &elab.typedef_types);
+    let two_state = is_type_two_state_resolved(&whole, &elab.typedef_types);
+    Some(format!("({kind} {bounds:?} {signed} {two_state})"))
 }
 
 /// Whether a call of `fd` from here is evaluated with arrays of structures
