@@ -151,13 +151,16 @@ fn const_fn_array_pattern_actual<P: ParamLookup>(
 /// its actual expression, before the function body sees its converted value.
 /// A pattern actual (`pick('{b: 7, a: 5})`) of a packed-struct formal,
 /// packed by the formal's type (the instance's own types first). `None` for
-/// any other actual or formal.
+/// any other actual or formal. `owner` is the package of `fd`, and `foreign`
+/// tells that `fd` is a `$unit` function.
 pub(super) fn const_fn_struct_pattern_actual<P: ParamLookup>(
     fd: &FunctionDeclaration,
     index: usize,
     expr: &Expression,
     params: Option<&P>,
     elab: &ElaboratedModule,
+    owner: &Option<String>,
+    foreign: bool,
 ) -> Option<Value> {
     if !matches!(expr.kind, ExprKind::AssignmentPattern(_)) {
         return None;
@@ -179,12 +182,21 @@ pub(super) fn const_fn_struct_pattern_actual<P: ParamLookup>(
         top: base,
     };
     // §10.9.1: every element of an array of structures, for a function that
-    // is evaluated with such arrays.
-    let whole = whole_type(&port.data_type, elab);
-    if struct_arrays_apply(fd, geom, elab)
-        && let Some(value) = pack_packed_array_const_value(&whole, expr, base, typedefs, types)
-    {
-        return Some(value);
+    // is evaluated with such arrays. That and the bounds are read in the
+    // function's scope (§26.3), as its call is, and the pattern in this one.
+    if is_struct_array_type(&port.data_type, elab) {
+        let prev_owner = CONST_FN_PACKAGE.replace(owner.clone());
+        let prev_in_unit = CONST_FN_IN_UNIT.replace(foreign);
+        let arrays = struct_arrays_apply(fd, geom, elab).then(|| {
+            let mut whole = whole_type(&port.data_type, elab);
+            literal_bounds(&mut whole, geom);
+            whole
+        });
+        CONST_FN_IN_UNIT.set(prev_in_unit);
+        CONST_FN_PACKAGE.set(prev_owner);
+        if let Some(whole) = arrays {
+            return pack_packed_array_const_value(&whole, expr, base, typedefs, types);
+        }
     }
     let dt = inlined.as_ref().unwrap_or(&port.data_type);
     pack_struct_const_value(dt, expr, base, typedefs, types)
@@ -496,11 +508,16 @@ thread_local! {
     /// arrays of structures (`uses_struct_arrays`). None outside a function.
     static CONST_FN_STRUCT_ARRAYS: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    /// The two-state variables of that function, when it does.
+    static CONST_FN_TWO_STATE: std::cell::RefCell<HashSet<String>> =
+        std::cell::RefCell::new(HashSet::default());
 }
 
-/// `CONST_FN_STRUCT_ARRAYS` for one call, and the caller's value after it.
+/// `CONST_FN_STRUCT_ARRAYS` and `CONST_FN_TWO_STATE` for one call, and the
+/// caller's values after it.
 struct StructArraysCall {
     prev: Option<bool>,
+    prev_two_state: HashSet<String>,
 }
 
 impl StructArraysCall {
@@ -511,15 +528,30 @@ impl StructArraysCall {
     /// end that loop, but made 49 constants of random designs wrong that were
     /// right: their functions got as far as statements read wrongly here.
     fn enter(fd: &FunctionDeclaration, geom: ParamEnv, elab: &ElaboratedModule) -> Self {
-        let prev = CONST_FN_STRUCT_ARRAYS.get();
-        CONST_FN_STRUCT_ARRAYS.set(Some(struct_arrays_apply(fd, geom, elab)));
-        Self { prev }
+        let arrays = struct_arrays_apply(fd, geom, elab);
+        let mut two_state = HashSet::default();
+        if arrays {
+            let result = (fd.name.name.name.clone(), fd.return_type.clone());
+            two_state = declared_types(fd)
+                .into_iter()
+                .chain([result])
+                .filter(|(_, dt)| {
+                    is_type_two_state_resolved(&whole_type(dt, elab), &elab.typedef_types)
+                })
+                .map(|(name, _)| name)
+                .collect();
+        }
+        Self {
+            prev: CONST_FN_STRUCT_ARRAYS.replace(Some(arrays)),
+            prev_two_state: CONST_FN_TWO_STATE.replace(two_state),
+        }
     }
 }
 
 impl Drop for StructArraysCall {
     fn drop(&mut self) {
         CONST_FN_STRUCT_ARRAYS.set(self.prev);
+        CONST_FN_TWO_STATE.set(std::mem::take(&mut self.prev_two_state));
     }
 }
 
@@ -530,17 +562,22 @@ impl Drop for StructArraysCall {
 /// keeps that storage and the value it gave: with the whole array it would be
 /// evaluated further, up to what this evaluator reads wrongly.
 fn uses_struct_arrays(fd: &FunctionDeclaration, geom: ParamEnv, elab: &ElaboratedModule) -> bool {
+    let declared = declared_types(fd);
+    let types = || declared.values().chain([&fd.return_type]);
+    types().any(|dt| matches!(dt, DataType::TypeReference { .. }) && is_struct_array_type(dt, elab))
+        && fd.ports.iter().all(|port| port.dimensions.is_empty())
+        && types().all(|dt| plain_type(dt, false, geom, elab))
+}
+
+/// The types of the formals and the variables of `fd`, by name.
+fn declared_types(fd: &FunctionDeclaration) -> HashMap<String, DataType> {
     let mut declared = HashMap::default();
     for item in &fd.items {
         collect_stmt_declared_types(item, &mut declared);
     }
-    let types = || {
-        let formals = fd.ports.iter().map(|port| &port.data_type);
-        formals.chain(declared.values()).chain([&fd.return_type])
-    };
-    types().any(|dt| matches!(dt, DataType::TypeReference { .. }) && is_struct_array_type(dt, elab))
-        && fd.ports.iter().all(|port| port.dimensions.is_empty())
-        && types().all(|dt| plain_type(dt, false, geom, elab))
+    let formals = fd.ports.iter();
+    declared.extend(formals.map(|port| (port.name.name.clone(), port.data_type.clone())));
+    declared
 }
 
 /// Whether a call of `fd` from here is evaluated with arrays of structures
@@ -565,20 +602,59 @@ fn whole_type(dt: &DataType, elab: &ElaboratedModule) -> DataType {
     resolve_typedef_chain_packed(inlined.as_ref().unwrap_or(dt), &elab.typedef_types)
 }
 
+/// Make each bound of `dt`, and of the members of a structure, the number that
+/// it has in the scope being evaluated. One without a value there stays.
+fn literal_bounds(dt: &mut DataType, geom: ParamEnv) {
+    let dimensions = match dt {
+        DataType::Struct(su) => {
+            for member in su.members.iter_mut() {
+                literal_bounds(&mut member.data_type, geom);
+            }
+            &mut su.dimensions
+        }
+        DataType::Enum(e) => {
+            if let Some(base) = e.base_type.as_mut() {
+                literal_bounds(base, geom);
+            }
+            &mut e.dimensions
+        }
+        DataType::IntegerVector { dimensions, .. } | DataType::TypeReference { dimensions, .. } => {
+            dimensions
+        }
+        _ => return,
+    };
+    for dimension in dimensions.iter_mut() {
+        if let PackedDimension::Range { left, right, .. } = dimension {
+            for end in [left, right] {
+                if let Some(value) = const_eval_i64_with_params_env(end, Some(&geom)) {
+                    end.kind = lsdd_literal(value);
+                }
+            }
+        }
+    }
+}
+
 /// Whether this evaluator reads a variable of type `dt`, or such a `member`
 /// of a structure, as its declaration says. It does not when a member is
 /// signed or an array, when a vector has more than one dimension or does not
-/// end at 0, and when the table of widths has another one than the
-/// declaration (a class's parameter sizes the type).
+/// end at 0, when a bound of an array has no value here (`$clog2(p::N)` in a
+/// generate condition of an instance that does not name `p::N`), and when the
+/// table of widths has another one than the declaration (a class's parameter
+/// sizes the type).
 fn plain_type(dt: &DataType, member: bool, geom: ParamEnv, elab: &ElaboratedModule) -> bool {
     use crate::ast::types::{Signing, StructUnionKind};
     let inlined = inline_instance_typedefs(dt);
     let dt = inlined.as_ref().unwrap_or(dt);
     let whole = resolve_typedef_chain_packed(dt, &elab.typedef_types);
+    let value = |bound: &Expression| const_eval_i64_with_params_env(bound, Some(&geom));
     let ends_at_0 = |dimensions: &[PackedDimension]| match dimensions {
         [] => true,
-        [PackedDimension::Range { right, .. }] => {
-            const_eval_i64_with_params_env(right, Some(&geom)) == Some(0)
+        [PackedDimension::Range { right, .. }] => value(right) == Some(0),
+        _ => false,
+    };
+    let has_bounds = |dimension: &PackedDimension| match dimension {
+        PackedDimension::Range { left, right, .. } => {
+            value(left).is_some() && value(right).is_some()
         }
         _ => false,
     };
@@ -599,6 +675,7 @@ fn plain_type(dt: &DataType, member: bool, geom: ParamEnv, elab: &ElaboratedModu
                 && su.packed
                 && su.signing != Some(Signing::Signed)
                 && su.dimensions.len() <= usize::from(!member)
+                && su.dimensions.iter().all(has_bounds)
                 && su.members.iter().all(|m| {
                     m.declarators.iter().all(|d| d.dimensions.is_empty())
                         && plain_type(&m.data_type, true, geom, elab)
@@ -982,17 +1059,24 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         value
     }
 
-    /// The value that `++` (`up`) or `--` gives the variable of value `old`.
-    /// It keeps the variable's width, sign and x (§11.4.2, §6.11.3, §11.4.3)
-    /// in a function with arrays of structures, which was not evaluated
-    /// before. In any other function it is an unsigned 32-bit value, as it
-    /// was: a loop that counts down to 0 is left to the run time there, and
-    /// with it the statements that this evaluator reads wrongly.
-    fn stepped(up: bool, old: &Value) -> Value {
+    /// The value that `++` (`up`) or `--` gives the variable `name` of value
+    /// `old`. It keeps the variable's width, sign and x (§11.4.2, §6.11.3,
+    /// §11.4.3; an x is 0 in a two-state variable, §6.11.2) in a function with
+    /// arrays of structures, which was not evaluated before. In any other
+    /// function it is an unsigned 32-bit value, as it was: a loop that counts
+    /// down to 0 is left to the run time there, and with it the statements
+    /// that this evaluator reads wrongly.
+    fn stepped(up: bool, name: &str, old: &Value) -> Value {
         if in_struct_arrays_call() {
+            let two_state = CONST_FN_TWO_STATE.with_borrow(|names| names.contains(name));
+            let from = if two_state {
+                old.to_two_state()
+            } else {
+                old.clone()
+            };
             let mut one = Value::from_u64(1, old.width);
             one.is_signed = old.is_signed;
-            let new = if up { old.add(&one) } else { old.sub(&one) };
+            let new = if up { from.add(&one) } else { from.sub(&one) };
             return store_value(new, old);
         }
         let step = if up { 1 } else { -1 };
@@ -1952,7 +2036,8 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                                     return Some(Flow::Normal);
                                 }
                                 let up = matches!(op, UnaryOp::PostIncr | UnaryOp::PreIncr);
-                                locals.insert(n, stepped(up, &cur_v));
+                                let new = stepped(up, &n, &cur_v);
+                                locals.insert(n, new);
                                 return Some(Flow::Normal);
                             }
                         }
@@ -1998,7 +2083,8 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                             return Some(());
                         }
                         let up = matches!(op, UnaryOp::PostIncr | UnaryOp::PreIncr);
-                        locals.insert(n, stepped(up, &cur_v));
+                        let new = stepped(up, &n, &cur_v);
+                        locals.insert(n, new);
                         return Some(());
                     }
                 }
@@ -3064,6 +3150,15 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
             {
                 fd.to_mut().items = items;
             }
+            let owner = const_fn_owner_package(&fname, scoped_key.as_deref(), &fd, elab);
+            // §13.4.3/§6.24.1: a function the instance calls but does not
+            // declare (a `$unit` one) casts to the typedefs of ITS scope.
+            // Folded as the instance's own, `w_t'(x)` took the instance's
+            // `w_t` when the body declared one of that name.
+            let foreign = owner.is_none()
+                && scoped_key.is_none()
+                && CONST_FN_LOCAL_FUNCS
+                    .with(|c| c.borrow().as_ref().is_some_and(|own| !own.contains(&fname)));
             let mut argv = Vec::with_capacity(args.len());
             for a in args {
                 // §6.24.1: a typedef cast in an actual (`num_operands(opgroup_e'(i))`,
@@ -3077,7 +3172,15 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
                 // §10.9.2, §13.5: a pattern actual of a packed-struct formal
                 // is packed by the formal's members, by name or position
                 // (#680); the support check below admits no pattern.
-                if let Some(v) = const_fn_struct_pattern_actual(&fd, argv.len(), &a, params, elab) {
+                if let Some(v) = const_fn_struct_pattern_actual(
+                    &fd,
+                    argv.len(),
+                    &a,
+                    params,
+                    elab,
+                    &owner,
+                    foreign,
+                ) {
                     argv.push(v);
                     continue;
                 }
@@ -3095,15 +3198,6 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
                     elab,
                 ));
             }
-            let owner = const_fn_owner_package(&fname, scoped_key.as_deref(), &fd, elab);
-            // §13.4.3/§6.24.1: a function the instance calls but does not
-            // declare (a `$unit` one) casts to the typedefs of ITS scope.
-            // Folded as the instance's own, `w_t'(x)` took the instance's
-            // `w_t` when the body declared one of that name.
-            let foreign = owner.is_none()
-                && scoped_key.is_none()
-                && CONST_FN_LOCAL_FUNCS
-                    .with(|c| c.borrow().as_ref().is_some_and(|own| !own.contains(&fname)));
             let prev_in_unit = CONST_FN_IN_UNIT.with(|c| c.replace(foreign));
             let prev_owner = CONST_FN_PACKAGE.with(|c| c.replace(owner));
             let v = eval_const_user_function(&fd, &argv, params, elab, depth);

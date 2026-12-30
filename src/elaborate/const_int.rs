@@ -308,28 +308,6 @@ pub(super) fn const_eval_user_call(
             top: &imported,
         }
     };
-    let mut argv = Vec::with_capacity(args.len());
-    for a in args {
-        // A pattern actual of a packed-struct formal (#680), as in a constant.
-        if let Some(v) =
-            const_fn_struct_pattern_actual(&fd, argv.len(), a, Some(&actual_env), &shell)
-        {
-            argv.push(v);
-            continue;
-        }
-        let folded = substitute_const_fn_calls(a, Some(&actual_env), &shell, 0)?;
-        if expr_has_call(&folded) || !is_const_expr(&folded, &actual_env) {
-            return None;
-        }
-        // §13.4.3: actuals retain width, signedness, realness and X/Z until
-        // conversion to the formal; an i64/32-bit bridge loses those values.
-        argv.push(const_function_actual(
-            fd.ports.get(argv.len()),
-            &folded,
-            Some(&actual_env),
-            &shell,
-        ));
-    }
     // §13.4.3/§6.24.1: the function casts to the typedefs of the scope
     // that declares it: its package (registered as `pkg::f` with this
     // body), else, called from an instance that does not declare it, `$unit`.
@@ -350,6 +328,29 @@ pub(super) fn const_eval_user_call(
     let foreign = owner.is_none()
         && CONST_FN_LOCAL_FUNCS
             .with(|c| c.borrow().as_ref().is_some_and(|own| !own.contains(&fname)));
+    let mut argv = Vec::with_capacity(args.len());
+    for a in args {
+        // A pattern actual of a packed-struct formal (#680), as in a constant.
+        let env = Some(&actual_env);
+        if let Some(v) =
+            const_fn_struct_pattern_actual(&fd, argv.len(), a, env, &shell, &owner, foreign)
+        {
+            argv.push(v);
+            continue;
+        }
+        let folded = substitute_const_fn_calls(a, Some(&actual_env), &shell, 0)?;
+        if expr_has_call(&folded) || !is_const_expr(&folded, &actual_env) {
+            return None;
+        }
+        // §13.4.3: actuals retain width, signedness, realness and X/Z until
+        // conversion to the formal; an i64/32-bit bridge loses those values.
+        argv.push(const_function_actual(
+            fd.ports.get(argv.len()),
+            &folded,
+            Some(&actual_env),
+            &shell,
+        ));
+    }
     let prev_in_unit = CONST_FN_IN_UNIT.with(|c| c.replace(foreign));
     let prev_owner = CONST_FN_PACKAGE.with(|c| c.replace(owner));
     let v = eval_const_user_function(&fd, &argv, Some(&shell.parameters), &shell, 0);
