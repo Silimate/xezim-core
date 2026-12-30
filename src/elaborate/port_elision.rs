@@ -352,7 +352,9 @@ pub(super) fn simple_actual_signedness(
                 return None;
             }
             // silimate: a select of a concatenation (`{1'b0, y}[i]`) is unsigned
-            if let ExprKind::Concatenation(_) | ExprKind::Replication(_) = &inner.kind {
+            // §23.3.3.5: not so for one of a replication (`{4{clk}}[i]`): the port
+            // keeps its own net, which a process can wait for.
+            if let ExprKind::Concatenation(_) = &inner.kind {
                 return Some(false);
             }
             let base = whole_net_ident_name(inner)?;
