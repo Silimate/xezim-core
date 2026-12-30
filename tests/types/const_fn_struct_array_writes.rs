@@ -250,6 +250,67 @@ fn a_pattern_as_an_argument() {
     }
 }
 
+/// §26.3: the formal's type is read in the function's package. The caller
+/// does not see the parameter `N`, and has its own `zero` and `three`. In a
+/// generate condition of an instance `$clog2(N)` has no value yet: the call is
+/// evaluated as it was, right when it does not depend on the array.
+#[test]
+fn a_pattern_for_a_type_of_another_scope() {
+    let formals = [
+        ("r_t [$clog2(N)-1:0] m", ""),
+        ("map_t m, logic [7:zero(1)] x = 0", ""),
+        ("r_t [three(1)-1:0] m", ""),
+        (
+            "map_t m, logic [7:$clog2(N)-3] x = 0",
+            "localparam int N = 16;",
+        ),
+    ];
+    for (formal, own) in formals {
+        let items = format!(
+            "  function automatic int zero(int n); return 1; endfunction
+  function automatic int three(int n); return 2; endfunction
+  {own}
+  localparam int A = p::used('{{'{{1, 2}}, '{{1, 3}}, '{{1, 4}}}}), B = p::seven('{{default: '1}});
+  if (p::used('{{default: '1}}) == 765) begin : g logic hit; end
+  if (p::seven('{{default: '1}}) == 7) begin : h logic hit; end
+"
+        );
+        let src = format!(
+            "package p;\n{TYPES}
+  parameter int N = 8;
+  function automatic int zero(int n); return 0; endfunction
+  function automatic int three(int n); return 3; endfunction
+  function automatic int used({formal});
+    int s; s = 0;
+    for (int i = 0; i < 3; i++) if (m[i].v) s += m[i].a;
+    return s;
+  endfunction
+  function automatic int seven({formal}); return 7; endfunction
+endpackage
+module kid;\n{items}endmodule
+module top;\n{items}  kid u ();\nendmodule
+"
+        );
+        let m = elaborate(src.clone());
+        for scope in ["", "u."] {
+            let value = |n: &str| {
+                m.parameters
+                    .get(&format!("{scope}{n}"))
+                    .and_then(|v| v.to_i64())
+            };
+            assert_eq!(
+                ["A", "B"].map(value),
+                [Some(9), Some(7)],
+                "{scope} in {src}"
+            );
+            let hit = |n: &str| m.signals.contains_key(&format!("{scope}{n}.hit"));
+            assert!(hit("h"), "generate if h of {scope} in {src}");
+            let no_value = scope == "u." && formal.contains("$clog2");
+            assert!(hit("g") || no_value, "generate if g of {scope} in {src}");
+        }
+    }
+}
+
 /// §23.9: a vector of a called function that has the name of the caller's
 /// array is not one: its index selects a bit.
 #[test]
@@ -409,5 +470,13 @@ fn a_step_of_another_variable() {
             "map_t m; logic [3:0] w; m = '0; w = 4'b1x01; w++; return w === 4'bxxxx ? 1 : 2;",
             1,
         ),
+        // §6.11.2: a two-state variable holds 0 for an x.
+        ("int", "map_t m; int n; m = '0; n = 'x; n++; return n;", 1),
+        (
+            "int",
+            "map_t m; bit [3:0] n; m = '0; n = 4'b1x01; --n; return n;",
+            8,
+        ),
+        ("int", "map_t m; m = '0; @ = 'x; @++; return @;", 1),
     ]);
 }
