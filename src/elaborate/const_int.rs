@@ -188,6 +188,10 @@ pub(super) fn const_eval_user_call(
     expr: &Expression,
     params: Option<&HashMap<String, Value>>,
 ) -> Option<Value> {
+    call_or_as_before(|| eval_user_call(expr, params))
+}
+
+fn eval_user_call(expr: &Expression, params: Option<&HashMap<String, Value>>) -> Option<Value> {
     let ExprKind::Call(bx_call1) = &expr.kind else {
         return None;
     };let (func, args) = (&bx_call1.func, &bx_call1.args);

@@ -336,7 +336,8 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                         })
                     }) {
                         if w > 0 && off + w <= base_val.width {
-                            return base_val.range_select((off + w - 1) as usize, off as usize);
+                            let value = base_val.range_select((off + w - 1) as usize, off as usize);
+                            return two_state_value(base, &field_path, value);
                         }
                     }
                 }
@@ -1297,7 +1298,8 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 }) {
                     let (off, w) = found;
                     if w > 0 && off + w <= base_val.width {
-                        return base_val.range_select((off + w - 1) as usize, off as usize);
+                        let value = base_val.range_select((off + w - 1) as usize, off as usize);
+                        return two_state_value(nm, &member.name, value);
                     }
                 }
             }
@@ -1306,7 +1308,16 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             // `OUTERS`), and the offset is relative to that base value.
             if let Some((off, w)) = const_struct_field_in_base(base, &member.name) {
                 if w > 0 && off + w <= base_val.width {
-                    return base_val.range_select((off + w - 1) as usize, off as usize);
+                    let value = base_val.range_select((off + w - 1) as usize, off as usize);
+                    return match const_struct_select_root(base) {
+                        Some((root, path)) if path.is_empty() => {
+                            two_state_value(&root, &member.name, value)
+                        }
+                        Some((root, path)) => {
+                            two_state_value(&root, &format!("{path}.{}", member.name), value)
+                        }
+                        None => value,
+                    };
                 }
             }
             Value::zero(32)

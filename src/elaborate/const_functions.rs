@@ -166,12 +166,6 @@ pub(super) fn const_fn_struct_pattern_actual<P: ParamLookup>(
         return None;
     }
     let port = fd.ports.get(index)?;
-    if let Some(value) = const_fn_array_pattern_actual(port, expr, params, elab) {
-        return Some(value);
-    }
-    if !port.dimensions.is_empty() {
-        return None;
-    }
     let inlined = inline_instance_typedefs(&port.data_type);
     let empty = HashMap::default();
     let snapshot = params.map(ParamLookup::to_hashmap);
@@ -184,22 +178,27 @@ pub(super) fn const_fn_struct_pattern_actual<P: ParamLookup>(
     // §10.9.1: every element of an array of structures, for a function that
     // is evaluated with such arrays. That and the bounds are read in the
     // function's scope (§26.3), as its call is, and the pattern in this one.
-    if is_struct_array_type(&port.data_type, elab) {
-        let prev_owner = CONST_FN_PACKAGE.replace(owner.clone());
-        let prev_in_unit = CONST_FN_IN_UNIT.replace(foreign);
-        let arrays = struct_arrays_apply(fd, geom, elab).then(|| {
-            let mut whole = whole_type(&port.data_type, elab);
-            literal_bounds(&mut whole, geom);
-            whole
-        });
-        CONST_FN_IN_UNIT.set(prev_in_unit);
-        CONST_FN_PACKAGE.set(prev_owner);
-        if let Some(whole) = arrays {
-            return pack_packed_array_const_value(&whole, expr, base, typedefs, types);
+    let prev_owner = CONST_FN_PACKAGE.replace(owner.clone());
+    let prev_in_unit = CONST_FN_IN_UNIT.replace(foreign);
+    let arrays = struct_arrays_apply(fd, geom, elab);
+    let whole = (arrays && is_struct_array_type(&port.data_type, elab)).then(|| {
+        let mut whole = whole_type(&port.data_type, elab);
+        literal_bounds(&mut whole, geom);
+        whole
+    });
+    CONST_FN_IN_UNIT.set(prev_in_unit);
+    CONST_FN_PACKAGE.set(prev_owner);
+    let prev = CONST_FN_PATTERN_ACTUAL.replace(arrays);
+    let value = const_fn_array_pattern_actual(port, expr, params, elab).or_else(|| match &whole {
+        _ if !port.dimensions.is_empty() => None,
+        Some(whole) => pack_packed_array_const_value(whole, expr, base, typedefs, types),
+        None => {
+            let dt = inlined.as_ref().unwrap_or(&port.data_type);
+            pack_struct_const_value(dt, expr, base, typedefs, types)
         }
-    }
-    let dt = inlined.as_ref().unwrap_or(&port.data_type);
-    pack_struct_const_value(dt, expr, base, typedefs, types)
+    });
+    CONST_FN_PATTERN_ACTUAL.set(prev);
+    value
 }
 
 pub(super) fn const_function_actual<P: ParamLookup>(
@@ -508,9 +507,18 @@ thread_local! {
     /// arrays of structures (`uses_struct_arrays`). None outside a function.
     static CONST_FN_STRUCT_ARRAYS: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
-    /// The two-state variables of that function, when it does.
+    /// The two-state variables of that function, when it does, and the
+    /// two-state members (`k.b`) of its structures.
     static CONST_FN_TWO_STATE: std::cell::RefCell<HashSet<String>> =
         std::cell::RefCell::new(HashSet::default());
+    /// Whether the outermost call has reached a function with such arrays.
+    static CONST_FN_WITH_ARRAYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether it has to be evaluated without them, as it was
+    /// (`call_or_as_before`).
+    static CONST_FN_AS_BEFORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a pattern outside of a function is read for a formal of one
+    /// that is evaluated with such arrays (`two_state_item`).
+    static CONST_FN_PATTERN_ACTUAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `CONST_FN_STRUCT_ARRAYS` and `CONST_FN_TWO_STATE` for one call, and the
@@ -531,13 +539,10 @@ impl StructArraysCall {
         let arrays = struct_arrays_apply(fd, geom, elab);
         let mut two_state = HashSet::default();
         if arrays {
-            two_state = declared_types(fd)
-                .into_iter()
-                .filter(|(_, dt)| {
-                    is_type_two_state_resolved(&whole_type(dt, elab), &elab.typedef_types)
-                })
-                .map(|(name, _)| name)
-                .collect();
+            CONST_FN_WITH_ARRAYS.set(true);
+            for (name, dt) in declared_types(fd) {
+                add_two_state(name, &dt, elab, &mut two_state);
+            }
         }
         Self {
             prev: CONST_FN_STRUCT_ARRAYS.replace(Some(arrays)),
@@ -652,6 +657,132 @@ fn type_shape(dt: &DataType, geom: ParamEnv, elab: &ElaboratedModule) -> Option<
     let signed = is_type_signed_resolved(&whole, &elab.typedef_types);
     let two_state = is_type_two_state_resolved(&whole, &elab.typedef_types);
     Some(format!("({kind} {bounds:?} {signed} {two_state})"))
+}
+
+/// Add the variable `name` of type `dt` to `names` when it is two-state, and
+/// the members of a structure that are (`CONST_FN_TWO_STATE`).
+fn add_two_state(
+    name: String,
+    dt: &DataType,
+    elab: &ElaboratedModule,
+    names: &mut HashSet<String>,
+) {
+    let whole = whole_type(dt, elab);
+    if let DataType::Struct(su) = &whole {
+        for member in &su.members {
+            for d in &member.declarators {
+                let path = format!("{name}.{}", d.name.name);
+                add_two_state(path, &member.data_type, elab, names);
+            }
+        }
+    }
+    if is_type_two_state_resolved(&whole, &elab.typedef_types) {
+        names.insert(name);
+    }
+}
+
+/// `value`, stored in the variable `name` or an element of it, or written to
+/// or read from its member `path`. An x or z becomes 0 when that is two-state
+/// (§6.11.2). A structure that also has four-state members is four-state as a
+/// whole and converts only when a two-state member is written or read (§7.2.1).
+pub(super) fn two_state_value(name: &str, path: &str, value: Value) -> Value {
+    let two_state = |names: &HashSet<String>| match path {
+        "" => names.contains(name),
+        _ => names.contains(&format!("{name}.{path}")),
+    };
+    if value.has_xz() && CONST_FN_TWO_STATE.with_borrow(two_state) {
+        value.to_two_state()
+    } else {
+        value
+    }
+}
+
+/// `two_state_value` for an item of a pattern, for a member of type `dt`: in
+/// a function with arrays of structures, or in an actual of a call of one.
+pub(super) fn two_state_item(
+    dt: &DataType,
+    value: Value,
+    types: &HashMap<String, DataType>,
+) -> Value {
+    let applies = || {
+        let arrays = CONST_FN_STRUCT_ARRAYS.get();
+        arrays.unwrap_or_else(|| CONST_FN_PATTERN_ACTUAL.get())
+    };
+    if value.has_xz() && applies() && is_type_two_state_resolved(dt, types) {
+        value.to_two_state()
+    } else {
+        value
+    }
+}
+
+/// Whether `value`, of type `dt`, has an x or z in a two-state member, or is
+/// two-state itself. Only a function with arrays of structures converts such a
+/// member when it is read (`two_state_value`), so one that returns the value or
+/// passes it to a function without them is evaluated as it was
+/// (`CONST_FN_AS_BEFORE`).
+fn holds_two_state_x(
+    dt: &DataType,
+    value: &Value,
+    geom: &dyn ParamLookup,
+    elab: &ElaboratedModule,
+) -> bool {
+    if !value.has_xz() {
+        return false;
+    }
+    let whole = whole_type(dt, elab);
+    let mut held = is_type_two_state_resolved(&whole, &elab.typedef_types);
+    if let DataType::Struct(su) = &whole {
+        // From the least significant bit: the last member of the last element
+        // (§7.2.1, §7.4.1).
+        let members = su.members.iter().rev().flat_map(|m| {
+            let width = resolve_type_width_env(&m.data_type, Some(&geom), Some(&elab.typedefs));
+            m.declarators.iter().map(move |_| (&m.data_type, width))
+        });
+        let mut low = 0;
+        for (dt, width) in members.cycle() {
+            if held || width == 0 || low + width > value.width {
+                break;
+            }
+            let bits = value.range_select((low + width - 1) as usize, low as usize);
+            held = holds_two_state_x(dt, &bits, geom, elab);
+            low += width;
+        }
+    }
+    if held {
+        CONST_FN_AS_BEFORE.set(true);
+    }
+    held
+}
+
+/// The number of an index of a write or of an unpacked array. One with an x or
+/// z selects nothing (§11.5.1), but its unknown bits are taken as 0, so that a
+/// function with arrays of structures is evaluated as it was
+/// (`CONST_FN_AS_BEFORE`).
+fn index_value(index: Value) -> Option<i64> {
+    if index.has_xz() && in_struct_arrays_call() {
+        CONST_FN_AS_BEFORE.set(true);
+    }
+    index.to_i64()
+}
+
+/// The value of a call that `eval` evaluates with its actuals. When a function
+/// with arrays of structures gives none, or cannot be sure of it
+/// (`CONST_FN_AS_BEFORE`), the call is evaluated as it was, without them.
+pub(super) fn call_or_as_before<T>(eval: impl Fn() -> Option<T>) -> Option<T> {
+    if CONST_FN_STRUCT_ARRAYS.get().is_some() {
+        return eval();
+    }
+    CONST_FN_WITH_ARRAYS.set(false);
+    CONST_FN_AS_BEFORE.set(false);
+    let value = eval();
+    let with_arrays = CONST_FN_WITH_ARRAYS.replace(false);
+    if !CONST_FN_AS_BEFORE.replace(false) && !(with_arrays && value.is_none()) {
+        return value;
+    }
+    CONST_FN_STRUCT_ARRAYS.set(Some(false));
+    let value = eval();
+    CONST_FN_STRUCT_ARRAYS.set(None);
+    value
 }
 
 /// Whether a call of `fd` from here is evaluated with arrays of structures
@@ -966,7 +1097,11 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         base: &elab.parameters,
         top: &geom_locals,
     };
-    let _struct_arrays = StructArraysCall::enter(fd, geom, elab);
+    let struct_arrays = StructArraysCall::enter(fd, geom, elab);
+    // Whether this call takes values from a function with arrays of structures
+    // to one without, and whether its result leaves such functions.
+    let enters_other = struct_arrays.prev == Some(true) && !in_struct_arrays_call();
+    let leaves = struct_arrays.prev.is_none() && in_struct_arrays_call();
     let mut strings: HashSet<String> = HashSet::default();
     if is_string_type(&fd.return_type, elab) {
         strings.insert(fname.clone());
@@ -978,7 +1113,10 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         // arithmetic throughout (`x /= 2` gave 2, not 2.5).
         if port.dimensions.is_empty() {
             let storage = declared_storage(&port.data_type, geom, elab)?;
-            v = store_value(v, &storage);
+            v = two_state_value(&port.name.name, "", store_value(v, &storage));
+            if enters_other && holds_two_state_x(&port.data_type, &v, &geom, elab) {
+                return None;
+            }
             if is_string_type(&port.data_type, elab) {
                 strings.insert(port.name.name.clone());
             }
@@ -1133,24 +1271,17 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         value
     }
 
-    /// The value that `++` (`up`) or `--` gives the variable `name` of value
-    /// `old`. It keeps the variable's width, sign and x (§11.4.2, §6.11.3,
-    /// §11.4.3; an x is 0 in a two-state variable, §6.11.2) in a function with
-    /// arrays of structures, which was not evaluated before. In any other
-    /// function it is an unsigned 32-bit value, as it was: a loop that counts
-    /// down to 0 is left to the run time there, and with it the statements
-    /// that this evaluator reads wrongly.
-    fn stepped(up: bool, name: &str, old: &Value) -> Value {
+    /// The value that `++` (`up`) or `--` gives a variable of value `old`. It
+    /// keeps the variable's width, sign and x (§11.4.2, §6.11.3, §11.4.3) in a
+    /// function with arrays of structures, which was not evaluated before. In
+    /// any other function it is an unsigned 32-bit value, as it was: a loop
+    /// that counts down to 0 is left to the run time there, and with it the
+    /// statements that this evaluator reads wrongly.
+    fn stepped(up: bool, old: &Value) -> Value {
         if in_struct_arrays_call() {
-            let two_state = CONST_FN_TWO_STATE.with_borrow(|names| names.contains(name));
-            let from = if two_state {
-                old.to_two_state()
-            } else {
-                old.clone()
-            };
             let mut one = Value::from_u64(1, old.width);
             one.is_signed = old.is_signed;
-            let new = if up { from.add(&one) } else { from.sub(&one) };
+            let new = if up { old.add(&one) } else { old.sub(&one) };
             return store_value(new, old);
         }
         let step = if up { 1 } else { -1 };
@@ -1262,8 +1393,9 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             if matches!(value.kind, ExprKind::AssignmentPattern(_)) {
                 return None;
             }
-            let member = Value::zero(*width);
-            values.push(eval_for_storage(value, &member, locals, elab, depth)?);
+            let storage = Value::zero(*width);
+            let value = eval_for_storage(value, &storage, locals, elab, depth)?;
+            values.push(two_state_value(name, member, value));
         }
         Some(Value::concat_refs(values.iter()))
     }
@@ -1346,13 +1478,31 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         }
     }
 
+    /// The variable that an assignment to `target` writes, or an element or
+    /// bits of it, and the path of the member, if it writes one.
+    fn written_object(target: &Expression) -> Option<(String, String)> {
+        match &target.kind {
+            ExprKind::Paren(expr) | ExprKind::Index { expr, .. } => written_object(expr),
+            ExprKind::RangeSelect(select) => written_object(&select.expr),
+            ExprKind::Ident(h) if h.path.len() == 1 => {
+                Some((h.path[0].name.name.clone(), String::new()))
+            }
+            _ => const_fn_member_target(target),
+        }
+    }
+
     fn assign_local(
         target: &Expression,
-        rhs: Value,
+        mut rhs: Value,
         locals: &mut HashMap<String, Value>,
         elab: &ElaboratedModule,
         depth: u32,
     ) -> Option<()> {
+        if rhs.has_xz()
+            && let Some((name, path)) = written_object(target)
+        {
+            rhs = two_state_value(&name, &path, rhs);
+        }
         // §7.4.2 / §11.5.1: `a[i0]…[in]` over an unpacked-array local, the
         // return variable or an array formal — the element local for the
         // first `dims` indices, bit selects of that element for any further
@@ -1407,7 +1557,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             // an identifier with one index select lands on the element local.
             ExprKind::Ident(bx_ident5) if (&**bx_ident5).path.len() == 1 && (&**bx_ident5).path[0].selects.len() == 1 => { let h = &**bx_ident5;
                 let name = h.path[0].name.name.clone();
-                let idx = eval_fn_expr(&h.path[0].selects[0], locals, elab, depth)?.to_i64()?;
+                let idx = index_value(eval_fn_expr(&h.path[0].selects[0], locals, elab, depth)?)?;
                 let key = format!("{name}[{idx}]");
                 if let Some(old) = locals.get(&key) {
                     let value = store_value(rhs, old);
@@ -1480,7 +1630,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     }
                     _ => return None,
                 };
-                let idx = eval_fn_expr(index, locals, elab, depth)?.to_i64()?;
+                let idx = index_value(eval_fn_expr(index, locals, elab, depth)?)?;
                 // §7.4.2: unpacked-array element local / return variable.
                 let key = format!("{name}[{idx}]");
                 if let Some(old) = locals.get(&key) {
@@ -1518,8 +1668,8 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                 if is_struct_array(&name, locals) {
                     return None;
                 }
-                let left = eval_fn_expr(left, locals, elab, depth)?.to_i64()?;
-                let right = eval_fn_expr(right, locals, elab, depth)?.to_i64()?;
+                let left = index_value(eval_fn_expr(left, locals, elab, depth)?)?;
+                let right = index_value(eval_fn_expr(right, locals, elab, depth)?)?;
                 let (hi, lo) = match kind {
                     crate::ast::expr::RangeKind::Constant => (left.max(right), left.min(right)),
                     crate::ast::expr::RangeKind::IndexedUp => (left + right - 1, left),
@@ -1625,6 +1775,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                             array_fill_slots(e, &mut slots, &tuples, locals, elab, depth)?;
                         }
                         for (t, v) in tuples.iter().zip(slots) {
+                            let v = two_state_value(&d.name.name, "", v);
                             locals.insert(const_fn_array_key(&d.name.name, t), v);
                         }
                         CONST_FN_ARRAY_LOCALS.with(|c| {
@@ -1646,6 +1797,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                         Some(e) => eval_for_declared_storage(e, &storage, data_type, locals, elab, depth)?,
                         None => storage.clone(),
                     };
+                    let v = two_state_value(&d.name.name, "", v);
                     locals.insert(d.name.name.clone(), v);
                 }
                 Some(Flow::Normal)
@@ -1693,6 +1845,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                         if let Some(kind) = real {
                             v = conform_to_real_kind(&v, kind);
                         }
+                        let v = two_state_value(&d.name.name, "", v);
                         locals.insert(d.name.name.clone(), v);
                     }
                 }
@@ -1765,6 +1918,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                         .collect();
                     array_fill_slots(rvalue, &mut slots, &tuples, locals, elab, depth)?;
                     for (t, v) in tuples.iter().zip(slots) {
+                        let v = two_state_value(&arr_name, "", v);
                         locals.insert(const_fn_array_key(&arr_name, t), v);
                     }
                     return Some(Flow::Normal);
@@ -1803,6 +1957,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                         } => {
                             let storage = declared_storage(data_type, geom, elab)?;
                             let v = eval_for_declared_storage(e, &storage, data_type, locals, elab, depth)?;
+                            let v = two_state_value(&name.name, "", v);
                             locals.insert(name.name.clone(), v);
                         }
                         crate::ast::stmt::ForInit::Assign { lvalue, rvalue } => {
@@ -2071,6 +2226,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                             .collect();
                         array_fill_slots(e, &mut slots, &tuples, locals, elab, depth)?;
                         for (t, v) in tuples.iter().zip(slots) {
+                            let v = two_state_value(fname, "", v);
                             locals.insert(const_fn_array_key(&fname, t), v);
                         }
                     }
@@ -2079,7 +2235,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                 if let Some(e) = e {
                     let storage = local_storage(fname, locals.get(fname)?);
                     let v = eval_for_declared_storage(e, &storage, &fd.return_type, locals, elab, depth)?;
-                    locals.insert(fname.to_string(), v);
+                    locals.insert(fname.to_string(), two_state_value(fname, "", v));
                 }
                 Some(Flow::Returned)
             }
@@ -2110,7 +2266,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                                     return Some(Flow::Normal);
                                 }
                                 let up = matches!(op, UnaryOp::PostIncr | UnaryOp::PreIncr);
-                                let new = stepped(up, &n, &cur_v);
+                                let new = stepped(up, &cur_v);
                                 locals.insert(n, new);
                                 return Some(Flow::Normal);
                             }
@@ -2157,7 +2313,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                             return Some(());
                         }
                         let up = matches!(op, UnaryOp::PostIncr | UnaryOp::PreIncr);
-                        let new = stepped(up, &n, &cur_v);
+                        let new = stepped(up, &cur_v);
                         locals.insert(n, new);
                         return Some(());
                     }
@@ -2235,7 +2391,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         }
         let mut dims = Vec::with_capacity(nd.len());
         for (k, ie) in idxs.iter().enumerate().take(nd.len()) {
-            let v = eval_fn_expr(ie, locals, elab, depth)?.to_i64()?;
+            let v = index_value(eval_fn_expr(ie, locals, elab, depth)?)?;
             if !nd[k].contains(&v) {
                 return None;
             }
@@ -2243,7 +2399,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         }
         let mut bits = Vec::new();
         for ie in &idxs[nd.len()..] {
-            bits.push(eval_fn_expr(ie, locals, elab, depth)?.to_i64()?);
+            bits.push(index_value(eval_fn_expr(ie, locals, elab, depth)?)?);
         }
         Some((const_fn_array_key(&name, &dims), bits))
     }
@@ -2425,6 +2581,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             let lo = (n - 1 - p) * elem_w as usize;
             let mut e = v.range_select(lo + elem_w as usize - 1, lo);
             e.is_signed = signed;
+            let e = two_state_value(&port.name.name, "", e);
             locals.insert(const_fn_array_key(&port.name.name, t), e);
         }
         CONST_FN_ARRAY_LOCALS.with(|c| {
@@ -2454,6 +2611,9 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         let mut items = Vec::with_capacity(tuples.len());
         for t in &tuples {
             let v = locals.get(&const_fn_array_key(&fname, t))?;
+            if leaves && holds_two_state_x(&fd.return_type, v, &geom, elab) {
+                return None;
+            }
             items.push(const_value_literal(v, fd.name.span)?);
         }
         // §10.9.1: a pattern for a multi-dimensional array nests one pattern
@@ -2495,6 +2655,9 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         return None;
     }
     let mut v = v.resize(rw);
+    if leaves && holds_two_state_x(&fd.return_type, &v, &geom, elab) {
+        return None;
+    }
     v.is_signed = is_type_signed(return_type);
     Some(ConstFnResult::Scalar(v))
 }
@@ -3166,6 +3329,20 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
     elab: &ElaboratedModule,
     depth: u32,
 ) -> Option<Expression> {
+    let substitute = || substitute_calls_in(expr, params, elab, depth);
+    if matches!(expr.kind, ExprKind::Call(_)) {
+        call_or_as_before(substitute)
+    } else {
+        substitute()
+    }
+}
+
+fn substitute_calls_in<P: ParamLookup>(
+    expr: &Expression,
+    params: Option<&P>,
+    elab: &ElaboratedModule,
+    depth: u32,
+) -> Option<Expression> {
     if depth > 64 {
         return None;
     }
@@ -3404,6 +3581,11 @@ fn const_fn_call_member<P: ParamLookup>(
     }
     let signed = struct_member_signs(ret, &fields, &elab.typedef_types)[idx];
     let folded = substitute_const_fn_calls(call, params, elab, depth)?;
+    if in_struct_arrays_call()
+        && holds_two_state_x(ret, &eval_const_expr_val_env(&folded, &env), env, elab)
+    {
+        return None;
+    }
     let sel = Expression::new(
         ExprKind::RangeSelect(Box::new(RangeSelectData {
             expr: Box::new(folded),

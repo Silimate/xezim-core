@@ -459,7 +459,7 @@ pub(super) fn tls_register_struct_layout(name: &str, fields: &[(String, u32, u32
 
 /// Root parameter and dotted field path of a const select base.
 /// An index is the element (`OUTERS[0].rsp` keeps layout `OUTERS`, path `rsp`).
-fn const_struct_select_root(expr: &Expression) -> Option<(String, String)> {
+pub(super) fn const_struct_select_root(expr: &Expression) -> Option<(String, String)> {
     // Package and instance prefixes are part of the array's registered key.
     // Resolve that key before interpreting a suffix as a struct member.
     let mut keys = Vec::new();
