@@ -184,20 +184,31 @@ pub(super) fn const_unpacked_decl_bounds(
 /// return its result at the function's DECLARED return type (width and
 /// signedness, or real). None when the call's shape, the function or any
 /// argument cannot be resolved — callers keep their prior fallback.
-pub(super) fn const_eval_user_call(
+///
+/// The call can be evaluated twice (`call_or_as_before`), and each try takes
+/// its own table from `params`. A plain table stays the caller's: both tries
+/// borrow the same one. Overlaid rows are flattened into a new table that
+/// belongs to the try and ends in its shell, so the rows are copied once for
+/// the first try and again only for a second one.
+pub(super) fn const_eval_user_call<P: ParamLookup>(
     expr: &Expression,
-    params: Option<&HashMap<String, Value>>,
+    params: Option<&P>,
 ) -> Option<Value> {
-    call_or_as_before(|| eval_user_call(expr, params))
+    call_or_as_before(|| eval_user_call(expr, params.map(ParamLookup::to_hashmap)))
 }
 
-fn eval_user_call(expr: &Expression, params: Option<&HashMap<String, Value>>) -> Option<Value> {
+/// One try of `const_eval_user_call`. `params` is the scope of the call: the
+/// caller's own table, or one that was made for this try.
+fn eval_user_call(
+    expr: &Expression,
+    params: Option<std::borrow::Cow<'_, HashMap<String, Value>>>,
+) -> Option<Value> {
     let ExprKind::Call(bx_call1) = &expr.kind else {
         return None;
     };let (func, args) = (&bx_call1.func, &bx_call1.args);
     // §11.2.1: a built-in method of a parameter, `STR.len()`.
-    let method = match params {
-        Some(p) => const_method_value(expr, p),
+    let method = match &params {
+        Some(p) => const_method_value(expr, &**p),
         None => param_fallback_with(|fallback| const_method_value(expr, fallback)),
     };
     if method.is_some() {
@@ -254,9 +265,20 @@ fn eval_user_call(expr: &Expression, params: Option<&HashMap<String, Value>>) ->
             .cloned()
     })?;
     let mut shell = ElaboratedModule::new(String::new());
-    if let Some(p) = params {
-        shell.parameters = p.clone();
-    }
+    // A table built for this call (an overlay, flattened) moves into the shell.
+    // A borrowed one is copied and stays in use: `imported_parameter` knows an
+    // instance's scope by the address of its table.
+    let params = match params {
+        Some(std::borrow::Cow::Owned(table)) => {
+            shell.parameters = table;
+            None
+        }
+        Some(std::borrow::Cow::Borrowed(table)) => {
+            shell.parameters = table.clone();
+            Some(table)
+        }
+        None => None,
+    };
     shell.functions = FuncTable::from_shared(Rc::clone(&funcs));
     // Generate-if conditions reach this shell with no typedef table. A formal
     // `fmt_unit_types_t` then has no element width, so `types[i] == MERGED`
@@ -1872,7 +1894,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
         // fallback below only fires when the declaration isn't visible, and
         // silently assumes $clog2 semantics (wrong for floor-log2 variants).
         ExprKind::Call(bx_call3) => {let (func, args) = (&bx_call3.func, &bx_call3.args);
-            if let Some(v) = const_eval_user_call(expr, params.map(ParamLookup::to_hashmap).as_deref()) {
+            if let Some(v) = const_eval_user_call(expr, params) {
                 return v.to_i64();
             }
             let fname = match &func.kind {
