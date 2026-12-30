@@ -36,6 +36,7 @@ const TYPES: &str = "\
   function automatic logic [3:0] low(mix_t k); return k.l; endfunction
   function automatic map_t next(map_t m); m[1] = m[0]; return m; endfunction
   function automatic logic [7:0] sum(r_t r); return r.a + r.v; endfunction
+  function automatic r_t up(r_t r); return {r.v, r.a + 8'd1}; endfunction
   function automatic int bits(logic [7:0] m); return m[1] * 10 + m[2]; endfunction
   function automatic int ones(int n);
     logic [8:0] v; int c; v = n; c = 0;
@@ -368,6 +369,41 @@ endmodule
     let start = std::time::Instant::now();
     elaborate(src);
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+/// §10.9.1, §13.4.3: a call in an item of a pattern for a whole variable or
+/// for the result is evaluated with the types that the function sees. It gave
+/// 0, or a wrong value for a formal that is a structure.
+#[test]
+fn a_call_in_a_pattern_item() {
+    check(&[
+        (
+            "map_t",
+            "map_t m = '{'{1, sum('{1, 8'd4})}, '{0, sum(9'd7)}, '0}; return m;",
+            0x105 << 18 | 7 << 9,
+        ),
+        (
+            "map_t",
+            "map_t m = '{up('{1, 8'd4}), up(up(9'd7)), up('{v: 0, a: n})}; return m;",
+            0x105 << 18 | 9 << 9 | 4,
+        ),
+        (
+            "map_t",
+            "return '{'{v: 0, a: sum('{v: 1, a: 8'd2})}, '0, up('{1, 8'd4})};",
+            3 << 18 | 0x105,
+        ),
+        ("map_t", "@ = '{'0, up('{1, n}), '0};", 0x104 << 9),
+        (
+            "r_t",
+            "map_t m; r_t r = '{1, sum('{1, 8'd4})}; m = '0; m[0] = r; return m[0];",
+            0x105,
+        ),
+        (
+            "int",
+            "map_t m = '{'0, up('{1, n}), up('{1, 8'd4})}; return total(m);",
+            9,
+        ),
+    ]);
 }
 
 /// §11.5.1: a write where the index is out of range or x has no effect.
