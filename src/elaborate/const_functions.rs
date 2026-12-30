@@ -754,6 +754,16 @@ fn holds_two_state_x(
     held
 }
 
+/// The value of a call, or of a member of one, that cannot be evaluated: 0. A
+/// function with arrays of structures would give a wrong result with it and is
+/// evaluated as it was (`CONST_FN_AS_BEFORE`).
+pub(super) fn unread_value() -> Value {
+    if in_struct_arrays_call() {
+        CONST_FN_AS_BEFORE.set(true);
+    }
+    Value::zero(32)
+}
+
 /// The number of an index of a write or of an unpacked array. One with an x or
 /// z selects nothing (§11.5.1), but its unknown bits are taken as 0, so that a
 /// function with arrays of structures is evaluated as it was
@@ -1322,6 +1332,8 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                 base: &elab.parameters,
                 top: locals,
             };
+            // For a call in an item, which reads the published ones.
+            let _typedefs = in_struct_arrays_call().then(|| publish_typedefs(elab));
             let packed = pack_typed_pattern(
                 inlined.as_ref().unwrap_or(dt),
                 rhs,

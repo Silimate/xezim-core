@@ -1320,7 +1320,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                     };
                 }
             }
-            Value::zero(32)
+            unread_value()
         }
         // Packed-array element select in const context: `a[i]`. For an
         // array-of-structs parameter with a registered element width, slice
@@ -1477,7 +1477,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
         }
         ExprKind::Call(_bx_call2) => {
             const_eval_user_call(expr, Some(&params.to_hashmap()))
-                .unwrap_or_else(|| Value::zero(32))
+                .unwrap_or_else(unread_value)
         }
         // §10.9: a typed pattern has its type's value, packed against the
         // typedef snapshot.
