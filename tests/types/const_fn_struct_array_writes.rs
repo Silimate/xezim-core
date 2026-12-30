@@ -413,6 +413,72 @@ fn an_index_wider_than_the_array_needs() {
     ]);
 }
 
+/// §6.21: blocks may declare variables with one name, also a formal's. When
+/// their types differ, in the bounds or the state too, the call is evaluated
+/// as it was, here right; with one type it has the whole array.
+#[test]
+fn variables_with_one_name() {
+    let mut wrong = Vec::new();
+    for (formal, body, want) in [
+        (
+            "logic [3:0]",
+            "if (m[2].v) begin logic [4:1] w; w = 4'b0010; if (!w[2]) return 1; end return 2;",
+            2,
+        ),
+        (
+            "int",
+            "if (m[2].v) begin logic [31:0] w; w = 'x; w++; if (w !== 32'bx) return 1; end return 2;",
+            2,
+        ),
+        (
+            "int",
+            "if (m[2].v) begin logic [4:1] k; k = 4'b0010; if (!k[2]) return 1; end\n\
+             if (m[1].v) begin logic [3:0] k; k = 1; end return 2;",
+            2,
+        ),
+        (
+            "int",
+            "if (m[1].v) begin logic [3:0] k; k = 1; end\n\
+             if (m[2].v) begin logic [4:1] k; k = 4'b0010; if (!k[2]) return 1; end return 2;",
+            2,
+        ),
+        (
+            "int",
+            "if (m[2].v) begin r_t k; k = '{1, 5}; if (k.a != 5) return 1; end\n\
+             if (m[1].v) begin logic [8:0] k; k = 9'h1ff; if (k[8:1] != 255) return 1; end return 2;",
+            2,
+        ),
+        (
+            "logic [3:0]",
+            "begin logic [3:0] w; w = 9; if (w[3]) return m[2].a; end return 2;",
+            5,
+        ),
+        (
+            "int",
+            "int s; s = 0; for (int i = 0; i < 3; i++) s += m[i].a;\n\
+             for (int i = 0; i < 3; i++) begin r_t k; k = m[i]; s += k.v; end\n\
+             begin r_t k; k = m[2]; s += k.a; end return s;",
+            20,
+        ),
+    ] {
+        let src = format!(
+            "package p;\n{TYPES}
+  function automatic int f(map_t m, {formal} w); {body} endfunction
+endpackage
+module top;
+  localparam int A = p::f({{9'h105, 9'h104, 9'h103}}, 3);
+endmodule
+"
+        );
+        let m = elaborate(src);
+        let got = m.parameters.get("A").and_then(|v| v.to_i64());
+        if got != Some(want) {
+            wrong.push(format!("{got:?} for {want}: {formal} w; {body}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// §11.4.2, §11.4.3: a step keeps the width and the sign of a variable beside
 /// such an array, and makes one with x bits x.
 #[test]
