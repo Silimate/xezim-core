@@ -46,7 +46,8 @@ const CASE: &str = "process (v) begin case v(1 downto 0) & \"00\" is\n\
 
 #[test]
 fn operator_of_an_unused_package_is_no_candidate() {
-    let literal = "n <= to_integer(unsigned(\"0\" & v(1 downto 1)) + unsigned(\"0\" & v(2 downto 2)));";
+    let literal =
+        "n <= to_integer(unsigned(\"0\" & v(1 downto 1)) + unsigned(\"0\" & v(2 downto 2)));";
     // STRING, not TEXT4, whose elements are CHARACTERs too.
     let string = "process variable c : character := 'q'; begin\n\
                   assert \"ab\" & c = \"abq\"; wait; end process;";
@@ -94,4 +95,25 @@ fn enclosing_regions_and_not_siblings() {
     assert!(e.contains("ambiguous call of \"&\""), "{e}");
     let sibling = format!("b : block {ty} begin end block;\nc : block begin {CASE} end block;");
     assert_eq!(check("", "", &sibling), "");
+}
+
+/// The body of a generic protected type (VHDL-2019 §5.6.4), analysed for
+/// an instance, sees the operators of its package body's types.
+#[test]
+fn generic_protected_body_sees_operators_of_its_package_body() {
+    let src = "package p is\n\
+               type nib is ('0', '1', 'x');\n\
+               type pt is protected\ngeneric (n : natural);\n\
+               impure function get(a, b : nib) return natural;\nend protected;\n\
+               type p3 is new pt generic map (n => 3);\nend package;\n\
+               package body p is\n\
+               type nibs is array (natural range <>) of nib;\n\
+               type pt is protected body\n\
+               impure function get(a, b : nib) return natural is\nbegin\n\
+               case a & b is when \"01\" => return n; when others => return 0; end case;\n\
+               end function;\nend protected body;\nend package body;\n\
+               use work.p.all;\nentity e is end entity;\narchitecture a of e is\n\
+               shared variable v : p3;\nbegin\nend architecture;\n";
+    let e = vhdl::check_design_std(&[("work", "t.vhd", src.as_bytes())], vhdl::VhdlStd::V2019);
+    assert_eq!(e.join("\n"), "");
 }
