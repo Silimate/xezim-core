@@ -1568,6 +1568,8 @@ pub(super) fn elaborate_items(
                     if elab.default_automatic {
                         stmt_rewrite::stamp_automatic_function(&mut owned);
                     }
+                    fold_actual_decl_queries(&mut owned.return_type, &mut [], &elab.parameters);
+                    fold_argument_queries(&mut owned.ports, &elab.parameters);
                     elab.functions.insert(fd.name.name.name.clone(), owned);
                 }
             }
@@ -1580,6 +1582,7 @@ pub(super) fn elaborate_items(
                     if elab.default_automatic {
                         stmt_rewrite::stamp_automatic_task(&mut owned);
                     }
+                    fold_argument_queries(&mut owned.ports, &elab.parameters);
                     elab.tasks.insert(td.name.name.name.clone(), owned);
                 }
             }

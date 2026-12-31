@@ -478,6 +478,62 @@ pub(super) fn interface_bindings() -> Option<Rc<HashMap<String, String>>> {
     DECL_SHAPE_LAYERS_TLS.with(|c| c.borrow().interfaces.clone())
 }
 
+/// Restores the interface bindings that `hide_interfaces` replaced, on drop.
+pub(super) struct HiddenInterfaces(Option<Rc<HashMap<String, String>>>);
+
+impl Drop for HiddenInterfaces {
+    fn drop(&mut self) {
+        let shown = self.0.take();
+        DECL_SHAPE_LAYERS_TLS.with(|c| c.borrow_mut().interfaces = shown);
+    }
+}
+
+/// §23.9: leave out the interface ports that a declaration of a block or
+/// subroutine hides, for the lifetime of the returned guard. `None` when
+/// `names` hides none.
+pub(super) fn hide_interfaces<'a>(
+    names: impl Iterator<Item = &'a str>,
+) -> Option<HiddenInterfaces> {
+    let shown = interface_bindings()?;
+    let mut left: Option<HashMap<String, String>> = None;
+    for name in names {
+        if interface_members::binds(name, &shown) {
+            left.get_or_insert_with(|| (*shown).clone())
+                .retain(|k, _| !interface_members::binding_of(k, name));
+        }
+    }
+    let left = left?;
+    bind_interfaces(left);
+    Some(HiddenInterfaces(Some(shown)))
+}
+
+/// Removes the arguments that `declare_arguments` added, on drop.
+pub(super) struct DeclaredArguments(#[allow(dead_code)] Option<HiddenInterfaces>);
+
+impl Drop for DeclaredArguments {
+    fn drop(&mut self) {
+        DECL_SHAPE_LAYERS_TLS.with(|c| c.borrow_mut().blocks.pop());
+    }
+}
+
+/// §13.3, §23.9: put the arguments `args` of a subroutine in front of the
+/// declarations around it, for the lifetime of the returned guard. `None`
+/// when one has no fixed size (§20.6.2).
+pub(super) fn declare_arguments(args: &[&FunctionPort]) -> Option<DeclaredArguments> {
+    let fixed = |a: &&FunctionPort| decl_shape_is_fixed(&a.data_type, &a.dimensions);
+    if !args.iter().all(fixed) {
+        return None;
+    }
+    let shapes = args.iter().map(|a| {
+        let shape = StoredDeclShape::new(&a.data_type, &a.dimensions, false, false);
+        (a.name.name.clone(), shape)
+    });
+    let shapes = std::rc::Rc::new(shapes.collect());
+    DECL_SHAPE_LAYERS_TLS.with(|c| c.borrow_mut().blocks.push(shapes));
+    let names = args.iter().map(|a| a.name.name.as_str());
+    Some(DeclaredArguments(hide_interfaces(names)))
+}
+
 /// The declared shapes of the module or instance being elaborated.
 pub(super) fn scope_shapes() -> Rc<HashMap<String, StoredDeclShape>> {
     DECL_SHAPES_TLS

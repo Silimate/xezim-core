@@ -729,6 +729,56 @@ pub(super) fn lsdd_data_type(dt: &mut DataType, env: &HashMap<String, Value>) {
     }
 }
 
+/// §13.3, §13.4, §20.6.2, §20.7: fold the declaration queries that size the
+/// arguments of a subroutine (`input logic [$bits(v)-1:0] a`). Nothing in the
+/// subroutine is named there, and the call, which sizes them, doesn't know the
+/// declarations of the scope around it. An argument can be named after its
+/// declaration (`input logic [3:0] a, input logic [$bits(a)-1:0] b`).
+pub(super) fn fold_argument_queries(ports: &mut [FunctionPort], params: &HashMap<String, Value>) {
+    for i in 0..ports.len() {
+        let (earlier, rest) = ports.split_at_mut(i);
+        let port = &mut rest[0];
+        let mut names = Vec::new();
+        interface_members::bounds(&port.data_type, &port.dimensions, &mut |e| {
+            if lsdd_queries_a_declaration(e, &HashMap::default()) {
+                lsdd_all_names(e, &mut names);
+            }
+        });
+        let named: Vec<_> = earlier
+            .iter()
+            .filter(|p| names.contains(&p.name.name))
+            .collect();
+        if named.is_empty() {
+            if !names.is_empty() {
+                fold_actual_decl_queries(&mut port.data_type, &mut port.dimensions, params);
+            }
+            continue;
+        }
+        let mut params = params.clone();
+        params.retain(|name, _| !named.iter().any(|p| p.name.name == *name));
+        if let Some(_declared) = decl_shapes::declare_arguments(&named) {
+            fold_actual_decl_queries(&mut port.data_type, &mut port.dimensions, &params);
+        }
+    }
+}
+
+/// `fold_argument_queries` for the arguments and results of the subroutines
+/// that `items` declare.
+pub(super) fn fold_signature_queries(items: &mut [ModuleItem], params: &HashMap<String, Value>) {
+    for item in items {
+        match item {
+            ModuleItem::TaskDeclaration(td) if !td.name.has_scope() => {
+                fold_argument_queries(&mut td.ports, params)
+            }
+            ModuleItem::FunctionDeclaration(fd) if !fd.name.has_scope() => {
+                fold_actual_decl_queries(&mut fd.return_type, &mut [], params);
+                fold_argument_queries(&mut fd.ports, params)
+            }
+            _ => {}
+        }
+    }
+}
+
 /// `dt`, a built-in vector type, with the endpoints that name no `own` name
 /// folded in `env`.
 pub(super) fn fold_outer_dims(

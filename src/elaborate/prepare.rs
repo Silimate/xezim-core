@@ -903,6 +903,7 @@ pub(super) fn prepare_module_items(
     // the instance-qualified keys survive, and a local sized `[DW-1:0]` would
     // silently become 1 bit wide.
     literalize_stmt_decl_dims(&mut effective_items, local_params);
+    fold_signature_queries(&mut effective_items, local_params);
 
     // §23.3.2: expand arrays of module instances into individual instances with
     // bit-sliced vector connections, before body_sources/driver derivation.

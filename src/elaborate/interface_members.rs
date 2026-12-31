@@ -678,8 +678,17 @@ fn selects<'a>(e: &'a Expression, out: &mut Vec<Select<'a>>) -> Option<&'a str> 
 /// Whether `name` is an interface port of the scope being elaborated, whose
 /// bindings are `bindings`. A variable of a constant function hides it.
 fn is_port(name: &str, bindings: &HashMap<String, String>) -> bool {
-    let bound = bindings.contains_key(name) || bindings.keys().any(|k| element_of(k, name));
-    bound && !CONST_FN_ARRAY_LOCALS.with(|c| c.borrow().contains_key(name))
+    binds(name, bindings) && !CONST_FN_ARRAY_LOCALS.with(|c| c.borrow().contains_key(name))
+}
+
+/// Whether `bindings` has an interface port `name`.
+pub(super) fn binds(name: &str, bindings: &HashMap<String, String>) -> bool {
+    bindings.contains_key(name) || bindings.keys().any(|k| element_of(k, name))
+}
+
+/// Whether `key` binds the interface port `name` or an element of it.
+pub(super) fn binding_of(key: &str, name: &str) -> bool {
+    key == name || element_of(key, name)
 }
 
 fn element_of(key: &str, array: &str) -> bool {
@@ -1051,8 +1060,9 @@ pub(super) fn note_unsized_in_body(
             }
             ModuleItem::FunctionDeclaration(f) => {
                 type_bounds(&f.return_type, note);
-                f.ports.iter().for_each(|p| type_bounds(&p.data_type, note));
+                argument_bounds(&f.ports, note);
             }
+            ModuleItem::TaskDeclaration(t) => argument_bounds(&t.ports, note),
             ModuleItem::ModuleInstantiation(i) => {
                 for p in i.params.iter().flatten() {
                     let (ParamConnection::Ordered(value) | ParamConnection::Named { value, .. }) =
@@ -1070,6 +1080,26 @@ pub(super) fn note_unsized_in_body(
             _ => {}
         }
     }
+}
+
+/// The bounds written in the arguments of a subroutine, where an argument
+/// hides an interface port from those after it (§23.9).
+fn argument_bounds(ports: &[FunctionPort], f: &mut dyn FnMut(&Expression)) {
+    for (i, port) in ports.iter().enumerate() {
+        let earlier = ports[..i].iter().map(|p| p.name.name.as_str());
+        let _hidden = decl_shapes::hide_interfaces(earlier);
+        bounds(&port.data_type, &port.dimensions, f);
+    }
+}
+
+/// The bounds written in a declaration.
+pub(super) fn bounds(
+    dt: &DataType,
+    unpacked: &[UnpackedDimension],
+    f: &mut dyn FnMut(&Expression),
+) {
+    type_bounds(dt, f);
+    unpacked_bounds(unpacked, f);
 }
 
 /// The bounds written in a data type.
