@@ -11,11 +11,19 @@ pub(super) fn collect_effective_items(
 
 /// `collect_effective_items`; unless `strict`, a loop that does not end is
 /// left out, for callers whose `params` may not hold its bound yet.
+/// A `strict` expansion also notes the headers without a value
+/// (`interface_members::note_unsized`).
 pub(super) fn expand_generates(
     items: &[ModuleItem],
     params: &HashMap<String, Value>,
     strict: bool,
 ) -> Result<Vec<ModuleItem>, String> {
+    let header = |e: &Expression, params: &HashMap<String, Value>| {
+        if strict {
+            interface_members::note_unsized(e, params);
+        }
+        eval_generate_const(e, params)
+    };
     let mut result = Vec::new();
     for item in items {
         match item {
@@ -27,7 +35,7 @@ pub(super) fn expand_generates(
                 let mut matched = false;
                 for (bi, (cond, branch_items)) in gi.branches.iter().enumerate() {
                     let take = match cond {
-                        Some(cond_expr) => eval_generate_const(cond_expr, params) != 0,
+                        Some(cond_expr) => header(cond_expr, params) != 0,
                         None => true, // unconditional else branch
                     };
                     if take {
@@ -53,7 +61,7 @@ pub(super) fn expand_generates(
                 let _ = matched;
             }
             ModuleItem::GenerateCase(gc) => {
-                let sel = eval_generate_const(&gc.selector, params);
+                let sel = header(&gc.selector, params);
                 let mut chosen: Option<&GenerateCaseArm> = None;
                 // First pass: try non-default arms.
                 for arm in &gc.arms {
@@ -63,7 +71,7 @@ pub(super) fn expand_generates(
                     if arm
                         .values
                         .iter()
-                        .any(|v| eval_generate_const(v, params) == sel)
+                        .any(|v| header(v, params) == sel)
                     {
                         chosen = Some(arm);
                         break;
@@ -92,6 +100,17 @@ pub(super) fn expand_generates(
                 // fifo_entry_vld stuck at X and the AXI request path
                 // permanently stalled — see openc910 hello_world bringup.
                 let mut local_params = params.clone();
+                if strict {
+                    if let Some(init) = &gf.init {
+                        interface_members::note_unsized(init, params);
+                    }
+                    // §27.4: the condition and the step read the genvar.
+                    let start = genvar_value(generate_for_start(gf, params));
+                    local_params.insert(gf.var.clone(), start);
+                    for e in [&gf.cond, &gf.incr] {
+                        interface_members::note_unsized(e, &local_params);
+                    }
+                }
                 let values = match generate_for_values(gf, &mut local_params) {
                     Ok(values) => values,
                     Err(e) if strict => return Err(e),

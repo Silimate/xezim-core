@@ -435,6 +435,39 @@ pub(crate) fn const_index_base_keys<P: ParamLookup>(
     }
 }
 
+/// §20.6.2, §26.3: the width of the package constant `pkg::P`, which is also
+/// what a bare `P` in the package itself is rewritten to. A generate loop's
+/// items spell it as one identifier. An instance's `params` need not have it.
+pub(super) fn scoped_constant_bits<P: ParamLookup>(e: &Expression, params: &P) -> Option<u32> {
+    let (package, name) = match &e.kind {
+        ExprKind::Ident(h) => match h.path.as_slice() {
+            [package, p] if p.scoped => (&package.name, &p.name),
+            _ => return None,
+        },
+        ExprKind::MemberAccess(access) if access.scoped => match &access.expr.kind {
+            ExprKind::Ident(h) if h.path.len() == 1 => (&h.path[0].name, &access.member),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    // A class's constants are kept with the width of their value, which need
+    // not be the declared one.
+    if CLASS_CONST_DECLS_TLS.with(|c| c.borrow().contains_key(&package.name)) {
+        return None;
+    }
+    let key = format!("{}::{}", package.name, name.name);
+    let constant = params.get(&key).cloned();
+    let constant = constant.or_else(|| param_fallback_get(&key))?;
+    (constant.width > 0).then_some(constant.width)
+}
+
+/// §20.6.2, §26.3: the width of the package constant `name` that the scope
+/// being elaborated imports, for a name that is nothing of its own.
+pub(super) fn imported_constant_bits<P: ParamLookup>(name: &str, params: &P) -> Option<u32> {
+    let constant = imported_parameter(name, params).or_else(|| param_fallback_get(name))?;
+    (constant.width > 0).then_some(constant.width)
+}
+
 /// Full spelling of a hierarchical path with constant selects, for parameter
 /// lookup and member-wise storage. Retain every selected instance or element.
 pub(super) fn const_parameter_path<P: ParamLookup>(
@@ -1269,7 +1302,10 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                 // one, has the width that its declared type gives it. The field
                 // layouts below are kept by a variable's name alone, so theirs
                 // may be that of another module's variable.
-                let declared = decl_member_bits(inner, params);
+                let declared = params
+                    .and_then(|p| scoped_constant_bits(inner, p))
+                    .map(i64::from)
+                    .or_else(|| decl_member_bits(inner, params));
                 match &inner.kind {
                     _ if declared.is_some() => declared,
                     // §6.16: a character of a `string` parameter is a `byte`.
@@ -1308,6 +1344,11 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                                         .and_then(|m| m.get(name).copied())
                                         .map(|w| w as i64)
                                 })
+                            })
+                            .or_else(|| {
+                                (hier.path.len() == 1)
+                                    .then(|| imported_constant_bits(name, params?))?
+                                    .map(i64::from)
                             })
                             // §20.6.2 over a BUILT-IN type. `$bits(int)` parses
                             // to a bare Ident (the operand is not a typedef and

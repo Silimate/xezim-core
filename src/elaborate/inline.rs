@@ -1235,6 +1235,7 @@ fn inline_instantiations_inner(
     };
     let param_scope =
         param_scope::ParamScope::new(&top_params, definitions, scope_binds, &elab.lets);
+    cache.interface_queries = interface_members::Queries::collect(definitions, &param_scope);
     let mut top_scope = param_scope.top_scope(top_def, definitions);
     let mut bind_state = bind_driver.as_ref().and_then(|(unit_binds, _)| {
         BindTargetFilter::collect(
