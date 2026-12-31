@@ -604,11 +604,7 @@ fn parse_impl(
     for (name, value) in defines {
         pp.define(
             name.to_string(),
-            preprocessor::MacroDef {
-                name: name.to_string(),
-                params: None,
-                body: value.to_string(),
-            },
+            preprocessor::MacroDef::from_command_line(*name, *value),
         );
     }
     let processed = match path {
