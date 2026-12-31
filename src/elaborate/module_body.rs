@@ -34,7 +34,7 @@ pub fn elaborate_module_with_defs(
     elab.constraint_scope_names = enclosing_constraint_names(&module);
     // §20.6.2/§20.7: the module's declarations answer `$bits` and the array
     // queries in its constant expressions for the whole elaboration.
-    DECL_SHAPES_CACHE.with(|c| c.borrow_mut().clear());
+    clear_decl_shapes_cache();
     crate::oom_trace::checkpoint(
         "elaborate.decl_shapes.begin",
         &[
@@ -4899,6 +4899,8 @@ pub fn elaborate_module_with_defs(
                     if elab.default_automatic {
                         stmt_rewrite::stamp_automatic_function(&mut owned);
                     }
+                    fold_actual_decl_queries(&mut owned.return_type, &mut [], &elab.parameters);
+                    fold_argument_queries(&mut owned.ports, &elab.parameters);
                     elab.functions.insert(fd.name.name.name.clone(), owned);
                 }
             }
@@ -4963,6 +4965,7 @@ pub fn elaborate_module_with_defs(
                     if elab.default_automatic {
                         stmt_rewrite::stamp_automatic_task(&mut owned);
                     }
+                    fold_argument_queries(&mut owned.ports, &elab.parameters);
                     elab.tasks.insert(td.name.name.name.clone(), owned);
                 }
             }
