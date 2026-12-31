@@ -102,7 +102,8 @@ impl Queries {
 /// The items of a body in the order to elaborate their instances, each with
 /// the source position that those before it end at; `None` for source order.
 /// An interface instance can be declared after an instance that it connects
-/// to (§23.3), and is needed first for the sizes of its members.
+/// to (§23.3), and is needed first for the sizes of its members. So are those
+/// that connect to its own interface ports (§25.3), wherever they stand.
 pub(super) fn visit_order(
     items: &[ModuleItem],
     owner: &str,
@@ -113,16 +114,33 @@ pub(super) fn visit_order(
     if queries.0.is_empty() {
         return None;
     }
-    // Walk back from the end, so `later` has the interface instances after
-    // the instantiation at hand.
-    let mut later: Vec<(&str, usize)> = Vec::new();
+    let instantiations: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| match item {
+            ModuleItem::ModuleInstantiation(mi) => {
+                let def = definitions.get(&mi.module_name.name).copied();
+                Some((i, mi, def))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut interfaces: Vec<(&str, usize)> = Vec::new();
+    for (i, mi, def) in &instantiations {
+        if matches!(def, Some(Definition::Interface(_))) {
+            interfaces.extend(mi.instances.iter().map(|h| (h.name.name.as_str(), *i)));
+        }
+    }
     let mut needed: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (i, item) in items.iter().enumerate().rev() {
-        let ModuleItem::ModuleInstantiation(mi) = item else {
-            continue;
+    let mut moved = false;
+    for (i, mi, def) in instantiations {
+        let first = match def {
+            Some(Definition::Interface(_)) => 0,
+            // An interface before a module is elaborated by then.
+            _ => interfaces.partition_point(|(_, j)| *j < i),
         };
-        let def = definitions.get(&mi.module_name.name).copied();
-        if !later.is_empty() {
+        let candidates = &interfaces[first..];
+        if !candidates.is_empty() {
             let names = connected_names(mi, def);
             let connected = |instance: &str| {
                 // §23.8: `owner.b1` in the definition `owner` is its own `b1`.
@@ -132,17 +150,15 @@ pub(super) fn visit_order(
                 });
                 names.any(|n| n == instance || inside(instance, n) || inside(n, instance))
             };
-            let mut found: Vec<_> = later.iter().filter(|(n, _)| connected(n)).collect();
-            found.sort_unstable_by_key(|(_, j)| *j);
+            let found = candidates.iter().filter(|(n, _)| connected(n));
+            let found: Vec<_> = found.map(|(_, j)| *j).collect();
+            moved |= found.iter().any(|j| *j > i);
             if !found.is_empty() {
-                needed.insert(i, found.into_iter().map(|(_, j)| *j).collect());
+                needed.insert(i, found);
             }
         }
-        if matches!(def, Some(Definition::Interface(_))) {
-            later.extend(mi.instances.iter().map(|h| (h.name.name.as_str(), i)));
-        }
     }
-    if needed.is_empty() {
+    if !moved {
         return None;
     }
     let mut floors = Vec::with_capacity(items.len());
@@ -158,20 +174,18 @@ pub(super) fn visit_order(
         }
     }
     let mut order = Vec::with_capacity(items.len());
-    let mut done = vec![false; items.len()];
+    let mut entered = vec![false; items.len()];
     for i in 0..items.len() {
-        // Every edge goes to a later item, so the walk ends.
         let mut stack = vec![(i, 0)];
         while let Some((i, next)) = stack.pop() {
-            if done[i] {
+            // Each item is entered once, so the walk ends even where
+            // interfaces are connected to each other.
+            if next == 0 && std::mem::replace(&mut entered[i], true) {
                 continue;
             }
             match needed.get(&i).and_then(|n| n.get(next)) {
                 Some(j) => stack.extend([(i, next + 1), (*j, 0)]),
-                None => {
-                    done[i] = true;
-                    order.push((i, floors[i]));
-                }
+                None => order.push((i, floors[i])),
             }
         }
     }
