@@ -10992,7 +10992,16 @@ mod tests {
     fn glue_for(design_src: &str, top: &str, upf: &str, top_override: Option<&str>) -> Glue {
         let parsed = crate::sv_parser::parse(design_src);
         assert!(parsed.errors.is_empty(), "design failed to parse");
-        let design = Design::new(&parsed.source.descriptions);
+        glue_of(&parsed.source.descriptions, top, upf, top_override)
+    }
+
+    fn glue_of(
+        descriptions: &[Description],
+        top: &str,
+        upf: &str,
+        top_override: Option<&str>,
+    ) -> Glue {
+        let design = Design::new(descriptions);
         // A file per call: the tests run in parallel and may share a top.
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -12308,6 +12317,49 @@ set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_sign
         assert!(glue.items.contains("force other_q = '0;"), "{}", glue.items);
         assert!(!glue.items.contains("force g.other_q"), "{}", glue.items);
         assert!(!glue.items.contains("force q = '0;"), "{}", glue.items);
+    }
+
+    /// IEEE 1800-2023 §23.3.2.2: `.Data_Out` for a VHDL port `data_out` keeps
+    /// the net it names, which is the one to clamp.
+    #[test]
+    fn isolation_clamps_the_net_that_an_implicit_connection_names() {
+        let sv = "module leaf(output logic data_out); endmodule
+            module top; logic Data_Out; leaf u (.data_out(Data_Out)); endmodule";
+        let mut parsed = crate::sv_parser::parse(sv);
+        let actual = |c: &mut PortConnection| {
+            let PortConnection::NamedIdent { name, actual, .. } = c else {
+                panic!("not a connection to a name");
+            };
+            let net = PortConnection::ident_expr(actual, crate::ast::binding::Bound::UNSET);
+            *c = PortConnection::Named {
+                name: name.clone(),
+                expr: Some(Box::new(net)),
+                implicit: true,
+            };
+        };
+        for d in &mut parsed.source.descriptions {
+            let Description::Module(m) = d else { continue };
+            for item in &mut m.items {
+                if let ModuleItem::ModuleInstantiation(i) = item {
+                    actual(&mut i.instances[0].connections[0]);
+                }
+            }
+        }
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_signal iso -isolation_sense high
+";
+        let glue = glue_of(&parsed.source.descriptions, "top", upf, None);
+        assert!(
+            glue.items.contains("force Data_Out = '0;"),
+            "{}",
+            glue.items
+        );
+        assert!(!glue.items.contains("force data_out"), "{}", glue.items);
     }
 
     /// IEEE 1801 Annex G (core#326): unknown supply paths must report `$error`

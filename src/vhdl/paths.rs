@@ -430,4 +430,40 @@ mod tests {
         ];
         assert_eq!(got, expected);
     }
+
+    /// IEEE 1800-2023 §23.6, §23.8: a path from `$root` or from a top finds
+    /// it also where an unused module instantiates it, and a VHDL entity that
+    /// is no top is not one.
+    #[test]
+    fn a_top_may_have_an_unused_wrapper() {
+        let sv = "module tb; hub u_hub (); assign q = $root.tb.u_hub.USB_Data; endmodule
+            module checks;
+                assign q = tb.u_hub.USB_Data; assign q = $root.tb.u_hub.USB_Data;
+                assign q = hub.USB_Data;
+            endmodule
+            module unused; tb t (); endmodule";
+        let wrapper = crate::MULTI_TOP_WRAPPER;
+        let both = format!("{sv} module {wrapper}; tb tb (); checks checks (); endmodule");
+        for (sv, top) in [(sv, "tb"), (both.as_str(), wrapper)] {
+            let tokens = crate::sv_parser::lexer::Lexer::new(sv).tokenize();
+            let mut parser = crate::sv_parser::parse::Parser::new(tokens);
+            let mut descs = parser.parse_source_text().descriptions;
+            let hub = "module hub; wire usb_data; endmodule";
+            descs.extend(super::super::parse_generated(hub).unwrap());
+            crate::scope_tree::build_design(&mut descs, Some(top));
+            let mut got = Vec::new();
+            for d in &descs {
+                if let Description::Module(m) = d {
+                    assigned(&m.items, &mut got);
+                }
+            }
+            let expected = [
+                "$root.tb.u_hub.usb_data",
+                "tb.u_hub.usb_data",
+                "$root.tb.u_hub.usb_data",
+                "hub.USB_Data",
+            ];
+            assert_eq!(got, expected, "with top {top}");
+        }
+    }
 }
