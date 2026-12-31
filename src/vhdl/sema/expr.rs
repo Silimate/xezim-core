@@ -609,7 +609,7 @@ impl Design {
                 }
             }
         }
-        for id in self.predefined_ops(op, sets, None) {
+        for id in self.predefined_ops(r, op, sets, None) {
             let ok = self.subprograms[id]
                 .params
                 .clone()
@@ -1581,7 +1581,7 @@ impl Design {
             })
             .collect();
         let sets: Vec<TypeSet> = operands.iter().map(|e| self.possible_types(r, e)).collect();
-        for id in self.predefined_ops(sym, &sets, expect) {
+        for id in self.predefined_ops(r, sym, &sets, expect) {
             // An explicit declaration hides the predefined homograph.
             if !cands.iter().any(|c| self.same_profile_pub(*c, id)) {
                 cands.push(id);

@@ -77,6 +77,10 @@ pub struct Region {
     pub parent: Option<RegionId>,
     pub syms: HashMap<String, Vec<Sym>>,
     pub uses: Vec<UseItem>,
+    /// The base types whose predefined operations are declared here: those
+    /// of this region's type declarations and type aliases (§5.3,
+    /// §6.6).
+    pub op_types: Vec<TypeId>,
 }
 
 /// Where a design unit's source is.
@@ -520,6 +524,41 @@ impl Design {
                 return vec![Sym::Library(lib)];
             }
         }
+        out
+    }
+
+    /// The base types whose predefined operator `op` (without quotes) is
+    /// visible in `region`: declared in it or around it (§12.3), or made
+    /// visible by a use clause for the whole package, the operator, or the
+    /// type (§12.4). In the order the types were declared.
+    pub fn visible_op_types(&self, region: RegionId, op: &str) -> Vec<TypeId> {
+        let key = format!("\"{}\"", op);
+        let mut out: Vec<TypeId> = Vec::new();
+        let mut r = Some(region);
+        while let Some(id) = r {
+            out.extend(&self.regions[id].op_types);
+            for u in &self.regions[id].uses {
+                let (UseItem::All(pkg) | UseItem::Named(pkg, _)) = u else {
+                    continue;
+                };
+                let Some(pr) = self.pkg_regions.get(pkg).map(|p| &self.regions[*p]) else {
+                    continue;
+                };
+                match u {
+                    UseItem::Named(_, n) if *n != key => {
+                        if let Some(Sym::Type(t)) = pr.syms.get(n).and_then(|v| v.first())
+                            && pr.op_types.contains(&self.base(*t))
+                        {
+                            out.push(self.base(*t));
+                        }
+                    }
+                    _ => out.extend(&pr.op_types),
+                }
+            }
+            r = self.regions[id].parent;
+        }
+        out.sort_unstable();
+        out.dedup();
         out
     }
 

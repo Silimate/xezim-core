@@ -192,6 +192,9 @@ impl Design {
                 self.errors.truncate(n);
                 if let Some(Sym::Type(t)) = ts {
                     self.declare(r, &key, Sym::Type(t));
+                    // With aliases of its predefined operations.
+                    let b = self.base(t);
+                    self.regions[r].op_types.push(b);
                     return;
                 }
                 let e = ast::Expr {
@@ -955,9 +958,13 @@ impl Design {
             && matches!(self.types[prev].kind, TypeKind::Incomplete)
         {
             self.types[prev] = self.types[t].clone();
+            let b = self.base(prev);
+            self.regions[r].op_types.push(b);
             return;
         }
         self.declare(r, &name, Sym::Type(t));
+        let b = self.base(t);
+        self.regions[r].op_types.push(b);
         if let TypeKind::File(elem) = self.types[t].kind {
             self.file_ops(r, t, elem);
         }
