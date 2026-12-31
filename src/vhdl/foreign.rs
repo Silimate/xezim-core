@@ -283,7 +283,8 @@ impl Names {
         for it in &i.items {
             match &it.item {
                 Some(n) => {
-                    self.named.insert(n.name.clone(), it.package.name.clone());
+                    self.named
+                        .insert(n.name.clone(), it.package.name.clone());
                 }
                 None => self.wild.push(it.package.name.clone()),
             }
