@@ -34,6 +34,8 @@ fn check(src: &str, widths: &[(&str, u32)]) {
     assert_eq!(got, widths);
 }
 
+/// §20.6.2, §20.7, §25.3: `$bits` counts the bits of the member's type, the
+/// array queries read its dimensions, both with the interface's parameters.
 #[test]
 fn queries_answer_from_the_declared_type() {
     check(
@@ -202,7 +204,34 @@ module top; gen_if #(7) i (); gen_if #(4) j (); dut x (i); dut y (j); endmodule"
     );
 }
 
-/// Two instances of one definition, with equal parameters of their own.
+/// §27.4: the condition and the step of a loop read its genvar.
+#[test]
+fn a_loop_header_is_sized_with_its_genvar() {
+    check(
+        "\
+module dut (bus_if m);
+  for (genvar i = 0; i < 2 && $low(m.mem[i +: 2]) == i; i++) begin : c logic x; end
+  for (genvar i = 1; i < 6; i = i + $size(m.mem[i +: 2])) begin : s logic x; end
+  for (genvar i = $size(m.id) - 1; i > 5; i--) begin : d logic x; end
+endmodule
+module top; bus_if #(8) i (); dut d (i); endmodule",
+        &[
+            ("d.c[0].x", 1),
+            ("d.c[1].x", 1),
+            ("d.c[2].x", 0),
+            ("d.s[1].x", 1),
+            ("d.s[2].x", 0),
+            ("d.s[3].x", 1),
+            ("d.s[5].x", 1),
+            ("d.s[7].x", 0),
+            ("d.d[7].x", 1),
+            ("d.d[6].x", 1),
+            ("d.d[5].x", 0),
+        ],
+    );
+}
+
+/// §23.10: two instances of one definition, with equal parameters of their own.
 #[test]
 fn each_instance_has_the_sizes_of_its_interface() {
     check(
@@ -297,6 +326,40 @@ endmodule",
             ("l[0].d.w", 10),
             ("l[1].d.w", 11),
         ],
+    );
+}
+
+/// §23.3, §25.3: so may one that has an interface port itself, whose own
+/// actual can stand before or after it.
+#[test]
+fn an_interface_is_sized_after_those_it_is_connected_to() {
+    check(
+        "\
+interface pass_if (bus_if b); logic [$bits(b.id)*2-1:0] twice; endinterface
+interface far_if (pass_if p); logic [$bits(p.twice):0] more; endinterface
+module dut (pass_if p); logic [$bits(p.twice)-1:0] w; endmodule
+module last (far_if f); logic [$bits(f.more)-1:0] w; endmodule
+module top;
+  dut a (p); bus_if #(8) i (); last l (f); pass_if p (i); far_if f (q); pass_if q (j); bus_if #(5) j ();
+endmodule",
+        &[("a.w", 16), ("p.twice", 16), ("q.twice", 10), ("f.more", 11), ("l.w", 11)],
+    );
+}
+
+/// §25.3: interfaces that are connected to each other have no first one.
+#[test]
+fn interfaces_connected_to_each_other_do_not_hang() {
+    let e = elaborate(
+        "\
+interface a_if (b_if x); logic [$bits(x.v)-1:0] w; logic [2:0] v; endinterface
+interface b_if (a_if y); logic [$bits(y.v)-1:0] w; logic [4:0] v; endinterface
+module dut (a_if m); logic [$bits(m.w)-1:0] w; endmodule
+module top; dut d (a); a_if a (b); b_if b (a); endmodule",
+    );
+    let e = e.err().expect("accepted");
+    assert!(
+        e.contains("cannot size this at elaboration yet: $bits"),
+        "{e}"
     );
 }
 
@@ -502,9 +565,9 @@ module top; dyn_if i (); dut d (i); endmodule\n";
     );
 }
 
-/// A query without a value that isn't a dynamic array's says so and blames no
-/// rule: the interface instance is in a module that is elaborated later, or a
-/// slice has its size but not its bounds.
+/// §20.6.2, §20.7: a query without a value that isn't a dynamic array's says so
+/// and blames no rule: the interface instance is in a module that is elaborated
+/// later, or a slice has its size but not its bounds, also in a loop header.
 #[test]
 fn an_unsupported_query_is_named_as_one() {
     for (query, src) in [
@@ -522,6 +585,12 @@ module top; mid m (); other o (); endmodule",
 module dut (bus_if m); int v; logic [$size(m.mem[v +: 3]):$low(m.mem[v +: 3])] w; endmodule
 module top; bus_if #(7) i (); dut d (i); endmodule",
         ),
+        (
+            "$low",
+            "\
+module dut (bus_if m); int v; for (genvar i = 0; $low(m.mem[v +: 3]) == i; i++) begin : g end endmodule
+module top; bus_if #(7) i (); dut d (i); endmodule",
+        ),
     ] {
         let e = elaborate(src).err().expect("accepted");
         let message = format!(
@@ -532,7 +601,7 @@ module top; bus_if #(7) i (); dut d (i); endmodule",
     }
 }
 
-/// A design that fails to elaborate leaves no error to the next one.
+/// §11.2.1, §27.4: a design that fails to elaborate leaves no error to the next.
 #[test]
 fn an_unknown_size_is_an_error_of_its_design_only() {
     let e = elaborate(
