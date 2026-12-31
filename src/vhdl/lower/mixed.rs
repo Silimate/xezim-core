@@ -786,7 +786,7 @@ impl<'a> Lw<'a> {
                     return;
                 };
                 for (i, (fb, ft)) in fields.iter().zip(rec).enumerate() {
-                    self.pack_out(dst, &format!("{src}.f{i}"), fb, ft, 0, 0, body);
+                    self.pack_out(dst, &self.field_ref(src, ty, i), fb, ft, 0, 0, body);
                 }
             }
             Bnd::Arr(elem, l, r) => {
@@ -919,7 +919,7 @@ impl<'a> Lw<'a> {
                 let _ = writeln!(decls, "    {} {t};", r.sv());
                 for (i, (fb, ft)) in fields.iter().zip(rec).enumerate() {
                     let sub = self.unpack_in(vec, fb, ft, 0, decls, body);
-                    let _ = writeln!(body, "    {t}.f{i} = {sub};");
+                    let _ = writeln!(body, "    {} = {sub};", self.field_ref(&t, ty, i));
                 }
                 t
             }

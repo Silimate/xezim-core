@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use super::elab::{Part, SigRef};
 use super::leaves::Sel;
@@ -104,10 +105,11 @@ impl<'a> Lw<'a> {
         self.record_array_shape(t)
     }
 
-    /// A static one-dimensional array of records whose fields all pack:
-    /// `(element bits, element count)`. Field 0 is the high end of an
-    /// element and the left element is the high end of the vector. An
-    /// enumeration element is `pk_of`'s other arm, not this.
+    /// A static one-dimensional array of records whose fields are all
+    /// packed enumerations or static one-dimensional arrays of them:
+    /// `(element bits, element count)`. The left element is the high end
+    /// of the vector. An enumeration element is `pk_of`'s other arm, not
+    /// this.
     pub(super) fn record_array_shape(&self, t: TypeId) -> Option<(u32, i64)> {
         let b = self.base(t);
         let TypeKind::Array { index, elem } = &self.d.types[b].kind else {
@@ -116,102 +118,281 @@ impl<'a> Lw<'a> {
         if index.len() != 1 || self.pack_elem(*elem).is_some() {
             return None;
         }
-        let ew = self.record_pack_width(*elem)?;
+        let flat = self.field_storage(*elem).into_iter().all(|ft| {
+            self.pack_elem(ft).is_some()
+                || matches!(&self.d.types[self.base(ft)].kind,
+                    TypeKind::Array { elem, .. } if self.pack_elem(*elem).is_some())
+        });
+        if !flat {
+            return None;
+        }
+        let ew = self.record_bits(*elem)?;
         let n = bounds_len(self.static_bounds(t)?);
         Self::pk_fits(ew, n).then_some((ew, n))
     }
 
-    /// Bits of a record whose every field packs.
-    pub(super) fn record_pack_width(&self, t: TypeId) -> Option<u32> {
-        if !matches!(self.d.types[self.base(t)].kind, TypeKind::Record(_)) {
-            return None;
-        }
-        let fields = self.field_storage(t);
-        if fields.is_empty() {
-            return None;
-        }
-        let mut w = 0u32;
-        for ft in fields {
-            w = w.checked_add(self.field_pack_width(ft)?)?;
-        }
-        Some(w)
+    /// The bits of a record whose fields all have a fixed size (`None`:
+    /// it is an SV struct). The fields follow one another, field 0 at the
+    /// high end, each as wide as its own packed form.
+    pub(super) fn record_bits(&self, t: TypeId) -> Option<u32> {
+        self.record_layout(t).map(|l| l[0].0 + l[0].1)
     }
 
-    /// Bits of one packable field: an enumeration, or a static
-    /// one-dimensional array of one.
-    fn field_pack_width(&self, t: TypeId) -> Option<u32> {
+    /// `(low bit, width)` of field `i` in a record stored as a vector.
+    pub(super) fn record_field_lo(&self, t: TypeId, i: usize) -> Option<(u32, u32)> {
+        self.record_layout(t)?.get(i).copied()
+    }
+
+    /// `(low bit, width)` of each field of a record stored as a vector.
+    fn record_layout(&self, t: TypeId) -> Option<Rc<Vec<(u32, u32)>>> {
+        let b = self.base(t);
+        if !matches!(self.d.types[b].kind, TypeKind::Record(_)) {
+            return None;
+        }
+        if let Some(l) = self.rec_layouts.borrow().get(&b) {
+            return l.clone();
+        }
+        let widths: Option<Vec<u32>> = self
+            .field_storage(t)
+            .into_iter()
+            .map(|ft| self.field_bits(ft))
+            .collect();
+        let layout = widths.filter(|w| !w.is_empty()).and_then(|widths| {
+            let mut lo = widths.iter().map(|w| *w as i64).sum::<i64>();
+            if lo > MAX_PK_BITS {
+                return None;
+            }
+            let mut fields = Vec::with_capacity(widths.len());
+            for w in widths {
+                lo -= w as i64;
+                fields.push((lo as u32, w));
+            }
+            Some(Rc::new(fields))
+        });
+        self.rec_layouts.borrow_mut().insert(b, layout.clone());
+        layout
+    }
+
+    /// Bits of a field of type `t` in a record stored as a vector: `None`
+    /// for a type without a fixed size, a real, an access value, a file or
+    /// a protected object.
+    fn field_bits(&self, t: TypeId) -> Option<u32> {
         if let Some(w) = self.pack_elem(t) {
             return Some(w);
         }
-        let TypeKind::Array { index, elem } = &self.d.types[self.base(t)].kind else {
-            return None;
-        };
-        if index.len() != 1 {
-            return None;
+        match &self.d.types[self.base(t)].kind {
+            TypeKind::Enum(lits) => Some(if lits.len() <= 256 { 8 } else { 32 }),
+            TypeKind::Integer => Some(if self.int_fits_32(t) { 32 } else { 64 }),
+            TypeKind::Physical(_) => Some(64),
+            TypeKind::Array { .. } => match self.pk_of(t)? {
+                Repr::Pk(w, n) => Some((w as i64 * n) as u32),
+                _ => None,
+            },
+            TypeKind::Record(_) => self.record_bits(t),
+            _ => None,
         }
-        let w = self.pack_elem(*elem)?;
-        let n = bounds_len(self.static_bounds(t)?);
-        if !Self::pk_fits(w, n) {
-            return None;
-        }
-        w.checked_mul(u32::try_from(n).ok()?)
     }
 
-    /// `(bits from the low end of the record to the field, field width)`.
-    /// Field 0 sits at the high end.
-    pub(super) fn record_field_lo(&self, t: TypeId, field: usize) -> Option<(u32, u32)> {
-        let fields = self.field_storage(t);
-        let mut widths = Vec::with_capacity(fields.len());
-        for ft in &fields {
-            widths.push(self.field_pack_width(*ft)?);
+    /// Field `i` of the value `v` (SV) of record type `t`, as a target: a
+    /// member of the struct, or a part-select of the vector.
+    pub(super) fn field_ref(&self, v: &str, t: TypeId, i: usize) -> String {
+        match self.record_field_lo(t, i) {
+            Some((lo, w)) => Self::bits(v, &lo.to_string(), w as i64),
+            None => format!("{}.f{}", v, i),
         }
-        let fw = *widths.get(field)?;
-        let after: u32 = widths[field + 1..].iter().copied().sum();
-        Some((after, fw))
+    }
+
+    /// The same, as a value: a part-select is unsigned, an integer is not.
+    pub(super) fn field_val(&mut self, v: &str, t: TypeId, i: usize, loc: &Loc) -> String {
+        let s = self.field_ref(v, t, i);
+        match self.field_storage(t).get(i) {
+            Some(ft) if self.record_bits(t).is_some() => self.part_val(s, *ft, loc),
+            _ => s,
+        }
+    }
+
+    /// Part-select `s` as a value of type `t`.
+    pub(super) fn part_val(&mut self, s: String, t: TypeId, loc: &Loc) -> String {
+        match self.repr(t, loc) {
+            Repr::I32 | Repr::I64 => format!("$signed({})", s),
+            _ => s,
+        }
+    }
+
+    /// Whether actual `h` of an `out` or `inout` parameter is a slice or
+    /// a field that is a part-select.
+    pub(super) fn is_part(&self, h: &HExpr) -> bool {
+        match &h.kind {
+            HExprKind::Slice(..) => true,
+            HExprKind::Field(b, _) => self.record_bits(b.ty).is_some(),
+            _ => false,
+        }
+    }
+
+    /// `h`, a name, as the target of an assignment.
+    pub(super) fn target_text(&mut self, h: &HExpr) -> String {
+        if let HExprKind::Field(b, i) = &h.kind {
+            if let Some(s) = self.packed_field_expr(b, *i) {
+                return s;
+            }
+            let v = self.ex(b);
+            return self.field_ref(&v, b.ty, *i);
+        }
+        self.ex(h)
+    }
+
+    /// Bits `lo + w - 1 .. lo` of SV value `v`, `lo` an SV expression: one
+    /// part-select, of `v`'s own base when `v` is a part-select already (SV
+    /// has no select of one).
+    pub(super) fn bits(v: &str, lo: &str, w: i64) -> String {
+        let (base, lo) = match Self::part_select(v) {
+            Some((base, at)) => (base, Self::bit_sum(at.to_string(), lo.to_string())),
+            None => (v, lo.to_string()),
+        };
+        match lo.parse::<i64>() {
+            Ok(lo) => format!("{}[{}:{}]", base, lo + w - 1, lo),
+            Err(_) => format!("{}[{} +: {}]", base, lo, w),
+        }
+    }
+
+    /// The `w` bits of `v` from bit `lo` up, written `[lo +: w]`; of `v`'s
+    /// own base when `v` is a part-select already.
+    fn bits_at(v: &str, lo: String, w: u32) -> String {
+        match Self::part_select(v) {
+            Some((base, at)) => {
+                format!("{}[{} +: {}]", base, Self::bit_sum(at.to_string(), lo), w)
+            }
+            None => format!("{}[{} +: {}]", v, lo, w),
+        }
+    }
+
+    /// The base and the low bit of `v` when it ends in a part-select as
+    /// `bits` writes it (an index of an unpacked array is not one).
+    pub(super) fn part_select(v: &str) -> Option<(&str, &str)> {
+        let inner = v.strip_suffix(']')?;
+        let (mut depth, mut open, mut quoted, mut esc) = (0i32, None, false, false);
+        for (i, c) in v.char_indices() {
+            match c {
+                _ if esc => esc = false,
+                '\\' if quoted => esc = true,
+                '"' => quoted = !quoted,
+                _ if quoted => {}
+                '[' => {
+                    if depth == 0 {
+                        open = Some(i);
+                    }
+                    depth += 1;
+                }
+                ']' => depth -= 1,
+                _ => {}
+            }
+        }
+        let open = open?;
+        let sel = &inner[open + 1..];
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if let Some((lo, w)) = sel.rsplit_once(" +: ")
+            && digits(w)
+        {
+            return Some((&v[..open], lo));
+        }
+        match sel.split_once(':') {
+            Some((hi, lo)) if digits(hi) && digits(lo) => Some((&v[..open], lo)),
+            _ => None,
+        }
+    }
+
+    /// The bits of static value `v` of type `t` in a packed record.
+    fn value_bits(&self, v: &Value, t: TypeId) -> Option<String> {
+        let int = |i: i64, w: u32| -> String {
+            (0..w)
+                .rev()
+                .map(|k| if (i >> k) & 1 == 1 { '1' } else { '0' })
+                .collect()
+        };
+        match (v, &self.d.types[self.base(t)].kind) {
+            (Value::Enum(c), TypeKind::Enum(_)) => Some(int(*c as i64, self.field_bits(t)?)),
+            (Value::Int(i) | Value::Phys(i), TypeKind::Integer | TypeKind::Physical(_)) => {
+                Some(int(*i, self.field_bits(t)?))
+            }
+            (Value::Array(av), TypeKind::Array { .. }) => {
+                let Repr::Pk(_, n) = self.pk_of(t)? else {
+                    return None;
+                };
+                if av.elems.len() as i64 != n {
+                    return None;
+                }
+                let e = self.d.element_subtype(t)?;
+                av.elems.iter().map(|x| self.value_bits(x, e)).collect()
+            }
+            (Value::Record(vals), TypeKind::Record(_)) => {
+                self.record_bits(t)?;
+                let fields = self.field_storage(t);
+                if fields.len() != vals.len() {
+                    return None;
+                }
+                vals.iter()
+                    .zip(fields)
+                    .map(|(x, ft)| self.value_bits(x, ft))
+                    .collect()
+            }
+            _ => None,
+        }
+    }
+
+    /// The literal of a static record value stored as a vector.
+    pub(super) fn record_value(&self, v: &Value, t: TypeId) -> Option<String> {
+        self.value_bits(v, t).map(|b| Self::bits_lit(&b))
+    }
+
+    /// The literal of the bits `b` (binary digits).
+    pub(super) fn bits_lit(b: &str) -> String {
+        if b.bytes().all(|c| c == b'0') {
+            return format!("{}'h0", b.len());
+        }
+        let pad = "0".repeat((4 - b.len() % 4) % 4) + b;
+        let hex: String = pad
+            .as_bytes()
+            .chunks(4)
+            .map(|c| {
+                let v = c.iter().fold(0, |a, b| a * 2 + (b - b'0') as u32);
+                std::char::from_digit(v, 16).unwrap_or('0')
+            })
+            .collect();
+        format!("{}'h{}", b.len(), hex)
     }
 
     /// One packed record's default, field 0 at the left.
     pub(super) fn record_default_bits(&self, t: TypeId) -> Option<String> {
-        if !matches!(self.d.types[self.base(t)].kind, TypeKind::Record(_)) {
-            return None;
-        }
-        let mut s = String::new();
-        for ft in self.field_storage(t) {
-            s.push_str(&self.field_default_bits(ft)?);
-        }
-        Some(s)
+        self.record_bits(t)?;
+        self.field_storage(t)
+            .into_iter()
+            .map(|ft| self.field_default_bits(ft))
+            .collect()
     }
 
     fn field_default_bits(&self, t: TypeId) -> Option<String> {
-        if let Some(w) = self.pack_elem(t) {
-            return Some(self.enum_left_bits(t, w));
+        match &self.d.types[self.base(t)].kind {
+            TypeKind::Record(_) => self.record_default_bits(t),
+            TypeKind::Array { .. } => {
+                let Repr::Pk(_, n) = self.pk_of(t)? else {
+                    return None;
+                };
+                let e = self.d.element_subtype(t)?;
+                Some(self.field_default_bits(e)?.repeat(n as usize))
+            }
+            _ => {
+                let left = self
+                    .d
+                    .scalar_range(t)
+                    .map(|r| r.left)
+                    .unwrap_or(Value::Int(0));
+                let left = match (left, &self.d.types[self.base(t)].kind) {
+                    (Value::Int(i), TypeKind::Enum(_)) => Value::Enum(i as u32),
+                    (v, _) => v,
+                };
+                self.value_bits(&left, t)
+            }
         }
-        let TypeKind::Array { index, elem } = &self.d.types[self.base(t)].kind else {
-            return None;
-        };
-        if index.len() != 1 {
-            return None;
-        }
-        let w = self.pack_elem(*elem)?;
-        let n = bounds_len(self.static_bounds(t)?);
-        if !Self::pk_fits(w, n) {
-            return None;
-        }
-        let one = self.enum_left_bits(*elem, w);
-        Some(one.repeat(n as usize))
-    }
-
-    fn enum_left_bits(&self, t: TypeId, w: u32) -> String {
-        let c = self
-            .d
-            .scalar_range(t)
-            .and_then(|sr| sr.left.as_i64())
-            .unwrap_or(0) as u32;
-        let mut s = String::with_capacity(w as usize);
-        for k in (0..w).rev() {
-            s.push(if ((c >> k) & 1) == 1 { '1' } else { '0' });
-        }
-        s
     }
 
     /// `factor * (span - off)`, folded when `off` is a literal.
@@ -253,7 +434,7 @@ impl<'a> Lw<'a> {
         let (shift, fw) = self.record_field_lo(rec.ty, field)?;
         let (root, elem_lo) = self.packed_record_elem_loc(rec)?;
         let lo = Self::bit_sum(elem_lo, shift.to_string());
-        Some(format!("{}[{} +: {}]", root, lo, fw))
+        Some(Self::bits_at(&root, lo, fw))
     }
 
     /// `a(i).f(j)` as one part-select, when `f` is a packed array.
@@ -272,7 +453,7 @@ impl<'a> Lw<'a> {
         let bnd = self.shape(field_expr).unwrap_or((n - 1, Dir::Downto, 0));
         let off = self.pk_off(&i, bnd, &ix.loc);
         let lo = Self::bit_sum(field_lo, Self::bit_mul(w, n - 1, &off));
-        Some(format!("{}[{} +: {}]", root, lo, w))
+        Some(Self::bits_at(&root, lo, w))
     }
 
     /// A variable or signal part that is one part-select of a packed
@@ -314,7 +495,7 @@ impl<'a> Lw<'a> {
         }
         self.spec_env?;
         let b = self.base(t);
-        let TypeKind::Array { index, elem } = &self.d.types[b].kind else {
+        let TypeKind::Array { index, .. } = &self.d.types[b].kind else {
             return None;
         };
         if index.len() != 1 {
@@ -1252,28 +1433,24 @@ impl<'a> Lw<'a> {
     /// Element at offset `off` (SV, 0 for the left element) of packed
     /// value `v` of `n` elements of `w` bits.
     pub(super) fn pk_sel(v: &str, w: u32, n: i64, off: &str) -> String {
-        if let Some(k) = lit_i64(off) {
-            let lo = w as i64 * (n - 1 - k);
-            return format!("{}[{}:{}]", v, lo + w as i64 - 1, lo);
+        match lit_i64(off) {
+            Some(k) => Self::pk_part(v, w, n, k, 1),
+            None => Self::bits(v, &Self::bit_mul(w, n - 1, off), w as i64),
         }
-        format!("{}[{} * ({} - ({})) +: {}]", v, w, n - 1, off, w)
     }
 
     /// `len` elements from offset `off` (static) of packed value `v`.
     pub(super) fn pk_part(v: &str, w: u32, n: i64, off: i64, len: i64) -> String {
         let lo = w as i64 * (n - off - len);
-        format!("{}[{}:{}]", v, lo + w as i64 * len - 1, lo)
+        Self::bits(v, &lo.to_string(), w as i64 * len)
     }
 
     /// `len` elements of packed value `v` from the offset `off` (SV).
     pub(super) fn pk_part_at(v: &str, w: u32, n: i64, off: &str, len: i64) -> String {
-        format!(
-            "{}[{} * ({} - {}) +: {}]",
+        Self::bits(
             v,
-            w,
-            n - len,
-            off,
-            w as i64 * len
+            &format!("{} * ({} - {})", w, n - len, off),
+            w as i64 * len,
         )
     }
 
@@ -1310,14 +1487,34 @@ impl<'a> Lw<'a> {
         !s.contains('(') && !s.contains('{') && !s.contains('\'') && !s.contains(' ')
     }
 
-    /// `v` as a selectable name: a temporary when it is not one, or is a
-    /// select already (a port associated with a slice; SV has no select
-    /// of a select).
+    /// `v` as a value to take a part-select of (`bits`): a temporary when
+    /// it is not a name.
     pub(super) fn as_selectable(&mut self, v: String, r: &Repr) -> String {
-        if Self::selectable(&v) && !v.contains('[') {
+        if Self::is_name(&v) {
             return v;
         }
         self.as_tmp(v, &r.sv())
+    }
+
+    /// Whether SV text `s` is a name: an identifier, then members, elements
+    /// and part-selects.
+    fn is_name(s: &str) -> bool {
+        let (mut depth, mut quoted, mut esc) = (0i32, false, false);
+        for (i, c) in s.char_indices() {
+            match c {
+                _ if esc => esc = false,
+                '\\' if quoted => esc = true,
+                '"' if depth > 0 => quoted = !quoted,
+                _ if quoted => {}
+                '[' if i > 0 => depth += 1,
+                ']' if depth > 0 => depth -= 1,
+                _ if depth > 0 => {}
+                c if c == '_' || c.is_ascii_alphabetic() => {}
+                c if i > 0 && (c == '.' || c.is_ascii_digit()) => {}
+                _ => return false,
+            }
+        }
+        !s.is_empty() && depth == 0
     }
 
     /// `v` stored in a temporary of SV type `sv_ty` before the statement.
@@ -1341,16 +1538,13 @@ impl<'a> Lw<'a> {
         for s in path {
             match s {
                 Sel::Field(i) => {
-                    let _ = write!(out, ".f{}", i);
+                    out = self.field_ref(&out, cur, *i);
                     cur = self.field_storage(cur).get(*i).copied().unwrap_or(cur);
                     packs = true;
                 }
                 Sel::Elem(k) => {
                     match self.repr(cur, loc) {
-                        Repr::Pk(w, n) if packs => {
-                            let lo = w as i64 * (n - 1 - k);
-                            let _ = write!(out, "[{}:{}]", lo + w as i64 - 1, lo);
-                        }
+                        Repr::Pk(w, n) if packs => out = Self::pk_part(&out, w, n, *k, 1),
                         _ => {
                             let _ = write!(out, ".d[{}]", k);
                         }

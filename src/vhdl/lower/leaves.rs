@@ -43,7 +43,9 @@ pub(super) enum DSel {
 /// A step from a signal to a class of scalar leaves.
 #[derive(Clone, Debug, PartialEq)]
 enum Step {
-    Field(usize),
+    /// A record field; in a record stored as a vector, its low bit and
+    /// width there.
+    Field(usize, Option<(u32, u32)>),
     /// An array dimension and its length.
     Dim(i64),
     /// The dimension of a packed array: its length and element bits.
@@ -71,6 +73,14 @@ pub(super) struct PendingLeaf {
 }
 
 impl LeafClass {
+    /// The record fields leading to the class before its first dimension.
+    fn fields(&self) -> impl Iterator<Item = usize> {
+        self.steps.iter().map_while(|s| match s {
+            Step::Field(i, _) => Some(*i),
+            _ => None,
+        })
+    }
+
     fn dims(&self) -> Vec<i64> {
         self.steps
             .iter()
@@ -107,7 +117,7 @@ impl<'a> Lw<'a> {
             TypeKind::Record(_) => {
                 let storage = self.field_storage(t);
                 for (i, (_, ft)) in self.d.record_fields(t).into_iter().enumerate() {
-                    steps.push(Step::Field(i));
+                    steps.push(Step::Field(i, self.record_field_lo(t, i)));
                     let pk = self.pk_of(storage[i]).is_some() || self.ndims(storage[i]) == 0;
                     self.collect_classes(ft, steps, out, pk)?;
                     steps.pop();
@@ -200,6 +210,17 @@ impl<'a> Lw<'a> {
         }
     }
 
+    /// Selection `out` extended by record field `i`, at `bits` of a record
+    /// stored as a vector.
+    fn select_field(out: &mut String, i: usize, bits: Option<(u32, u32)>) {
+        match bits {
+            Some((lo, w)) => *out = Self::bits(out, &lo.to_string(), w as i64),
+            None => {
+                let _ = write!(out, ".f{}", i);
+            }
+        }
+    }
+
     /// The SV selection of leaf `k` (SV) of a class.
     fn leaf_sv(c: &LeafClass, k: &str) -> String {
         Self::leaf_select(c, k, None)
@@ -213,9 +234,7 @@ impl<'a> Lw<'a> {
         let mut di = 0;
         for s in &c.steps {
             match s {
-                Step::Field(i) => {
-                    let _ = write!(out, ".f{}", i);
-                }
+                Step::Field(i, bits) => Self::select_field(&mut out, *i, *bits),
                 Step::Dim(n) | Step::PDim(n, _) | Step::PRec { n, .. } => {
                     let stride: i64 = dims[di + 1..].iter().product();
                     di += 1;
@@ -225,16 +244,17 @@ impl<'a> Lw<'a> {
                         _ => format!("((({}) / {}) % {})", k, stride, n),
                     };
                     match s {
-                        Step::PDim(n, w) => {
-                            let _ = write!(out, "[{} * ({} - ({})) +: {}]", w, n - 1, idx, w);
-                        }
+                        Step::PDim(n, w) => out = Self::pk_sel(&out, *w, *n, &idx),
                         Step::PRec { n, ew, lo, w, .. } => {
-                            let _ = write!(out, "[{} * ({} - ({})) + {}", ew, n - 1, idx, lo);
-                            if let Some(width) = scalar_width {
-                                let _ = write!(out, " + vh_lane * {width} +: {width}]");
-                            } else {
-                                let _ = write!(out, " +: {w}]");
-                            }
+                            let at = format!("{} * ({} - ({})) + {}", ew, n - 1, idx, lo);
+                            out = match scalar_width {
+                                Some(width) => Self::bits(
+                                    &out,
+                                    &format!("{at} + vh_lane * {width}"),
+                                    width as i64,
+                                ),
+                                None => Self::bits(&out, &at, *w as i64),
+                            };
                         }
                         _ => {
                             let _ = write!(out, ".d[{}]", idx);
@@ -254,18 +274,18 @@ impl<'a> Lw<'a> {
         let first = c.steps.iter().position(|s| matches!(s, Step::Dim(_)))?;
         if c.steps[..first]
             .iter()
-            .any(|s| !matches!(s, Step::Field(_)))
+            .any(|s| !matches!(s, Step::Field(..)))
             || c.steps[first + 1..]
                 .iter()
-                .any(|s| matches!(s, Step::Field(_)))
+                .any(|s| matches!(s, Step::Field(..)))
             || first + 1 == c.steps.len()
         {
             return None;
         }
         let mut out = String::new();
         for s in &c.steps[..first] {
-            if let Step::Field(i) = s {
-                let _ = write!(out, ".f{}", i);
+            if let Step::Field(i, bits) = s {
+                Self::select_field(&mut out, *i, *bits);
             }
         }
         let _ = write!(out, ".d[{}]", k);
@@ -280,8 +300,8 @@ impl<'a> Lw<'a> {
         let Step::PDim(n, w) = last else { return None };
         let mut pre = String::new();
         for s in fields {
-            let Step::Field(i) = s else { return None };
-            let _ = write!(pre, ".f{}", i);
+            let Step::Field(i, bits) = s else { return None };
+            Self::select_field(&mut pre, *i, *bits);
         }
         (*n >= 1).then_some((pre, *w, *n))
     }
@@ -306,16 +326,14 @@ impl<'a> Lw<'a> {
             .iter()
             .filter_map(|s| match s {
                 Step::Dim(d) | Step::PDim(d, _) | Step::PRec { n: d, .. } => Some(*d),
-                Step::Field(_) => None,
+                Step::Field(..) => None,
             })
             .collect();
         let mut out = String::new();
         let mut di = 0;
         for s in &c.steps[..last] {
             match s {
-                Step::Field(i) => {
-                    let _ = write!(out, ".f{}", i);
-                }
+                Step::Field(i, bits) => Self::select_field(&mut out, *i, *bits),
                 Step::Dim(d) | Step::PDim(d, _) | Step::PRec { n: d, .. } => {
                     let stride: i64 = dims[di + 1..].iter().copied().product();
                     di += 1;
@@ -325,9 +343,7 @@ impl<'a> Lw<'a> {
                         _ => format!("((({}) / {}) % {})", k, stride, d),
                     };
                     match s {
-                        Step::PDim(nn, w) => {
-                            let _ = write!(out, "[{} * ({} - ({})) +: {}]", w, nn - 1, idx, w);
-                        }
+                        Step::PDim(nn, w) => out = Self::pk_sel(&out, *w, *nn, &idx),
                         _ => {
                             let _ = write!(out, ".d[{}]", idx);
                         }
@@ -361,7 +377,7 @@ impl<'a> Lw<'a> {
             .iter()
             .filter_map(|s| match s {
                 Step::Dim(d) | Step::PDim(d, _) | Step::PRec { n: d, .. } => Some(*d),
-                Step::Field(_) => None,
+                Step::Field(..) => None,
             })
             .collect();
         let offs: Vec<&String> = path.iter().filter(|(f, _)| f.is_none()).map(|(_, o)| o).collect();
@@ -392,11 +408,14 @@ impl<'a> Lw<'a> {
             };
             *pn == n
                 && c.steps.len() == path.len() + 1
-                && c.steps[..path.len()].iter().zip(path).all(|(a, (f, _))| match (a, f) {
-                    (Step::Field(x), Some(y)) => x == y,
-                    (Step::Dim(_), None) => true,
-                    _ => false,
-                })
+                && c.steps[..path.len()]
+                    .iter()
+                    .zip(path)
+                    .all(|(a, (f, _))| match (a, f) {
+                        (Step::Field(x, _), Some(y)) => x == y,
+                        (Step::Dim(_), None) => true,
+                        _ => false,
+                    })
         })
     }
 
@@ -437,7 +456,7 @@ impl<'a> Lw<'a> {
                     break;
                 }
                 match (sel, steps.next()) {
-                    (DSel::Field(i), Some(Step::Field(j))) if i == j => {}
+                    (DSel::Field(i), Some(Step::Field(j, _))) if i == j => {}
                     (DSel::Elem(_, Some(k)), Some(Step::Dim(n) | Step::PDim(n, _))) => {
                         if *k < 0 || *k >= *n { return false; }
                     }
@@ -461,16 +480,21 @@ impl<'a> Lw<'a> {
     /// Whether a static selection covers every scalar leaf, without the
     /// conservative size limit of driver coverage (§14.7.2).
     pub(super) fn path_covers_all_leaves(&self, t: TypeId, path: &[DSel]) -> bool {
-        let Some(classes) = self.leaf_classes(t) else { return false };
-        !classes.is_empty() && classes.iter().all(|c| {
-            let mut steps = c.steps.iter();
-            path.iter().all(|sel| match (sel, steps.next()) {
-                (DSel::Field(i), Some(Step::Field(j))) => i == j,
-                (DSel::Elem(_, Some(0)), Some(Step::Dim(1) | Step::PDim(1, _))) => true,
-                (DSel::Slice(_, _, Some((0, len))), Some(Step::Dim(n) | Step::PDim(n, _))) => len == n,
-                _ => false,
+        let Some(classes) = self.leaf_classes(t) else {
+            return false;
+        };
+        !classes.is_empty()
+            && classes.iter().all(|c| {
+                let mut steps = c.steps.iter();
+                path.iter().all(|sel| match (sel, steps.next()) {
+                    (DSel::Field(i), Some(Step::Field(j, _))) => i == j,
+                    (DSel::Elem(_, Some(0)), Some(Step::Dim(1) | Step::PDim(1, _))) => true,
+                    (DSel::Slice(_, _, Some((0, len))), Some(Step::Dim(n) | Step::PDim(n, _))) => {
+                        len == n
+                    }
+                    _ => false,
+                })
             })
-        })
     }
 
     /// The global numbers of the leaves under a path; a step with an
@@ -505,7 +529,7 @@ impl<'a> Lw<'a> {
                     break;
                 };
                 match (sel, step) {
-                    (DSel::Field(i), Step::Field(j)) if i == j => {}
+                    (DSel::Field(i), Step::Field(j, _)) if i == j => {}
                     (DSel::Elem(_, v), Step::Dim(_) | Step::PDim(..)) => {
                         allowed[di] = v.map(|k| (k, 1));
                         di += 1;
@@ -870,7 +894,7 @@ impl<'a> Lw<'a> {
                         s,
                         p,
                         ft,
-                        &format!("{}.f{}", val, i),
+                        &self.field_ref(val, t, i),
                         path,
                         None,
                         None,
@@ -910,11 +934,10 @@ impl<'a> Lw<'a> {
                     && self.ndims(e) == 0
                     && let Some(classes) = self.leaf_classes(self.sigs[s].ty)
                 {
-                    let pre: String = path.iter().map(|(f, _)| format!(".f{}", f.unwrap_or(0))).collect();
-                    if let Some(ci) = classes
-                        .iter()
-                        .position(|c| Self::whole_class(c).is_some_and(|(q, _, m)| q == pre && m == n))
-                        && self.driver_classes(s, p).contains(&ci)
+                    if let Some(ci) = classes.iter().position(|c| {
+                        Self::whole_class(c).is_some_and(|(_, _, m)| m == n)
+                            && c.fields().map(Some).eq(path.iter().map(|(f, _)| *f))
+                    }) && self.driver_classes(s, p).contains(&ci)
                     {
                         if pending_only {
                             let _ = writeln!(
@@ -1025,14 +1048,14 @@ impl<'a> Lw<'a> {
                 let shape: Vec<Step> = path
                     .iter()
                     .map(|(f, _)| match f {
-                        Some(i) => Step::Field(*i),
+                        Some(i) => Step::Field(*i, None),
                         None => Step::Dim(0),
                     })
                     .collect();
                 let Some((ci, c)) = classes.iter().enumerate().find(|(_, c)| {
                     c.steps.len() == shape.len()
                         && c.steps.iter().zip(&shape).all(|(a, b)| match (a, b) {
-                            (Step::Field(x), Step::Field(y)) => x == y,
+                            (Step::Field(x, _), Step::Field(y, _)) => x == y,
                             (Step::Dim(_) | Step::PDim(..), Step::Dim(_)) => true,
                             _ => false,
                         })
@@ -1107,7 +1130,7 @@ impl<'a> Lw<'a> {
             };
             path.len() == c.steps.len() + 1
                 && above.iter().zip(path).all(|(a, (fp, _))| match (a, fp) {
-                    (Step::Field(x), Some(y)) => x == y,
+                    (Step::Field(x, _), Some(y)) => x == y,
                     (Step::Dim(_) | Step::PDim(..), None) => true,
                     _ => false,
                 })
@@ -1345,18 +1368,23 @@ impl<'a> Lw<'a> {
                         // under record fields: one assignment.
                         if a == 0
                             && b == c.count - 1
-                            && c.steps.iter().filter(|s| !matches!(s, Step::Field(_))).count() <= 1
-                            && !c.steps.iter().any(|s| matches!(s, Step::Dim(_)))
-                            && matches!(c.steps.last(), None | Some(Step::Field(_) | Step::PDim(..)))
-                        {
-                            let pre: String = c
-                                .steps
+                            && c.steps
                                 .iter()
-                                .filter_map(|s| match s {
-                                    Step::Field(i) => Some(format!(".f{}", i)),
-                                    _ => None,
-                                })
-                                .collect();
+                                .filter(|s| !matches!(s, Step::Field(..)))
+                                .count()
+                                <= 1
+                            && !c.steps.iter().any(|s| matches!(s, Step::Dim(_)))
+                            && matches!(
+                                c.steps.last(),
+                                None | Some(Step::Field(..) | Step::PDim(..))
+                            )
+                        {
+                            let mut pre = String::new();
+                            for s in &c.steps {
+                                if let Step::Field(i, bits) = s {
+                                    Self::select_field(&mut pre, *i, *bits);
+                                }
+                            }
                             let _ = writeln!(body, "    {}", copy(&pre, *p));
                             continue;
                         }
@@ -1819,7 +1847,11 @@ impl<'a> Lw<'a> {
     pub(super) fn path_read(&mut self, base: &str, path: &[Sel], s: usize, ty: TypeId, loc: &Loc) -> String {
         let (sel, slice, at) = self.path_sv(self.sigs[s].ty, path, loc);
         let Some((off, len)) = slice else {
-            return format!("{}{}", base, sel);
+            let v = format!("{}{}", base, sel);
+            return match Self::part_select(&v) {
+                Some(_) => self.part_val(v, at, loc),
+                None => v,
+            };
         };
         if let Repr::Pk(w, n) = self.repr(at, loc) {
             return Lw::pk_part(&format!("{}{}", base, sel), w, n, off, len);

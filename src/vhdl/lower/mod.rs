@@ -24,12 +24,14 @@ mod runtime;
 mod spec;
 mod textio;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use elab::{Driver, GLOBAL, InstInfo, Sig, SigRef, Site};
 use packed::{Bounds, bounds_len};
 use spec::PSpec;
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use super::ast::{Dir, Mode, ObjClass};
 use super::sema::hir::*;
@@ -56,6 +58,11 @@ enum Repr {
     /// significant. Its bounds are those of its subtype, known where it
     /// is used.
     Pk(u32, i64),
+    /// A record whose fields all have a fixed size: one vector of that many
+    /// bits, the first field the most significant (`packed::field_ref`).
+    /// The simulator compiles code on it, where it interprets most uses of
+    /// a struct.
+    Bits(u32),
 }
 
 /// The widest packed vector (bits); larger arrays keep the struct.
@@ -78,6 +85,7 @@ impl Repr {
             Repr::Arr(n, _) => n.clone(),
             Repr::Rec(n) => n.clone(),
             Repr::Pk(w, n) => format!("bit [{}:0]", *w as i64 * n - 1),
+            Repr::Bits(w) => format!("bit [{}:0]", w - 1),
         }
     }
     fn key(&self) -> String {
@@ -90,6 +98,7 @@ impl Repr {
             Repr::Arr(n, _) => n.clone(),
             Repr::Rec(n) => n.clone(),
             Repr::Pk(w, n) => format!("pk{}_{}", w, n),
+            Repr::Bits(w) => format!("b{}", w),
         }
     }
     /// A representation whose values are SV integral values.
@@ -211,6 +220,13 @@ struct Lw<'a> {
     /// driven by field (`leaves::Step::PRec`), one leaf per element and
     /// field, so several processes may drive different elements.
     record_pack_split: BTreeSet<TypeId>,
+    /// The fields' places in each record type stored as a vector
+    /// (`packed::record_layout`; `None`: a struct).
+    #[allow(clippy::type_complexity)]
+    rec_layouts: RefCell<HashMap<TypeId, Option<Rc<Vec<(u32, u32)>>>>>,
+    /// Index and access expressions of an actual (by address) evaluated
+    /// before a call, for the store after it (`var_actual`).
+    frozen: HashMap<*const HExpr, String>,
     /// Procedures lowered per calling process and signal actuals.
     specs: Vec<elab::Spec>,
     spec_keys: HashMap<String, usize>,
@@ -384,6 +400,8 @@ impl<'a> Lw<'a> {
             forced: BTreeSet::new(),
             record_pack_ok: BTreeSet::new(),
             record_pack_split: BTreeSet::new(),
+            rec_layouts: RefCell::new(HashMap::new()),
+            frozen: HashMap::new(),
             specs: Vec::new(),
             spec_keys: HashMap::new(),
             spec_todo: Vec::new(),
@@ -505,6 +523,15 @@ impl<'a> Lw<'a> {
 
     // ---- types ------------------------------------------------------------------------
 
+    /// Whether the values of an integer type fit in 32 bits.
+    fn int_fits_32(&self, t: TypeId) -> bool {
+        self.d.scalar_range(self.base(t)).is_some_and(|r| {
+            [r.left, r.right]
+                .iter()
+                .all(|v| i32::try_from(v.as_i64().unwrap_or(0)).is_ok())
+        })
+    }
+
     fn repr(&mut self, t: TypeId, loc: &Loc) -> Repr {
         let b = self.base(t);
         match &self.d.types[b].kind {
@@ -516,15 +543,11 @@ impl<'a> Lw<'a> {
                 }
             }
             TypeKind::Integer => {
-                let r = self.d.scalar_range(b);
-                let fits = r.is_some_and(|r| {
-                    let (a, z) = (r.left.as_i64().unwrap_or(0), r.right.as_i64().unwrap_or(0));
-                    a >= i32::MIN as i64
-                        && z <= i32::MAX as i64
-                        && z >= i32::MIN as i64
-                        && a <= i32::MAX as i64
-                });
-                if fits { Repr::I32 } else { Repr::I64 }
+                if self.int_fits_32(b) {
+                    Repr::I32
+                } else {
+                    Repr::I64
+                }
             }
             TypeKind::UniversalInteger | TypeKind::Physical(_) => Repr::I64,
             TypeKind::Real | TypeKind::UniversalReal => Repr::Real,
@@ -540,6 +563,9 @@ impl<'a> Lw<'a> {
             // An object of a protected type: a handle (see `prot_new`).
             TypeKind::Protected => Repr::I64,
             TypeKind::Record(fields) => {
+                if let Some(w) = self.record_bits(b) {
+                    return Repr::Bits(w);
+                }
                 if let Some(n) = self.rec_types.get(&b) {
                     return Repr::Rec(n.clone());
                 }
@@ -773,7 +799,8 @@ impl<'a> Lw<'a> {
                 Self::pk_value(*w, av).unwrap_or_else(|| "0".into())
             }
             (Value::Array(av), Repr::Arr(..)) => self.value_arr(av, t, 0, loc),
-            (Value::Record(vals), Repr::Rec(_)) => {
+            (Value::Record(_), Repr::Bits(_)) if let Some(s) = self.record_value(v, t) => s,
+            (Value::Record(vals), Repr::Rec(_) | Repr::Bits(_)) => {
                 let TypeKind::Record(fields) = self.d.types[self.base(t)].kind.clone() else {
                     return "'{default:0}".into();
                 };
@@ -862,7 +889,8 @@ impl<'a> Lw<'a> {
         }
     }
 
-    /// A record value. Packed records stay an assignment pattern. A record
+    /// A record value from its fields' values. A vector is stored field by
+    /// field; a struct without arrays is an assignment pattern. A record
     /// that holds a dynamic array is assigned field by field: when the
     /// module is instantiated from SystemVerilog, a pattern drops those
     /// members (the array arrives with the wrong bounds).
@@ -873,22 +901,23 @@ impl<'a> Lw<'a> {
         parts: &[String],
         loc: &Loc,
     ) -> String {
-        let dyn_arr = fields
-            .iter()
-            .any(|(_, ft)| self.contains_dyn_arr(*ft, loc));
-        if !dyn_arr {
+        let r = self.repr(t, loc);
+        let by_field = matches!(r, Repr::Bits(_))
+            || fields.iter().any(|(_, ft)| self.contains_dyn_arr(*ft, loc));
+        if !by_field {
             return format!("'{{{}}}", parts.join(", "));
         }
-        let sv = self.repr(t, loc).sv();
-        self.rec_fields(sv, parts)
+        self.rec_fields(t, r.sv(), "vh_rd", parts)
     }
 
-    fn rec_fields(&mut self, sv_ty: String, parts: &[String]) -> String {
+    /// A temporary (named from `name`) holding a record of type `t` built
+    /// field by field.
+    fn rec_fields(&mut self, t: TypeId, sv_ty: String, name: &str, parts: &[String]) -> String {
         self.tmp += 1;
-        let agg = format!("vh_rd{}", self.tmp);
+        let agg = format!("{}{}", name, self.tmp);
         let mut body = String::new();
         for (i, p) in parts.iter().enumerate() {
-            let _ = writeln!(body, "{agg}.f{i} = {p};");
+            let _ = writeln!(body, "{} = {p};", self.field_ref(&agg, t, i));
         }
         self.pre_stmts.push((agg.clone(), sv_ty, body));
         agg
@@ -903,6 +932,10 @@ impl<'a> Lw<'a> {
         let r = self.repr(t, loc);
         match &r {
             Repr::Pk(w, n) => self.pk_default(t, *w, *n),
+            Repr::Bits(_) => match self.record_default_bits(t) {
+                Some(b) => Self::bits_lit(&b),
+                None => "0".into(),
+            },
             Repr::Arr(name, _) => {
                 let n = self.ndims(t);
                 if !(0..n).all(|k| self.static_dim(t, k).is_some()) {
@@ -961,11 +994,7 @@ impl<'a> Lw<'a> {
     fn pk_default(&self, t: TypeId, w: u32, n: i64) -> String {
         let et = self.d.element_subtype(t).unwrap_or(t);
         if let Some(bits) = self.record_default_bits(et) {
-            let all = bits.repeat(n as usize);
-            if all.bytes().all(|b| b == b'0') {
-                return format!("{}'b0", w as i64 * n);
-            }
-            return format!("{}'b{}", all.len(), all);
+            return Self::bits_lit(&bits.repeat(n as usize));
         }
         let code = self
             .d
@@ -1068,6 +1097,11 @@ impl<'a> Lw<'a> {
     // ---- expressions -----------------------------------------------------------------
 
     fn ex(&mut self, h: &HExpr) -> String {
+        if !self.frozen.is_empty()
+            && let Some(t) = self.frozen.get(&std::ptr::from_ref(h))
+        {
+            return t.clone();
+        }
         match &h.kind {
             HExprKind::Lit(v) => {
                 if let (Value::Array(av), Repr::Pk(w, _)) = (v, self.erepr(h)) {
@@ -1249,7 +1283,12 @@ impl<'a> Lw<'a> {
                 if let Some(s) = self.packed_field_expr(b, *i) {
                     return s;
                 }
-                format!("{}.f{}", self.ex(b), i)
+                let v = self.ex(b);
+                let v = match self.erepr(b) {
+                    r @ Repr::Bits(_) => self.as_selectable(v, &r),
+                    _ => v,
+                };
+                self.field_val(&v, b.ty, *i, &h.loc)
             }
             HExprKind::ArrayAgg(items) => self.array_agg(items, h),
             HExprKind::RecordAgg(vals) => {
@@ -1263,14 +1302,7 @@ impl<'a> Lw<'a> {
                     parts.push(self.ex_as(v, &fr));
                 }
                 let t = self.repr(h.ty, &h.loc).sv();
-                self.tmp += 1;
-                let agg = format!("vh_rag{}", self.tmp);
-                let mut body = String::new();
-                for (i, p) in parts.iter().enumerate() {
-                    let _ = writeln!(body, "{}.f{} = {};", agg, i, p);
-                }
-                self.pre_stmts.push((agg.clone(), t, body));
-                agg
+                self.rec_fields(h.ty, t, "vh_rag", &parts)
             }
             HExprKind::Attr(name, prefix, param) => self.attr(name, prefix, param.as_deref(), h),
             HExprKind::Deref(p) => {
@@ -2319,7 +2351,7 @@ impl<'a> Lw<'a> {
                         let er = self.repr(*st, loc);
                         v = self.coerce(v, &fat, &er, None, loc);
                     }
-                    let _ = writeln!(out, "    r.f{} = {};", i, v);
+                    let _ = writeln!(out, "    {} = {};", self.field_ref("r", t, i), v);
                 }
                 out.push_str("    return r;\n");
                 out
@@ -2533,7 +2565,8 @@ impl<'a> Lw<'a> {
                 let storage = self.field_storage(t);
                 let mut parts = Vec::new();
                 for (i, st) in storage.iter().enumerate() {
-                    parts.push(elem_img(self, format!("a.f{}", i), *st));
+                    let v = self.field_val("a", t, i, loc);
+                    parts.push(elem_img(self, v, *st));
                 }
                 let ty = self.repr(t, loc).sv();
                 format!(
@@ -3464,7 +3497,7 @@ impl<'a> Lw<'a> {
                 )
             }
             _ => {
-                let t = self.ex(target);
+                let t = self.target_text(target);
                 format!("{}{} = {};\n", pad, t, value)
             }
         }
@@ -4062,19 +4095,12 @@ impl<'a> Lw<'a> {
                     );
                     let pr = self.repr(self.d.objects[*p].ty, loc);
                     let ar = self.erepr(x);
-                    if writes && (matches!(x.kind, HExprKind::Slice(..)) || pr != ar) {
-                        // A slice actual of an out/inout parameter, or one of
+                    if writes && (self.is_part(x) || pr != ar) {
+                        // A slice actual of an out/inout parameter, a part
+                        // of a value stored as a vector, or an actual of
                         // another representation: through a temporary stored
                         // back into the actual after the call (§4.2.2.2).
-                        self.tmp += 1;
-                        let t = format!("vh_sa{}", self.tmp);
-                        self.temps.push((t.clone(), pr.sv()));
-                        let v = self.ex_as(x, &pr);
-                        let _ = writeln!(before, "{}{} = {};", pad, t, v);
-                        let bsv = self.bounds_of(x);
-                        let back = self.coerce(t.clone(), &pr, &ar, bsv, loc);
-                        after.push_str(&self.assign_to(x, back, ind));
-                        a.push(t);
+                        a.push(self.var_actual(x, &pr, &mut before, &mut after, ind, loc));
                     } else {
                         a.extend(self.arg_values(*p, x));
                     }
@@ -4089,6 +4115,73 @@ impl<'a> Lw<'a> {
                     after
                 )
             }
+        }
+    }
+
+    /// Variable actual `x` of an `out` or `inout` parameter of
+    /// representation `pr` through a temporary: its name, set in `before`
+    /// the call and stored back in `after` it. The object is the one `x`
+    /// names before the call (§9.3.4, `p(a(i), i)`): its indexes and
+    /// access values are evaluated there, once.
+    fn var_actual(
+        &mut self,
+        x: &HExpr,
+        pr: &Repr,
+        before: &mut String,
+        after: &mut String,
+        ind: usize,
+        loc: &Loc,
+    ) -> String {
+        let pad = " ".repeat(ind);
+        self.freeze(x);
+        self.tmp += 1;
+        let t = format!("vh_sa{}", self.tmp);
+        self.temps.push((t.clone(), pr.sv()));
+        let v = self.ex_as(x, pr);
+        let _ = writeln!(before, "{}{} = {};", pad, t, v);
+        let ar = self.erepr(x);
+        let bsv = self.bounds_of(x);
+        let back = self.coerce(t.clone(), pr, &ar, bsv, loc);
+        after.push_str(&self.assign_to(x, back, ind));
+        self.frozen.clear();
+        t
+    }
+
+    /// Evaluate the indexes, slice bounds and access values of name `x`
+    /// into temporaries, which `ex` gives until `frozen` is cleared.
+    fn freeze(&mut self, x: &HExpr) {
+        let mut parts: Vec<&HExpr> = Vec::new();
+        let mut cur = x;
+        loop {
+            match &cur.kind {
+                HExprKind::Index(b, idx) => {
+                    parts.extend(idx);
+                    cur = b;
+                }
+                HExprKind::Slice(b, r) => {
+                    if r.of_obj.is_none() {
+                        parts.extend([&*r.left, &*r.right]);
+                    }
+                    cur = b;
+                }
+                HExprKind::Field(b, _) | HExprKind::Qualified(b) | HExprKind::Convert(b) => cur = b,
+                HExprKind::Deref(b) => {
+                    parts.push(b);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        for e in parts {
+            let fixed = matches!(&e.kind, HExprKind::Obj(o)
+                if matches!(self.d.objects[*o].kind, ObjKind::Constant | ObjKind::Generic | ObjKind::LoopParam));
+            if fixed || self.eval_env(e).is_some() {
+                continue;
+            }
+            let v = self.ex(e);
+            let ty = self.erepr(e).sv();
+            let t = self.as_tmp(v, &ty);
+            self.frozen.insert(std::ptr::from_ref(e), t);
         }
     }
 
@@ -4403,6 +4496,11 @@ impl<'a> Lw<'a> {
                     && let (Ok(w), Ok(n)) = (w.parse::<i64>(), n.parse::<i64>())
                 {
                     return format!("bit [{}:0]", w * n - 1);
+                }
+                if let Some(w) = other.strip_prefix('b')
+                    && let Ok(w) = w.parse::<u32>()
+                {
+                    return Repr::Bits(w).sv();
                 }
                 other.to_string()
             }

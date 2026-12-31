@@ -255,7 +255,7 @@ impl<'a> Lw<'a> {
                 let t = args[1].ty;
                 // The value, once.
                 let r = self.fat_repr(t, loc);
-                let v = if matches!(r, Repr::Arr(..) | Repr::Rec(_)) {
+                let v = if matches!(r, Repr::Arr(..) | Repr::Rec(_) | Repr::Bits(_)) {
                     self.tmp += 1;
                     let n = format!("vh_fv{}", self.tmp);
                     self.temps.push((n.clone(), r.sv()));
@@ -293,7 +293,7 @@ impl<'a> Lw<'a> {
                     let b = self.coerce(n.clone(), &fat, &tr, None, loc);
                     (n, Some(self.assign_to(&args[1], b, ind)))
                 } else {
-                    (self.ex(&args[1]), None)
+                    (self.target_text(&args[1]), None)
                 };
                 let back = back.unwrap_or_default();
                 if args.len() == 3 {
@@ -497,7 +497,8 @@ impl<'a> Lw<'a> {
             TypeKind::Record(_) => {
                 let mut out = String::new();
                 for (i, ft) in self.field_storage(t).into_iter().enumerate() {
-                    out.push_str(&self.file_put(ft, &format!("{}.f{}", v, i), f, ind, k, loc));
+                    let fv = self.field_val(v, t, i, loc);
+                    out.push_str(&self.file_put(ft, &fv, f, ind, k, loc));
                 }
                 out
             }
@@ -534,7 +535,7 @@ impl<'a> Lw<'a> {
             TypeKind::Record(_) => {
                 let mut out = String::new();
                 for (i, ft) in self.field_storage(t).into_iter().enumerate() {
-                    out.push_str(&self.file_get(ft, &format!("{}.f{}", lv, i), f, ind, k, loc));
+                    out.push_str(&self.file_get(ft, &self.field_ref(lv, t, i), f, ind, k, loc));
                 }
                 out
             }
