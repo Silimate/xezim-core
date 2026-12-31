@@ -946,6 +946,20 @@ fn identity(
     Some(())
 }
 
+/// The value of the query `e` when its operand is a member of an interface
+/// port of the scope being elaborated.
+pub(super) fn query(e: &Expression, params: &HashMap<String, Value>) -> Option<i64> {
+    let ExprKind::SystemCall(call) = &e.kind else {
+        return None;
+    };
+    let arg = call
+        .args
+        .first()
+        .filter(|_| QUERIES.contains(&call.name.as_str()))?;
+    operand(decl_shapes::unwrap_type_op_expr(arg), Some(params))?;
+    const_eval_i64_with_params(e, Some(params))
+}
+
 /// Note the first query in the constant expression `e` whose operand is
 /// reached through an interface port and has no size: a dynamic array, or a
 /// form that is not supported.
