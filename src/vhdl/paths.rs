@@ -297,6 +297,8 @@ mod tests {
             ("g[0].w.u_hub.Bus_Data[0]", "g.w.u_hub.bus_data"),
             ("U_Hub.Bus_Data", "U_Hub.bus_data"),
             (r"dut.u_hub.\\Data\  ", "dut.u_hub._Data_"),
+            ("dut.u_hub._Data_", "dut.u_hub._Data_"),
+            ("dut.u_hub._Data_.High", "dut.u_hub._Data_.high"),
             (r"dut.u_hub.\Reg .\Logic ", "dut.u_hub.reg.logic"),
             ("dut.u_hub.U_Leaf.Sig", "dut.u_hub.u_leaf.Sig"),
             ("tb.dut.u_hub.Bus_Data", "tb.dut.u_hub.bus_data"),
@@ -339,7 +341,7 @@ mod tests {
         let tokens = crate::sv_parser::lexer::Lexer::new(&sv).tokenize();
         let mut parser = crate::sv_parser::parse::Parser::new(tokens);
         let mut descs = parser.parse_source_text().descriptions;
-        let hub = r"module hub; wire _Data_, bus_data, \reg ; leaf u_leaf ();
+        let hub = r"module hub; wire _Data_, _data_, bus_data, \reg ; leaf u_leaf ();
             struct packed { logic _F_; } r;
             assign q = u_leaf.Sig; assign q = r._F_; endmodule";
         descs.extend(super::super::parse_generated(hub).unwrap());
@@ -360,7 +362,7 @@ mod tests {
             assert_eq!(got, expected, "in {}", m.name.name);
             checked += got.len();
         }
-        assert_eq!(checked, 22);
+        assert_eq!(checked, 24);
     }
 
     /// IEEE 1800-2023 §23.8, §23.9, §27.5, §23.4: the head of a path names

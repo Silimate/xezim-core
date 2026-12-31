@@ -563,14 +563,16 @@ mod tests {
 
     /// IEEE 1076-2008 §15.4.2, §15.4.3; IEEE 1800-2023 §23.3.2: every form of
     /// a named connection finds a VHDL port or generic whatever its case, and
-    /// an extended identifier only as it is written. A connection to a plain
+    /// an extended identifier only as it is written, also by its lowered name
+    /// (`_Mixed_`), which was put into lower case. A connection to a plain
     /// name kept the case SV gave it and named no port. `.OUT_q` needs a net
     /// of that name (§23.3.2.2) and declares none.
     #[test]
     fn instance_names_follow_vhdl_case_rules() {
         let sv = r"module tb; wire a, b;
             Leaf #(.WIDTH(4), .\\Depth\ (2)) u
-              (.Bus_Live(a), .IN_Data(a & b), .OUT_q, .b, .Open(), .\\Mixed\ (b));
+              (.Bus_Live(a), .IN_Data(a & b), .OUT_q, .b, .Open(), .\\Mixed\ (b),
+               ._Mixed_(a), ._Low_(a & b));
             endmodule";
         let mut parser = crate::sv_parser::parse::Parser::new(
             crate::sv_parser::lexer::Lexer::new(sv).tokenize(),
@@ -624,6 +626,8 @@ mod tests {
                 ("b", "true"),
                 ("open", "false"),
                 ("_Mixed_", "b"),
+                ("_Mixed_", "a"),
+                ("_Low_", "false"),
             ]
         );
     }
