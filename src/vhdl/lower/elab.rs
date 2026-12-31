@@ -354,10 +354,8 @@ impl<'a> Lw<'a> {
                 }
             }
             for f in &arch.foreign {
-                for (_, actual) in &f.ports {
-                    if let Some(e) = actual {
-                        self.pack_mark_connected(e, &mut st);
-                    }
+                for e in f.ports.iter().flat_map(|(_, actuals)| actuals) {
+                    self.pack_mark_connected(e, &mut st);
                 }
             }
         }

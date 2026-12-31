@@ -7,8 +7,9 @@
 use std::collections::BTreeMap;
 
 use super::Design;
+use super::config::map_objs;
 use super::hir::*;
-use crate::vhdl::ast::Dir;
+use crate::vhdl::ast::{Dir, Mode};
 
 /// What the SystemVerilog side of the design gives the VHDL analysis.
 #[derive(Clone, Debug, Default)]
@@ -148,6 +149,173 @@ impl Design {
             }
             _ => None,
         }
+    }
+
+    /// The ports of an SV module in an instance of a component whose generics
+    /// have the values `generics`: the actuals of `ports`, and those that
+    /// `parts` associates with elements and slices of a port (§6.5.7.1).
+    pub(super) fn foreign_ports(
+        &mut self,
+        ports: Vec<(ObjId, Option<HExpr>)>,
+        parts: &[PortConv],
+        generics: &[(ObjId, Option<HExpr>)],
+    ) -> Vec<(ObjId, Vec<HExpr>)> {
+        ports
+            .into_iter()
+            .map(|(p, whole)| {
+                let of: Vec<&PortConv> = parts.iter().filter(|c| c.formal == p).collect();
+                let actuals = if of.is_empty() {
+                    whole.into_iter().collect()
+                } else {
+                    self.port_parts(p, whole, &of, generics)
+                };
+                (p, actuals)
+            })
+            .collect()
+    }
+
+    /// The actuals of the parts of port `p`, from its left element. Every
+    /// element is associated exactly once (§6.5.6.3, §6.5.7.1).
+    fn port_parts(
+        &mut self,
+        p: ObjId,
+        whole: Option<HExpr>,
+        parts: &[&PortConv],
+        generics: &[(ObjId, Option<HExpr>)],
+    ) -> Vec<HExpr> {
+        let name = self.objects[p].name.clone();
+        let range = self.vector_range(self.objects[p].ty, generics);
+        let mut found: Vec<(i64, i64, HExpr)> = Vec::new();
+        let mut span = 0..0;
+        for c in parts {
+            let (formal, actual) = match c.mode {
+                Mode::In => (&c.target, &c.value),
+                _ => (&c.value, &c.target),
+            };
+            if found.is_empty() {
+                span = formal.loc.span.clone();
+            }
+            let bounds = match &formal.kind {
+                HExprKind::Index(b, i) if matches!(b.kind, HExprKind::Obj(_)) && i.len() == 1 => {
+                    let i = self.eval(&i[0]).and_then(|i| i.as_i64());
+                    i.map(|i| (i, i))
+                }
+                HExprKind::Slice(b, r) if matches!(b.kind, HExprKind::Obj(_)) => r
+                    .static_val
+                    .as_ref()
+                    .and_then(|r| Some((r.left.as_i64()?, r.right.as_i64()?))),
+                HExprKind::Index(..) | HExprKind::Slice(..) | HExprKind::Field(..) => None,
+                // The whole port: the conversion is in the actual.
+                HExprKind::Obj(_) => {
+                    self.not_a_name(actual);
+                    return Vec::new();
+                }
+                _ => {
+                    self.not_a_name(formal);
+                    return Vec::new();
+                }
+            };
+            if !(self.is_signal_expr(actual) && self.static_name(actual))
+                && self.eval(actual).is_none()
+            {
+                self.not_a_name(actual);
+                return Vec::new();
+            }
+            let (Some((l, r)), Some((left, dir, len))) = (bounds, range) else {
+                self.error(
+                    formal.loc.span.clone(),
+                    "only elements and slices of a vector port of a SystemVerilog module can be associated individually yet",
+                );
+                return Vec::new();
+            };
+            // Counted from the left element of the port.
+            let (first, last) = match dir {
+                Dir::To => (l.saturating_sub(left), r.saturating_sub(left)),
+                Dir::Downto => (left.saturating_sub(l), left.saturating_sub(r)),
+            };
+            if first < 0 || last < first || last >= len {
+                self.error(
+                    formal.loc.span.clone(),
+                    format!("port '{name}' has no such elements"),
+                );
+                return Vec::new();
+            }
+            let given = self.vector_length(actual);
+            if matches!(formal.kind, HExprKind::Slice(..)) && given != Some(last - first + 1) {
+                self.error(
+                    actual.loc.span.clone(),
+                    format!("an actual of {} elements is needed here", last - first + 1),
+                );
+                return Vec::new();
+            }
+            found.push((first, last, actual.clone()));
+        }
+        found.sort_by_key(|f| f.0);
+        let mut next = 0;
+        for (first, last, _) in &found {
+            if *first != next {
+                break;
+            }
+            next = last + 1;
+        }
+        if whole.is_some() || found.windows(2).any(|w| w[1].0 <= w[0].1) {
+            self.error(
+                span,
+                format!("an element of port '{name}' is associated more than once"),
+            );
+        } else if range.is_some_and(|(_, _, len)| next != len) {
+            self.error(
+                span,
+                format!("some elements of port '{name}' are not associated"),
+            );
+        }
+        found.into_iter().map(|f| f.2).collect()
+    }
+
+    fn not_a_name(&mut self, at: &HExpr) {
+        self.error(
+            at.loc.span.clone(),
+            "a port of a SystemVerilog module cannot be associated through a conversion",
+        );
+    }
+
+    /// The left bound, direction and length of a one-dimensional array of
+    /// std_ulogic, bit or boolean whose index range can depend on `generics`.
+    fn vector_range(
+        &self,
+        ty: TypeId,
+        generics: &[(ObjId, Option<HExpr>)],
+    ) -> Option<(i64, Dir, i64)> {
+        self.element_subtype(ty)
+            .filter(|e| self.is_logic_enum(*e))?;
+        let constraint = self.array_constraint(ty)?;
+        let [Some(range)] = constraint.as_slice() else {
+            return None;
+        };
+        if range.of_obj.is_some() {
+            return None;
+        }
+        let bound = |e: &HExpr| {
+            let e = map_objs(e, &mut |o| {
+                generics.iter().find(|(g, _)| *g == o)?.1.clone()
+            });
+            self.eval(&e)?.as_i64()
+        };
+        let (left, right) = (bound(&range.left)?, bound(&range.right)?);
+        let last = match range.dir {
+            Dir::To => right.checked_sub(left)?,
+            Dir::Downto => left.checked_sub(right)?,
+        };
+        Some((left, range.dir, last.checked_add(1)?))
+    }
+
+    /// The number of elements of a signal or a static value.
+    fn vector_length(&self, e: &HExpr) -> Option<i64> {
+        if let Some(Value::Array(a)) = self.eval(e) {
+            return i64::try_from(a.elems.len()).ok();
+        }
+        let ranges = self.array_index_ranges(e.ty)?;
+        Some(ranges.first()?.as_ref()?.length())
     }
 
     /// std_ulogic (and its subtypes), bit and boolean: the element types

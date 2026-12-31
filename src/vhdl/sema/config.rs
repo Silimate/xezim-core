@@ -377,17 +377,12 @@ impl Design {
             if ind.is_none()
                 && let Some(m) = self.sv_modules.get(&comp.name).map(|m| m.name.clone())
             {
-                if !cconv.is_empty() {
-                    self.error(
-                        loc.span.clone(),
-                        "a port of a SystemVerilog module cannot be associated through a conversion",
-                    );
-                }
+                let ports = self.foreign_ports(cp, &cconv, &cg);
                 arch.foreign.push(ForeignInst {
                     label: label.to_string(),
                     module: m,
                     generics: cg,
-                    ports: cp,
+                    ports,
                     loc,
                 });
                 return;
