@@ -908,6 +908,10 @@ pub(super) fn inline_bound_items(
 
     install_upward_scopes(&elab.upward_scopes);
     let _decl_shapes = install_decl_shapes(source_def);
+    if cache.interface_queries.made_by(&source_def) {
+        let bindings = interface_members::resolved(&scope.interface_map, &prefix, elab);
+        decl_shapes::bind_interfaces(bindings);
+    }
 
     let imports = cache.imported_typedefs(elab, source_def, definitions)?;
     rebind_imported_typedefs(elab, &imports);
@@ -1310,6 +1314,9 @@ pub(super) fn inline_module_items(
     // queries in its own constant expressions (generate conditions, widths,
     // the parameter overrides it passes to its children).
     let _decl_shapes = install_decl_shapes(source_def);
+    if cache.interface_queries.made_by(&source_def) {
+        decl_shapes::bind_interfaces(interface_members::resolved(interface_map, prefix, elab));
+    }
     let has_binds = elab
         .resolved_binds
         .get(prefix.trim_end_matches('.'))

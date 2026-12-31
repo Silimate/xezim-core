@@ -506,7 +506,7 @@ pub(super) struct ScopeWords {
 }
 
 impl ScopeWords {
-    fn spells(&self, key: &str) -> bool {
+    pub(super) fn spells(&self, key: &str) -> bool {
         let (Some(common), Some(local)) = (&*self.common, &self.local) else {
             return true;
         };
