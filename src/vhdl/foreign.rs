@@ -151,8 +151,12 @@ fn request(
 
 /// The lowered module's name for what SV calls `name`: VHDL's basic
 /// identifiers do not distinguish case (IEEE 1076-2008 §15.4.2), its extended
-/// ones do (§15.4.3).
+/// ones do (§15.4.3). No basic identifier starts with an underscore: such a
+/// name is an extended one as the lowered module has it.
 pub(crate) fn lowered_name(name: &str) -> String {
+    if name.starts_with('_') {
+        return name.to_string();
+    }
     super::lower::sv_ident(&fold(name))
 }
 

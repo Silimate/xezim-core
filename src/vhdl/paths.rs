@@ -154,6 +154,9 @@ impl<'t> Paths<'t> {
         }
     }
 
+    /// §23.8: look for `head` in the scopes around each instance of the
+    /// definition `from`, then around the instances of the one that holds it.
+    /// `seen` ends the search in a definition that instantiates itself.
     fn upward<'a>(
         &'a self,
         from: &'a str,
