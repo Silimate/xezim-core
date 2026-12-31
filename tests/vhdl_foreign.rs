@@ -134,6 +134,27 @@ fn other_parameter_forms_are_errors() {
     }
 }
 
+/// A parameter of mode `in` can't be updated (§4.2.2.1): C gets a copy of an
+/// array, and a change of the copy is an error, not a lost result.
+#[test]
+fn an_array_of_mode_in_is_compared_after_the_call() {
+    let text = "C changed parameter 'x' of mode in";
+    for (param, actual, checks) in [
+        ("x : std_ulogic_vector(3 downto 0)", "v", 1),
+        ("x : string", "\"ab\"", 1),
+        ("x : out std_ulogic_vector(3 downto 0)", "v", 0),
+        ("x : integer", "i", 0),
+    ] {
+        let sv = lowered(
+            &format!(
+                "procedure p ({param}); attribute foreign of p : procedure is \"VHPIDIRECT p\";"
+            ),
+            &format!("p({actual});"),
+        );
+        assert_eq!(sv.matches(text).count(), checks, "`{param}` in:\n{sv}");
+    }
+}
+
 #[test]
 fn another_result_is_an_error() {
     fails(
