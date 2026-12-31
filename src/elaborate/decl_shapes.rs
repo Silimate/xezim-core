@@ -134,7 +134,7 @@ pub(super) struct StoredDeclShape {
 }
 
 impl StoredDeclShape {
-    fn new(
+    pub(super) fn new(
         dt: &DataType,
         unpacked: &[UnpackedDimension],
         by_type_param: bool,
@@ -162,7 +162,7 @@ impl StoredDeclShape {
         }
     }
 
-    fn into_decl_shape(self) -> DeclShape {
+    pub(super) fn into_decl_shape(self) -> DeclShape {
         DeclShape {
             data_type: self.data_type.to_data_type(),
             unpacked: self.unpacked.map_or_else(Vec::new, |u| *u),
@@ -463,6 +463,26 @@ struct DeclShapeLayers {
     /// path without loop indices (`g.arr`), for a query from outside a block
     /// not yet elaborated. A shape that reads a genvar does not evaluate.
     by_path: std::rc::Rc<HashMap<String, StoredDeclShape>>,
+    /// The instance connected to each interface port of the scope (§25.3).
+    interfaces: Option<Rc<HashMap<String, String>>>,
+}
+
+/// Give the scope being elaborated the bindings of its interface ports, for
+/// the queries it makes of their members.
+pub(super) fn bind_interfaces(bindings: HashMap<String, String>) {
+    let bindings = (!bindings.is_empty()).then(|| Rc::new(bindings));
+    DECL_SHAPE_LAYERS_TLS.with(|c| c.borrow_mut().interfaces = bindings);
+}
+
+pub(super) fn interface_bindings() -> Option<Rc<HashMap<String, String>>> {
+    DECL_SHAPE_LAYERS_TLS.with(|c| c.borrow().interfaces.clone())
+}
+
+/// The declared shapes of the module or instance being elaborated.
+pub(super) fn scope_shapes() -> Rc<HashMap<String, StoredDeclShape>> {
+    DECL_SHAPES_TLS
+        .with(|c| c.borrow().clone())
+        .unwrap_or_default()
 }
 
 /// A definition's declared shapes, the names of its type parameters, and
@@ -724,6 +744,7 @@ fn decl_shape_is_fixed(dt: &DataType, dims: &[UnpackedDimension]) -> bool {
 
 pub(super) fn clear_decl_shapes_cache() {
     DECL_SHAPES_CACHE.with(|c| *c.borrow_mut() = HashMap::default());
+    interface_members::clear();
 }
 
 /// Install the declared shapes of a module's ports and body declarations for
@@ -762,6 +783,7 @@ pub fn install_decl_shapes(def: Definition) -> DeclShapesGuard {
                 blocks: Vec::new(),
                 left: HashMap::default(),
                 by_path,
+                interfaces: None,
             },
         )
     });
@@ -794,6 +816,29 @@ impl<'a> Iterator for ScopeItems<'a> {
             }
         }
     }
+}
+
+/// The declared shapes in the generate blocks of `items`, expanded, by path
+/// (`g[0].arr`).
+pub(super) fn block_shapes(items: &[ModuleItem]) -> HashMap<String, StoredDeclShape> {
+    let in_block = |name: &Identifier| name.name.contains('.');
+    let in_blocks: Vec<_> = items
+        .iter()
+        .filter(|item| match item {
+            ModuleItem::DataDeclaration(d) => d.declarators.iter().any(|d| in_block(&d.name)),
+            ModuleItem::NetDeclaration(d) => d.declarators.iter().any(|d| in_block(&d.name)),
+            ModuleItem::ParameterDeclaration(d) | ModuleItem::LocalparamDeclaration(d) => {
+                matches!(&d.kind, ParameterKind::Data { assignments, .. }
+                    if assignments.iter().any(|a| in_block(&a.name)))
+            }
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    if in_blocks.is_empty() {
+        return HashMap::default();
+    }
+    collect_decl_shapes(&PortList::Empty, &in_blocks, &[], &HashSet::default()).0
 }
 
 /// The declared shapes of a scope's ports and declarations, and the type
@@ -964,6 +1009,14 @@ fn decl_shape_query<P: ParamLookup>(
     if !shape.param && params.is_some_and(|p| p.contains_key(name)) {
         return None;
     }
+    shape_query(&shape, params)
+}
+
+/// `decl_shape_query` of a declared shape.
+pub(super) fn shape_query<P: ParamLookup>(
+    shape: &DeclShape,
+    params: Option<&P>,
+) -> Option<(TypeQueryDims, Option<i64>)> {
     let mut q = TypeQueryDims {
         dims: fixed_unpacked_bounds(&shape.unpacked, params)?,
         unpacked: shape.unpacked.len(),
@@ -1102,10 +1155,19 @@ pub(super) fn decl_var_query_dim<P: ParamLookup>(
     params: Option<&P>,
 ) -> Option<Option<i64>> {
     let arg = unwrap_type_op_expr(arg);
-    if !is_decl_shape_operand(arg) {
+    let (q, bits) = if let Some(shape) = interface_members::operand(arg, params) {
+        if dim == 1
+            && matches!(fname, "$left" | "$right" | "$low" | "$high")
+            && interface_members::has_open_bounds(arg, params)
+        {
+            return None;
+        }
+        shape_query(&shape, params)?
+    } else if is_decl_shape_operand(arg) {
+        decl_shape_query(&decl_shape_operand_name(arg)?, params)?
+    } else {
         return None;
-    }
-    let (q, bits) = decl_shape_query(&decl_shape_operand_name(arg)?, params)?;
+    };
     if fname == "$bits" {
         return Some(bits);
     }
@@ -1192,6 +1254,9 @@ pub(super) fn decl_has_unpacked_dims(arg: &Expression) -> bool {
 /// array queries can answer at elaboration time?
 pub(super) fn is_decl_shape_operand(arg: &Expression) -> bool {
     let arg = unwrap_type_op_expr(arg);
+    if interface_members::operand::<HashMap<String, Value>>(arg, None).is_some() {
+        return true;
+    }
     match &arg.kind {
         ExprKind::Ident(_) => {
             let Some(shape) = decl_shape_operand_name(arg).and_then(|n| decl_shape_of(&n)) else {

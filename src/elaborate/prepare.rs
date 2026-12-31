@@ -857,10 +857,16 @@ pub(super) fn prepare_module_items(
                 | ModuleItem::ContinuousAssign(_)
         )));
     let cache_key = type_bindings(source_def, typedef_widths)
-        .map(|types| if value_independent {
-            param_scope::PreparedKey::value_independent(source_def, types)
-        } else {
-            param_scope.prepared_key(source_def, definitions, local_params, types)
+        .and_then(|mut types| {
+            types.extend(interface_members::type_bindings()?);
+            Some(types)
+        })
+        .map(|types| {
+            if value_independent {
+                param_scope::PreparedKey::value_independent(source_def, types)
+            } else {
+                param_scope.prepared_key(source_def, definitions, local_params, types)
+            }
         });
     if let Some(prepared) = cache_key.as_ref().and_then(|(k, _)| cache.prepared.get(k)) {
         note_prep_lookup(true, 0);

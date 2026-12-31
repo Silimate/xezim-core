@@ -34,7 +34,7 @@ pub fn elaborate_module_with_defs(
     elab.constraint_scope_names = enclosing_constraint_names(&module);
     // §20.6.2/§20.7: the module's declarations answer `$bits` and the array
     // queries in its constant expressions for the whole elaboration.
-    DECL_SHAPES_CACHE.with(|c| c.borrow_mut().clear());
+    clear_decl_shapes_cache();
     crate::oom_trace::checkpoint(
         "elaborate.decl_shapes.begin",
         &[

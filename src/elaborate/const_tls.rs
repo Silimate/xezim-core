@@ -1515,6 +1515,9 @@ fn drop_packed_dimension(
 /// a type name or a bound on the way does not resolve, and for a whole
 /// unpacked array.
 pub(super) fn decl_member_bits<P: ParamLookup>(e: &Expression, params: Option<&P>) -> Option<i64> {
+    if let Some(shape) = interface_members::operand(e, params) {
+        return decl_shapes::shape_query(&shape, params)?.1;
+    }
     let empty = HashMap::default();
     let params: &dyn ParamLookup = match params {
         Some(params) => params,
@@ -1620,7 +1623,7 @@ pub(super) fn decl_member_bits<P: ParamLookup>(e: &Expression, params: Option<&P
 /// What an index selects in a packed value of type `dt`: a bit of a structure
 /// (§7.2.1), an integer atom type (§6.11.1) or an enumeration, else an element
 /// of the outermost dimension.
-fn packed_element(dt: DataType) -> Option<DataType> {
+pub(super) fn packed_element(dt: DataType) -> Option<DataType> {
     let vector = match &dt {
         DataType::Struct(su) => su.packed && su.dimensions.is_empty(),
         DataType::Enum(of) => of.dimensions.is_empty(),
@@ -1639,7 +1642,7 @@ fn packed_element(dt: DataType) -> Option<DataType> {
 
 /// The entry of `table` for a type name written in the package or class
 /// `owner`, whose own types come first (§26.3).
-fn lookup_in_package<'a, T>(
+pub(super) fn lookup_in_package<'a, T>(
     name: &TypeName,
     owner: Option<&str>,
     table: &'a HashMap<String, T>,
