@@ -822,7 +822,11 @@ impl<'a> Lw<'a> {
                     return;
                 }
                 let _ = writeln!(body, "    for (int {iv} = 0; {iv} < {n}; {iv}++) begin");
-                let inner = format!("{src}.d[{first} + {iv}]");
+                let loc = self.d.objects[0].loc.clone();
+                let inner = match self.repr(ty, &loc) {
+                    Repr::Pk(w, pn) => Lw::pk_sel(src, w, pn, &format!("({first} + {iv})")),
+                    _ => format!("{src}.d[{first} + {iv}]"),
+                };
                 let (sub, sub_dim) = self.next_dim(ty, dim);
                 self.pack_out(dst, &inner, elem, sub, sub_dim, 0, body);
                 let _ = writeln!(body, "    end");
@@ -924,11 +928,23 @@ impl<'a> Lw<'a> {
                 t
             }
             Bnd::Arr(elem, l, r) => {
+                let n = (l - r).abs() + 1;
+                if let r @ Repr::Pk(w, pn) = self.repr(ty, &loc) {
+                    let (sub, sub_dim) = self.next_dim(ty, dim);
+                    let arr = self.fresh();
+                    self.tmp += 1;
+                    let iv = format!("vh_p{}", self.tmp);
+                    let setf = self.pk_set_fn(w, pn);
+                    let _ = writeln!(decls, "    {} {arr};", r.sv());
+                    let _ = writeln!(body, "    for (int {iv} = 0; {iv} < {n}; {iv}++) begin");
+                    let sub = self.unpack_in(vec, elem, sub, sub_dim, decls, body);
+                    let _ = writeln!(body, "      {arr} = {setf}({arr}, {iv}, {sub}); end");
+                    return arr;
+                }
                 let (levels, er) = self.arr_levels(ty, &loc);
                 let Some(aname) = levels.get(dim).cloned() else {
                     return "0".into();
                 };
-                let n = (l - r).abs() + 1;
                 let (sub, sub_dim) = self.next_dim(ty, dim);
                 let et_sv = if sub == ty {
                     levels.get(dim + 1).cloned().unwrap_or_else(|| er.sv())

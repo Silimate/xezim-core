@@ -74,6 +74,10 @@ enum Repr {
 /// 2048 cells (`MAX_MIRROR_CELLS`); this cap is only the packed form.
 const MAX_PK_BITS: i64 = 16384;
 
+/// The same for an array of records or arrays, whose elements are mostly
+/// read one at a time.
+const MAX_COMPOSITE_PK_BITS: i64 = 8192;
+
 impl Repr {
     fn sv(&self) -> String {
         match self {
@@ -709,7 +713,7 @@ impl<'a> Lw<'a> {
     /// The array struct of each dimension (outermost first) of an array
     /// type, and the element representation.
     fn arr_levels(&mut self, t: TypeId, loc: &Loc) -> (Vec<String>, Repr) {
-        let mut r = self.repr(t, loc);
+        let mut r = self.fat_repr(t, loc);
         let mut levels = Vec::new();
         for _ in 0..self.ndims(t) {
             match r {
@@ -796,7 +800,7 @@ impl<'a> Lw<'a> {
                     let (file, line, _) = self.file_line(loc);
                     return format!("{}({}, {})", f, sv_string(&file), line);
                 }
-                Self::pk_value(*w, av).unwrap_or_else(|| "0".into())
+                self.pk_value(*w, av, t).unwrap_or_else(|| "0".into())
             }
             (Value::Array(av), Repr::Arr(..)) => self.value_arr(av, t, 0, loc),
             (Value::Record(_), Repr::Bits(_)) if let Some(s) = self.record_value(v, t) => s,
@@ -993,7 +997,10 @@ impl<'a> Lw<'a> {
     /// element, n times (§14.4.2.5).
     fn pk_default(&self, t: TypeId, w: u32, n: i64) -> String {
         let et = self.d.element_subtype(t).unwrap_or(t);
-        if let Some(bits) = self.record_default_bits(et) {
+        if self.elem_composite(t) {
+            let bits = self
+                .field_default_bits(et)
+                .unwrap_or_else(|| "0".repeat(w as usize));
             return Self::bits_lit(&bits.repeat(n as usize));
         }
         let code = self
@@ -1105,7 +1112,7 @@ impl<'a> Lw<'a> {
         match &h.kind {
             HExprKind::Lit(v) => {
                 if let (Value::Array(av), Repr::Pk(w, _)) = (v, self.erepr(h)) {
-                    return Self::pk_value(w, av).unwrap_or_else(|| "0".into());
+                    return self.pk_value(w, av, h.ty).unwrap_or_else(|| "0".into());
                 }
                 self.value(v, h.ty, &h.loc)
             }
@@ -1789,7 +1796,7 @@ impl<'a> Lw<'a> {
     }
 
     fn arr_name(&mut self, t: TypeId, loc: &Loc) -> String {
-        match self.repr(t, loc) {
+        match self.fat_repr(t, loc) {
             Repr::Arr(n, _) => n,
             _ => "vh_a_u8".into(),
         }
@@ -1930,10 +1937,14 @@ impl<'a> Lw<'a> {
                 }
             }
             "&" => {
-                let arrs = (is_arr(self, pt[0]), is_arr(self, pt[1]));
+                let arrs = self.cat_arrays(s, h.ty);
                 if let Repr::Pk(w, n) = self.erepr(h) {
+                    let er = match self.d.element_subtype(h.ty) {
+                        Some(e) => self.repr(e, &loc),
+                        None => Repr::U8,
+                    };
                     let len = |lw: &mut Self, x: &HExpr| lw.arr_len(x).unwrap_or(0);
-                    return match arrs {
+                    return match (arrs[0], arrs[1]) {
                         (true, true) => {
                             let (na, nb) = (len(self, &args[0]), len(self, &args[1]));
                             if na == 0 {
@@ -1948,7 +1959,7 @@ impl<'a> Lw<'a> {
                         }
                         (true, false) => {
                             let na = len(self, &args[0]);
-                            let e = self.ex(&args[1]);
+                            let e = self.ex_as(&args[1], &er);
                             if na == 0 {
                                 let f = self.pk_cat_fn("e", w, 1);
                                 return format!("{}({})", f, e);
@@ -1959,7 +1970,7 @@ impl<'a> Lw<'a> {
                         }
                         (false, true) => {
                             let nb = len(self, &args[1]);
-                            let e = self.ex(&args[0]);
+                            let e = self.ex_as(&args[0], &er);
                             if nb == 0 {
                                 let f = self.pk_cat_fn("e", w, 1);
                                 return format!("{}({})", f, e);
@@ -1969,7 +1980,7 @@ impl<'a> Lw<'a> {
                             format!("{}({}, {})", f, e, y)
                         }
                         (false, false) => {
-                            let (e, g) = (self.ex(&args[0]), self.ex(&args[1]));
+                            let (e, g) = (self.ex_as(&args[0], &er), self.ex_as(&args[1], &er));
                             let f = self.pk_cat_fn("ee", w, 1);
                             format!("{}({}, {})", f, e, g)
                         }
@@ -2023,20 +2034,21 @@ impl<'a> Lw<'a> {
         let HExprKind::Call(s, _) = &h.kind else {
             unreachable!("not a concatenation");
         };
-        let params = self.d.subprograms[*s].params.clone();
-        let arr: Vec<bool> = params
-            .iter()
-            .map(|p| self.ndims(self.d.objects[*p].ty) >= 1)
-            .collect();
+        let arr = self.cat_arrays(*s, h.ty);
+        // An element as the struct stores it.
+        let er = match self.fat_repr(h.ty, &h.loc) {
+            Repr::Arr(_, er) => *er,
+            r => r,
+        };
         let x = if arr[0] {
             self.ex_fat(&args[0])
         } else {
-            self.ex(&args[0])
+            self.ex_as(&args[0], &er)
         };
         let y = if arr[1] {
             self.ex_fat(&args[1])
         } else {
-            self.ex(&args[1])
+            self.ex_as(&args[1], &er)
         };
         match (arr[0], arr[1]) {
             (true, true) => format!("{}_cat({}, {})", n, x, y),

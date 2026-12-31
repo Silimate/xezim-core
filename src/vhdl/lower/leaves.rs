@@ -271,7 +271,10 @@ impl<'a> Lw<'a> {
     /// that dimension (a record field below it is a class of its own, which
     /// another driver may cover).
     fn leaf_elem_sv(c: &LeafClass, k: &str) -> Option<(i64, String)> {
-        let first = c.steps.iter().position(|s| matches!(s, Step::Dim(_)))?;
+        let first = c
+            .steps
+            .iter()
+            .position(|s| matches!(s, Step::Dim(_) | Step::PDim(..)))?;
         if c.steps[..first]
             .iter()
             .any(|s| !matches!(s, Step::Field(..)))
@@ -288,7 +291,12 @@ impl<'a> Lw<'a> {
                 Self::select_field(&mut out, *i, *bits);
             }
         }
-        let _ = write!(out, ".d[{}]", k);
+        match c.steps[first] {
+            Step::PDim(n, w) => out = Self::pk_sel(&out, w, n, k),
+            _ => {
+                let _ = write!(out, ".d[{}]", k);
+            }
+        }
         let stride: i64 = c.dims()[1..].iter().product();
         Some((stride, out))
     }
@@ -354,6 +362,23 @@ impl<'a> Lw<'a> {
         Some(out)
     }
 
+    /// Whether the leaves of a class follow one another in the value: a
+    /// scalar or packed dimensions, under record fields only.
+    fn one_part(c: &LeafClass) -> bool {
+        c.steps
+            .iter()
+            .skip_while(|s| matches!(s, Step::Field(..)))
+            .all(|s| matches!(s, Step::PDim(..)))
+    }
+
+    /// Whether an array dimension lies above the last step of the class.
+    fn under_array(c: &LeafClass) -> bool {
+        let above = c.steps.len().saturating_sub(1);
+        c.steps[..above]
+            .iter()
+            .any(|s| matches!(s, Step::Dim(_) | Step::PDim(..)))
+    }
+
     /// A packed word under an array: the number of words, the element
     /// bits and the elements per word. A bare packed vector is handled by
     /// `whole_class` and is not this.
@@ -362,7 +387,7 @@ impl<'a> Lw<'a> {
             Some(Step::PDim(n, w)) if *n > 1 => (*n, *w),
             _ => return None,
         };
-        if !c.steps.iter().any(|s| matches!(s, Step::Dim(_))) {
+        if !Self::under_array(c) {
             return None;
         }
         let nwords = c.count / n;
@@ -413,7 +438,7 @@ impl<'a> Lw<'a> {
                     .zip(path)
                     .all(|(a, (f, _))| match (a, f) {
                         (Step::Field(x, _), Some(y)) => x == y,
-                        (Step::Dim(_), None) => true,
+                        (Step::Dim(_) | Step::PDim(..), None) => true,
                         _ => false,
                     })
         })
@@ -1342,13 +1367,25 @@ impl<'a> Lw<'a> {
                     }
                     for (a, b) in Self::cov_runs(&d.cov, c.base, c.count) {
                         let (a, b) = (a - c.base, b - c.base);
+                        // The whole class, a scalar or one packed vector
+                        // under record fields: one assignment.
+                        if a == 0 && b == c.count - 1 && Self::one_part(c) {
+                            let mut pre = String::new();
+                            for s in &c.steps {
+                                if let Step::Field(i, bits) = s {
+                                    Self::select_field(&mut pre, *i, *bits);
+                                }
+                            }
+                            let _ = writeln!(body, "    {}", copy(&pre, *p));
+                            continue;
+                        }
                         // A run of whole packed words (every element of each
                         // word, no partial word at either end): one assignment
                         // per word. A nibble loop over the same leaves does
                         // not compile. A bare packed vector (no array
                         // dimension above the word) already has the
                         // one-assignment path below.
-                        if c.steps.iter().any(|s| matches!(s, Step::Dim(_)))
+                        if Self::under_array(c)
                             && let Some(Step::PDim(n, _)) = c.steps.last()
                             && *n > 1
                             && a % *n == 0
@@ -1362,30 +1399,6 @@ impl<'a> Lw<'a> {
                                 b / *n,
                                 copy(&pre, *p)
                             );
-                            continue;
-                        }
-                        // The whole class, a scalar or one packed vector
-                        // under record fields: one assignment.
-                        if a == 0
-                            && b == c.count - 1
-                            && c.steps
-                                .iter()
-                                .filter(|s| !matches!(s, Step::Field(..)))
-                                .count()
-                                <= 1
-                            && !c.steps.iter().any(|s| matches!(s, Step::Dim(_)))
-                            && matches!(
-                                c.steps.last(),
-                                None | Some(Step::Field(..) | Step::PDim(..))
-                            )
-                        {
-                            let mut pre = String::new();
-                            for s in &c.steps {
-                                if let Step::Field(i, bits) = s {
-                                    Self::select_field(&mut pre, *i, *bits);
-                                }
-                            }
-                            let _ = writeln!(body, "    {}", copy(&pre, *p));
                             continue;
                         }
                         match &elem {

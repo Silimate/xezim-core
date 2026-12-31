@@ -253,9 +253,17 @@ impl<'a> Lw<'a> {
                     return out;
                 }
                 let t = args[1].ty;
-                // The value, once.
-                let r = self.fat_repr(t, loc);
-                let v = if matches!(r, Repr::Arr(..) | Repr::Rec(_) | Repr::Bits(_)) {
+                // The value, once, as `file_put` takes one of its type.
+                let r = self.repr(t, loc);
+                let v = if matches!(r, Repr::Pk(..)) {
+                    self.ex_as(&args[1], &r)
+                } else {
+                    v
+                };
+                let v = if matches!(
+                    r,
+                    Repr::Arr(..) | Repr::Rec(_) | Repr::Pk(..) | Repr::Bits(_)
+                ) {
                     self.tmp += 1;
                     let n = format!("vh_fv{}", self.tmp);
                     self.temps.push((n.clone(), r.sv()));
@@ -265,7 +273,11 @@ impl<'a> Lw<'a> {
                     v
                 };
                 if !self.d.constrained(self.file_elem(args[0].ty)) {
-                    let _ = writeln!(out, "{}vh_fput({}, {}.d.size(), 4);", pad, f, v);
+                    let n = match r {
+                        Repr::Pk(_, n) => n.to_string(),
+                        _ => format!("{}.d.size()", v),
+                    };
+                    let _ = writeln!(out, "{}vh_fput({}, {}, 4);", pad, f, n);
                 }
                 out.push_str(&self.file_put(t, &v, &f, ind, 0, loc));
                 out
@@ -281,9 +293,14 @@ impl<'a> Lw<'a> {
                 let f = self.ex(&args[0]);
                 let t = args[1].ty;
                 let mut out = format!("{}vh_fchk({}, 1);\n", pad, f);
-                // A packed target is read through a struct temporary.
+                // A packed target is read through a temporary: a struct when
+                // the file says how many elements there are.
                 let tr = self.erepr(&args[1]);
-                let fat = self.fat_repr(t, loc);
+                let fat = if args.len() == 3 {
+                    self.fat_repr(t, loc)
+                } else {
+                    self.repr(t, loc)
+                };
                 let (v, back) = if matches!(tr, Repr::Pk(..)) {
                     self.tmp += 1;
                     let n = format!("vh_fv{}", self.tmp);

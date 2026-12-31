@@ -4113,7 +4113,8 @@ impl<'a> Lw<'a> {
             // A composite `out` parameter has the actual's bounds (§4.2.2.2):
             // passed in as well.
             ObjKind::Param(_, Mode::Out)
-                if matches!(r, Repr::Arr(..) | Repr::Rec(_) | Repr::Bits(_)) =>
+                if matches!(r, Repr::Arr(..) | Repr::Rec(_) | Repr::Bits(_))
+                    || self.elem_composite(o.ty) =>
             {
                 vec![format!("inout {} {}", r.sv(), name)]
             }
