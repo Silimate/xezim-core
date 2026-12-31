@@ -2250,7 +2250,8 @@ impl<'a> Lw<'a> {
                     self.tmp += 1;
                     self.temps.push((tmp.clone(), vt));
                     let _ = writeln!(out, "{}{} = {};", pad, tmp, val);
-                    let code = self.drive_path(sig, p, &[], target.ty, &tmp, (&t, &rej, mode), ind);
+                    let code =
+                        self.drive_path(sig, p, &[], target.ty, &tmp, None, (&t, &rej, mode), ind);
                     out.push_str(&code);
                 }
                 None if t == "64'sd0" && self.fast_driver(sig, p) => {
@@ -2295,7 +2296,12 @@ impl<'a> Lw<'a> {
                     }
                     let m = mode.to_string();
                     let st = self.storage_type(target);
-                    let code = self.drive_path(sig, p, path, st, &tmp, (&t, &rej, mode), ind);
+                    let moving = match self.erepr(target) {
+                        Repr::Pk(w, n) if self.is_moving(target) => Some((w, n)),
+                        _ => None,
+                    };
+                    let code =
+                        self.drive_path(sig, p, path, st, &tmp, moving, (&t, &rej, mode), ind);
                     let _ = m;
                     out.push_str(&code);
                 }
@@ -4131,7 +4137,7 @@ impl<'a> Lw<'a> {
         // std_logic_1164).
         self.mark_clocked();
         let mut out = vec![v];
-        let bsv = self.shape(a).map(|b| self.bounds_sv(b));
+        let bsv = self.bounds_of(a);
         for n in ["event", "active", "last_value", "last_event"] {
             if n == "last_event" && !self.d.uses_last_event {
                 continue;

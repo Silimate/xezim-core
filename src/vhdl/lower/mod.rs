@@ -1095,10 +1095,16 @@ impl<'a> Lw<'a> {
                 // An element of a slice of a packed value: one select of
                 // the slice's base (a select of a select is not SV).
                 let (b, extra) = self.pk_slice_base(b);
-                let mut cur = self.ex(b);
-                let mut cr = self.erepr(b);
+                let moving = self.is_moving(b);
+                let mut cur = if moving { self.ex_fat(b) } else { self.ex(b) };
+                let mut cr = if moving {
+                    self.fat_repr(b.ty, &b.loc)
+                } else {
+                    self.erepr(b)
+                };
                 let shape0 = match &extra {
                     Some((_, sb)) => Some(*sb),
+                    None if moving => None,
                     None => self.shape(b),
                 };
                 let (f, l, _) = self.file_line(&h.loc);
@@ -1157,12 +1163,34 @@ impl<'a> Lw<'a> {
                 cur
             }
             HExprKind::Slice(b, r) => {
-                let base = self.ex(b);
                 let br = self.erepr(b);
                 let (f, l, _) = self.file_line(&h.loc);
-                if let Repr::Pk(w, n) = br {
+                if let Repr::Pk(w, n) = br
+                    && !self.is_moving(b)
+                {
                     let bb = self.shape(b).unwrap_or((n - 1, Dir::Downto, 0));
+                    if let Repr::Pk(_, len) = self.erepr(h)
+                        && self.range_bounds(r).is_none()
+                    {
+                        // A constant length at a run-time offset (§8.5).
+                        let base = self.ex(b);
+                        let base = self.as_selectable(base, &br);
+                        let (left, right, _) = self.range_parts(r);
+                        let (bl, brr, bdn) = self.bounds_sv(bb);
+                        let off = format!(
+                            "vh_sx({}, {}, {}, {}, {}, {}, {})",
+                            left,
+                            right,
+                            bl,
+                            brr,
+                            bdn,
+                            sv_string(&f),
+                            l
+                        );
+                        return Self::pk_part_at(&base, w, n, &off, len);
+                    }
                     if let Some(sb) = self.range_bounds(r) {
+                        let base = self.ex(b);
                         let len = bounds_len(sb);
                         if len == 0 {
                             // A null slice: an empty struct.
@@ -1188,24 +1216,7 @@ impl<'a> Lw<'a> {
                         return format!("{}({}, {})", fail, sv_string(&f), l);
                     }
                 }
-                // Bounds known at run time: a slice of the struct.
-                let fat = self.fat_repr(b.ty, &h.loc);
-                let Repr::Arr(name, _) = fat.clone() else {
-                    return "0".into();
-                };
-                let bsv = self.shape(b).map(|x| self.bounds_sv(x));
-                let base = self.coerce(base, &br, &fat, bsv, &h.loc);
-                let (left, right, dn) = self.range_parts(r);
-                format!(
-                    "{}_slice({}, {}, {}, {}, {}, {})",
-                    name,
-                    base,
-                    left,
-                    right,
-                    dn,
-                    sv_string(&f),
-                    l
-                )
+                self.slice_fat(b, r, h)
             }
             HExprKind::Field(b, i) => {
                 if let Some(s) = self.packed_field_expr(b, *i) {
@@ -1267,6 +1278,35 @@ impl<'a> Lw<'a> {
                 format!("vh_new_{}({})", key, x)
             }
         }
+    }
+
+    /// Slice `h` = `b(r)` with bounds known at run time: a slice of the
+    /// struct.
+    fn slice_fat(&mut self, b: &HExpr, r: &HRange, h: &HExpr) -> String {
+        let fat = self.fat_repr(b.ty, &h.loc);
+        let Repr::Arr(name, _) = fat.clone() else {
+            return "0".into();
+        };
+        let (f, l, _) = self.file_line(&h.loc);
+        let base = if self.is_moving(b) {
+            self.ex_fat(b)
+        } else {
+            let base = self.ex(b);
+            let br = self.erepr(b);
+            let bsv = self.shape(b).map(|x| self.bounds_sv(x));
+            self.coerce(base, &br, &fat, bsv, &h.loc)
+        };
+        let (left, right, dn) = self.range_parts(r);
+        format!(
+            "{}_slice({}, {}, {}, {}, {}, {})",
+            name,
+            base,
+            left,
+            right,
+            dn,
+            sv_string(&f),
+            l
+        )
     }
 
     fn range_parts(&mut self, r: &HRange) -> (String, String, String) {
@@ -1833,7 +1873,7 @@ impl<'a> Lw<'a> {
             "&" => {
                 let arrs = (is_arr(self, pt[0]), is_arr(self, pt[1]));
                 if let Repr::Pk(w, n) = self.erepr(h) {
-                    let len = |lw: &mut Self, x: &HExpr| lw.shape(x).map(bounds_len).unwrap_or(0);
+                    let len = |lw: &mut Self, x: &HExpr| lw.arr_len(x).unwrap_or(0);
                     return match arrs {
                         (true, true) => {
                             let (na, nb) = (len(self, &args[0]), len(self, &args[1]));
@@ -1876,17 +1916,7 @@ impl<'a> Lw<'a> {
                         }
                     };
                 }
-                let n = self.arr_name(ty, &loc);
-                let (il, idn) = self.index_left_dir(ty);
-                let il = self.scalar_lit(&Value::Int(il), &Repr::I64);
-                let x = if arrs.0 { self.ex_fat(&args[0]) } else { self.ex(&args[0]) };
-                let y = if arrs.1 { self.ex_fat(&args[1]) } else { self.ex(&args[1]) };
-                match arrs {
-                    (true, true) => format!("{}_cat({}, {})", n, x, y),
-                    (true, false) => format!("{}_cat_ae({}, {}, {}, {})", n, x, y, il, idn as u8),
-                    (false, true) => format!("{}_cat_ea({}, {}, {}, {})", n, x, y, il, idn as u8),
-                    (false, false) => format!("{}_cat_ee({}, {}, {}, {})", n, x, y, il, idn as u8),
-                }
+                self.cat_fat(args, h)
             }
             _ => {
                 let (x, y) = (self.ex(&args[0]), self.ex(&args[1]));
@@ -1923,6 +1953,37 @@ impl<'a> Lw<'a> {
                     }
                 }
             }
+        }
+    }
+
+    /// `a & b` (§9.2.5) as a struct.
+    fn cat_fat(&mut self, args: &[HExpr], h: &HExpr) -> String {
+        let n = self.arr_name(h.ty, &h.loc);
+        let (il, idn) = self.index_left_dir(h.ty);
+        let il = self.scalar_lit(&Value::Int(il), &Repr::I64);
+        let HExprKind::Call(s, _) = &h.kind else {
+            unreachable!("not a concatenation");
+        };
+        let params = self.d.subprograms[*s].params.clone();
+        let arr: Vec<bool> = params
+            .iter()
+            .map(|p| self.ndims(self.d.objects[*p].ty) >= 1)
+            .collect();
+        let x = if arr[0] {
+            self.ex_fat(&args[0])
+        } else {
+            self.ex(&args[0])
+        };
+        let y = if arr[1] {
+            self.ex_fat(&args[1])
+        } else {
+            self.ex(&args[1])
+        };
+        match (arr[0], arr[1]) {
+            (true, true) => format!("{}_cat({}, {})", n, x, y),
+            (true, false) => format!("{}_cat_ae({}, {}, {}, {})", n, x, y, il, idn as u8),
+            (false, true) => format!("{}_cat_ea({}, {}, {}, {})", n, x, y, il, idn as u8),
+            (false, false) => format!("{}_cat_ee({}, {}, {}, {})", n, x, y, il, idn as u8),
         }
     }
 
@@ -3242,6 +3303,18 @@ impl<'a> Lw<'a> {
                     Some((_, sb)) => Some(*sb),
                     None => self.shape(b),
                 };
+                if let Repr::Pk(w, n) = cr
+                    && let [ix] = idx.as_slice()
+                    && self.is_moving(b)
+                    && let Some((bl, br, bdn)) = self.bounds_of(b)
+                {
+                    let i = self.ex(ix);
+                    let set = self.pk_set_fn(w, n);
+                    return format!(
+                        "{pad}{cur} = {set}({cur}, vh_ix({i}, {bl}, {br}, {bdn}, {f}, {l}), {value});\n",
+                        f = sv_string(&f),
+                    );
+                }
                 for (k, ix) in idx.iter().enumerate() {
                     let i = self.ex(ix);
                     match cr.clone() {
@@ -3280,8 +3353,11 @@ impl<'a> Lw<'a> {
                 let base = self.ex(b);
                 let br = self.erepr(b);
                 if let Repr::Pk(w, n) = br {
+                    let moving = self.is_moving(b);
                     let bb = self.shape(b).unwrap_or((n - 1, Dir::Downto, 0));
-                    if let Some(sb) = self.range_bounds(r) {
+                    if let Some(sb) = self.range_bounds(r)
+                        && !moving
+                    {
                         let len = bounds_len(sb);
                         if len == 0 {
                             return String::new();
@@ -3308,13 +3384,28 @@ impl<'a> Lw<'a> {
                             l
                         );
                     }
+                    let bsv = match moving {
+                        true => self.bounds_of(b).unwrap_or_else(|| self.bounds_sv(bb)),
+                        false => self.bounds_sv(bb),
+                    };
+                    if let Repr::Pk(_, len) = self.erepr(target) {
+                        // A constant length at a run-time offset (§8.5).
+                        let (left, _, _) = self.range_parts(r);
+                        let put = self.pk_put_at_fn(w, n, len);
+                        return format!(
+                            "{pad}{base} = {put}({base}, {left}, {value}, {bl}, {brr}, {bdn}, {f}, {l});\n",
+                            bl = bsv.0,
+                            brr = bsv.1,
+                            bdn = bsv.2,
+                            f = sv_string(&f),
+                        );
+                    }
                     // A slice with run-time bounds of a packed variable:
                     // through the struct (the value is a struct too).
                     let fat = self.fat_repr(b.ty, &loc);
                     let Repr::Arr(name, _) = fat.clone() else {
                         return String::new();
                     };
-                    let bsv = self.bounds_sv(bb);
                     let bf = self.coerce(base.clone(), &br, &fat, Some(bsv.clone()), &loc);
                     let (left, _, _) = self.range_parts(r);
                     let put = format!(
@@ -3888,7 +3979,7 @@ impl<'a> Lw<'a> {
                         self.temps.push((t.clone(), pr.sv()));
                         let v = self.ex_as(x, &pr);
                         let _ = writeln!(before, "{}{} = {};", pad, t, v);
-                        let bsv = self.shape(x).map(|b| self.bounds_sv(b));
+                        let bsv = self.bounds_of(x);
                         let back = self.coerce(t.clone(), &pr, &ar, bsv, loc);
                         after.push_str(&self.assign_to(x, back, ind));
                         a.push(t);

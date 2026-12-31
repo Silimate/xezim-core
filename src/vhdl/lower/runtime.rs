@@ -289,6 +289,16 @@ pub const COMMON: &str = r#"
     end
     return dn ? l - i : i - l;
   endfunction
+  // The storage offset of slice left..right of an array l..r, both checked.
+  function automatic longint vh_sx(longint left, longint right, longint l, longint r, bit dn, string file, int line);
+    longint off;
+    if (dn ? (left > l || right < r) : (left < l || right > r)) begin
+      off = vh_ix(left, l, r, dn, file, line);
+      void'(vh_ix(right, l, r, dn, file, line));
+      return off;
+    end
+    return dn ? l - left : left - l;
+  endfunction
 "#;
 
 /// The matching operators (§9.2.3) on STD_ULOGIC codes (`U X 0 1 Z W L H -`

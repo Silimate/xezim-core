@@ -751,7 +751,19 @@ impl<'a> Lw<'a> {
         if guarded {
             body.push_str("    if (nl) begin vh_fatal(\"a null transaction to a signal also assigned by parts is not supported\"); return; end\n");
         }
-        self.emit_leaves(s, p, ty, "v", &mut Vec::new(), None, None, &mut body, 4, 0);
+        self.emit_leaves(
+            s,
+            p,
+            ty,
+            "v",
+            &mut Vec::new(),
+            None,
+            None,
+            None,
+            &mut body,
+            4,
+            0,
+        );
         let _ = write!(
             out,
             "  // The whole signal: every leaf.\n  function automatic void vh_drv_{s}_{p}({t} v, longint after, longint rej, int mode{g});\n{body}  endfunction\n",
@@ -767,7 +779,8 @@ impl<'a> Lw<'a> {
     /// Code adding a transaction for every scalar leaf of value `val` of
     /// type `t`, at path `path` (SV offsets) of signal `s`; `slice_start`
     /// shifts the offsets of the value's first dimension (a slice target,
-    /// whose value has `slice_len` elements when static).
+    /// whose value has `slice_len` elements when static; `moving`: the
+    /// element bits and length of a packed value at a run-time offset).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_leaves(
         &mut self,
@@ -778,6 +791,7 @@ impl<'a> Lw<'a> {
         path: &mut Vec<(Option<usize>, String)>,
         slice_start: Option<String>,
         slice_len: Option<i64>,
+        moving: Option<(u32, i64)>,
         out: &mut String,
         ind: usize,
         depth: usize,
@@ -852,7 +866,19 @@ impl<'a> Lw<'a> {
                 // Fields as stored (an unconstrained element is a struct).
                 for (i, ft) in self.field_storage(t).into_iter().enumerate() {
                     path.push((Some(i), String::new()));
-                    self.emit_leaves(s, p, ft, &format!("{}.f{}", val, i), path, None, None, out, ind, depth);
+                    self.emit_leaves(
+                        s,
+                        p,
+                        ft,
+                        &format!("{}.f{}", val, i),
+                        path,
+                        None,
+                        None,
+                        None,
+                        out,
+                        ind,
+                        depth,
+                    );
                     path.pop();
                 }
             }
@@ -866,6 +892,7 @@ impl<'a> Lw<'a> {
                 // A packed value: `pk_n` elements (a slice target's value has
                 // the slice's length, `slice_len`).
                 let pk = match self.repr(t, &self.d.objects[0].loc.clone()) {
+                    _ if moving.is_some() => moving,
                     Repr::Pk(w, n) => Some((w, slice_len.unwrap_or(n))),
                     _ => None,
                 };
@@ -969,7 +996,19 @@ impl<'a> Lw<'a> {
                         None => format!("{}.d[{}]", v, iv),
                     };
                 }
-                self.emit_leaves(s, p, e, &v, path, None, None, out, ind + 2 * opened, depth + 1);
+                self.emit_leaves(
+                    s,
+                    p,
+                    e,
+                    &v,
+                    path,
+                    None,
+                    None,
+                    None,
+                    out,
+                    ind + 2 * opened,
+                    depth + 1,
+                );
                 for _ in 0..ndim {
                     path.pop();
                 }
@@ -1485,6 +1524,7 @@ impl<'a> Lw<'a> {
                 // is not a select.
                 let mut value = match bounds {
                     Some(_) => String::new(),
+                    None if self.is_moving(b) => self.ex_fat(b),
                     None => self.ex(b),
                 };
                 for (k, x) in idx.iter().enumerate() {
@@ -1549,7 +1589,11 @@ impl<'a> Lw<'a> {
                 let mut off = match bounds {
                     Some(bnd) => self.pk_off(&left, bnd, &t.loc),
                     None => {
-                        let bv = self.ex(b);
+                        let bv = if self.is_moving(b) {
+                            self.ex_fat(b)
+                        } else {
+                            self.ex(b)
+                        };
                         format!(
                             "vh_ix({}, {b}.l, {b}.r, {b}.dn, {}, {})",
                             left,
@@ -1706,7 +1750,7 @@ impl<'a> Lw<'a> {
     }
 
     /// The transactions of an assignment of `val` (of type `t`) to path
-    /// `path` of signal `s` by process `p`.
+    /// `path` of signal `s` by process `p`; `moving` as in `emit_leaves`.
     pub(super) fn drive_path(
         &mut self,
         s: usize,
@@ -1714,6 +1758,7 @@ impl<'a> Lw<'a> {
         path: &[DSel],
         t: TypeId,
         val: &str,
+        moving: Option<(u32, i64)>,
         timing: (&str, &str, i32),
         ind: usize,
     ) -> String {
@@ -1736,8 +1781,23 @@ impl<'a> Lw<'a> {
         }
         let mut body = String::new();
         let (after, rej, mode) = timing;
-        let saved = std::mem::replace(&mut self.leaf_zero, after == "64'sd0" && rej == "64'sd0" && mode == 1);
-        self.emit_leaves(s, p, t, val, &mut prefix, slice_start, slice_len, &mut body, ind + 2, 0);
+        let saved = std::mem::replace(
+            &mut self.leaf_zero,
+            after == "64'sd0" && rej == "64'sd0" && mode == 1,
+        );
+        self.emit_leaves(
+            s,
+            p,
+            t,
+            val,
+            &mut prefix,
+            slice_start,
+            slice_len,
+            moving,
+            &mut body,
+            ind + 2,
+            0,
+        );
         self.leaf_zero = saved;
         if self.pending_slot_drivers.contains(&(s, p)) {
             // The timing values are compile-time zero and none of the
