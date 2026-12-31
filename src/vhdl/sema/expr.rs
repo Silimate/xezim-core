@@ -594,7 +594,7 @@ impl Design {
     fn op_result_types(&mut self, r: RegionId, op: &str, sets: &[TypeSet], out: &mut TypeSet) {
         for sym in self.lookup(r, &format!("\"{}\"", op)) {
             if let Sym::Sub(id) = sym
-                && self.subprograms[id].params.len() == sets.len()
+                && self.own_params(id).len() == sets.len()
                 && let Some(rt) = self.subprograms[id].ret
             {
                 let ok = self.subprograms[id]
@@ -1266,12 +1266,12 @@ impl Design {
 
     pub fn same_profile_pub(&self, a: SubId, b: SubId) -> bool {
         let (sa, sb) = (&self.subprograms[a], &self.subprograms[b]);
-        sa.params.len() == sb.params.len()
+        let (pa, pb) = (self.own_params(a), self.own_params(b));
+        pa.len() == pb.len()
             && sa.ret.map(|t| self.base(t)) == sb.ret.map(|t| self.base(t))
-            && sa
-                .params
+            && pa
                 .iter()
-                .zip(&sb.params)
+                .zip(pb)
                 .all(|(x, y)| self.base(self.objects[*x].ty) == self.base(self.objects[*y].ty))
     }
 
@@ -1284,7 +1284,7 @@ impl Design {
     }
 
     fn arity_ok(&self, id: SubId, args: &[ast::Assoc]) -> bool {
-        let n = self.subprograms[id].params.len();
+        let n = self.own_params(id).len();
         args.len() <= n && self.min_args(id) <= args.len()
     }
 
@@ -1305,7 +1305,7 @@ impl Design {
             };
             match &a.formal {
                 None => {
-                    if pos >= params.len() {
+                    if pos >= self.own_params(id).len() {
                         return None;
                     }
                     out[pos] = Some(e);
@@ -1584,7 +1584,7 @@ impl Design {
             .lookup(r, key)
             .into_iter()
             .filter_map(|s| match s {
-                Sym::Sub(id) if self.subprograms[id].params.len() == operands.len() => Some(id),
+                Sym::Sub(id) if self.own_params(id).len() == operands.len() => Some(id),
                 _ => None,
             })
             .collect();
