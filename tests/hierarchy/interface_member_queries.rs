@@ -339,6 +339,22 @@ module top; other o (); mid m (); endmodule",
     );
 }
 
+/// §23.10: the value passed to a parameter is that of the instantiating
+/// scope, which has the variable.
+#[test]
+fn a_parameter_value_is_queried_where_it_is_written() {
+    check(
+        "\
+module leaf #(parameter int W = 1) (); logic [W-1:0] w; endmodule
+module dut; logic [2:0] v [4];
+  leaf #(.W($size(v))) a (); leaf #($size(v, 2) + 2) b ();
+  leaf #(.W($bits(v) > 4 ? 6 : 11)) c (); leaf #(.W($clog2($dimensions(v)) + 1)) d ();
+endmodule
+module top; dut d (); endmodule",
+        &[("d.a.w", 4), ("d.b.w", 5), ("d.c.w", 6), ("d.d.w", 2)],
+    );
+}
+
 /// §13.3, §13.4: the arguments and the result of a subroutine are sized in
 /// the scope that declares it.
 #[test]
