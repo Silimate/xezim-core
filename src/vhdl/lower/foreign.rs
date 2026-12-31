@@ -15,7 +15,9 @@
 //! | STRING, mode `in` | a pointer to `struct { char *base; struct { int left, right; char dir; unsigned len; } *bounds; }`, `dir` 0 for `to` and 1 for `downto` |
 //!
 //! An `out` vector is passed by reference: an element that C doesn't write
-//! keeps the actual's value. The bytes are the words of a DPI `bit` vector,
+//! keeps the actual's value. A parameter of mode `in` can't be updated
+//! (§4.2.2.1), and C gets a copy of an array: when C has changed the copy, the
+//! run stops, as the result would be lost. The bytes are the words of a DPI `bit` vector,
 //! whose lowest byte comes first in memory on every little-endian host.
 //!
 //! The import is not declared `pure`, whatever the VHDL declaration says
@@ -131,6 +133,15 @@ impl<'a> Lw<'a> {
         self.d.types[t].name.clone()
     }
 
+    /// The message when C has changed its copy of parameter `o` of mode `in`.
+    fn foreign_changed(&self, sub: &str, o: &ObjInfo) -> String {
+        let (file, line, _) = self.file_line(&o.loc);
+        sv_string(&format!(
+            "foreign subprogram '{}': C changed parameter '{}' of mode in at {}:{}",
+            sub, o.name, file, line
+        ))
+    }
+
     /// The import of C function `c` with the parameters `sig`: one for all
     /// calls with the same ones.
     fn foreign_import(&mut self, c: &str, ret: &str, sig: &str) -> String {
@@ -185,11 +196,15 @@ impl<'a> Lw<'a> {
                 }
                 Some(Pass::Bytes { n, out }) => {
                     self.foreign_bytes(n);
-                    let dir = if out { "inout" } else { "input" };
-                    sig.push(format!("{} bit [{}:0] a{}", dir, 8 * n - 1, k));
+                    sig.push(format!("inout bit [{}:0] a{}", 8 * n - 1, k));
                     let _ = writeln!(decls, "    bit [{}:0] vh_c{};", 8 * n - 1, k);
                     let _ = writeln!(before, "    vh_c{} = vh_to_c{}({});", k, n, name);
-                    if out {
+                    if !out {
+                        let msg = self.foreign_changed(&info.name, &o);
+                        let _ = writeln!(decls, "    bit [{}:0] vh_d{};", 8 * n - 1, k);
+                        let _ = writeln!(before, "    vh_d{k} = vh_c{k};");
+                        let _ = writeln!(after, "    if (vh_d{k} != vh_c{k}) vh_fatal({msg});");
+                    } else {
                         let (file, line, _) = self.file_line(&o.loc);
                         let msg = sv_string(&format!(
                             "{} stored no STD_ULOGIC position in an element of '{}' at {}:{}",
@@ -207,9 +222,10 @@ impl<'a> Lw<'a> {
                     sig.push(format!("input vh_c_str a{}", k));
                     let _ = writeln!(decls, "    vh_c_str vh_c{};", k);
                     let _ = writeln!(before, "    vh_c_str_new({}, vh_c{});", name, k);
+                    let msg = self.foreign_changed(&info.name, &o);
                     let _ = writeln!(
                         after,
-                        "    vh_c_free(vh_c{k}.base);\n    vh_c_free(vh_c{k}.bounds);"
+                        "    if (!vh_c_str_kept({name}, vh_c{k})) vh_fatal({msg});\n    vh_c_free(vh_c{k}.base);\n    vh_c_free(vh_c{k}.bounds);"
                     );
                     args.push(format!("vh_c{}", k));
                 }
@@ -317,6 +333,7 @@ const FOREIGN_TEXT: &str = r#"  typedef struct { int left; int right; byte unsig
   import "DPI-C" malloc = function chandle vh_c_malloc(input longint unsigned n);
   import "DPI-C" free = function void vh_c_free(input chandle p);
   import "DPI-C" memcpy = function chandle vh_c_copy(input chandle to, input byte unsigned from[], input longint unsigned n);
+  import "DPI-C" memcmp = function int vh_c_cmp(input chandle a, input byte unsigned b[], input longint unsigned n);
   import "DPI-C" memmove = function chandle vh_c_copy_bounds(input chandle to, input vh_c_bounds from, input longint unsigned n);
   function automatic void vh_c_str_new(input vh_a_u8 s, output vh_c_str c);
     vh_c_bounds b;
@@ -332,5 +349,10 @@ const FOREIGN_TEXT: &str = r#"  typedef struct { int left; int right; byte unsig
     if (c.base == null || c.bounds == null) vh_fatal("out of memory");
     if (t.size() != 0) p = vh_c_copy(c.base, t, t.size());
     p = vh_c_copy_bounds(c.bounds, b, 16);
+  endfunction
+  function automatic bit vh_c_str_kept(input vh_a_u8 s, input vh_c_str c);
+    byte unsigned t[];
+    t = s.d;
+    return t.size() == 0 || vh_c_cmp(c.base, t, t.size()) == 0;
   endfunction
 "#;
