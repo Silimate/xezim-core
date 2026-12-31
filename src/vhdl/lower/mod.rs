@@ -3517,6 +3517,9 @@ impl<'a> Lw<'a> {
                         Some(true) => (String::new(), "1".to_string()),
                         None => self.condition(c, ind),
                     };
+                    // §10.8: a condition is evaluated only when the ones
+                    // before it are false. The temporaries of an `elsif` go
+                    // into the `else`, with the test nested after them.
                     let mut lead = if n == 0 { "" } else { "end else " };
                     if n > 0 && !pre.is_empty() {
                         let _ = writeln!(out, "{}end else begin", pad);
@@ -3613,6 +3616,8 @@ impl<'a> Lw<'a> {
             let x = self.ex(expr);
             let name = self.arr_name(expr.ty, &expr.loc);
             let fat = self.fat_repr(expr.ty, &expr.loc);
+            // §10.9: the expression is evaluated once, before any choice is
+            // compared, so its temporaries come before the first test.
             let mut heads = Vec::new();
             for (choices, _) in alts {
                 let mut conds = Vec::new();
@@ -3644,6 +3649,7 @@ impl<'a> Lw<'a> {
             return out;
         }
         let x = self.ex(expr);
+        // As above (§10.9): the temporaries come before the `case`.
         let mut heads = Vec::new();
         for (choices, _) in alts {
             let mut labels = Vec::new();
@@ -3713,6 +3719,8 @@ impl<'a> Lw<'a> {
                 if pre.is_empty() {
                     let _ = writeln!(out, "{}while ({}) begin", pad, cv);
                 } else {
+                    // §10.10: the condition is evaluated before each turn,
+                    // and so are its temporaries.
                     let _ = writeln!(out, "{}forever begin", pad);
                     out.push_str(&pre);
                     let _ = writeln!(out, "{}  if (!({})) break;", pad, cv);
@@ -4190,7 +4198,8 @@ impl<'a> Lw<'a> {
     /// A condition, and the statements to run each time just before it is
     /// tested (the temporaries that hold an array element or a function's
     /// result to select from). They belong neither in the branch that the
-    /// condition guards nor before the conditions that come first.
+    /// condition guards nor before the conditions that come first (§10.2,
+    /// §10.3, §10.8, §10.10).
     pub(super) fn condition(&mut self, c: &HExpr, ind: usize) -> (String, String) {
         let mark = self.pre_stmts.len();
         let cv = self.ex(c);

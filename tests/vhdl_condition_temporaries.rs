@@ -139,9 +139,9 @@ fn wait_until_reads_the_element_at_each_event() {
         &sv,
         &[
             "wait (vh_go[",
-            "~ = ",
             "if (vh_tmoh[",
-            "((~[3:0] == 3))) break;",
+            "]) break;\n~ = ",
+            "if ((~[3:0] == 3)) break;",
         ],
     );
 }
