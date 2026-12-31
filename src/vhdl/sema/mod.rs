@@ -534,12 +534,24 @@ impl Design {
 
     /// Whether one of `decls` is a homograph of `s` (§12.3): a subprogram of
     /// the same name with the same parameter and result type profile
-    /// (§4.5.1), whatever its parameters are called.
+    /// (§4.5.1), whatever its parameters are called. An enumeration literal
+    /// has the profile of a function without parameters that returns its
+    /// type (§5.2.2.1).
     fn has_homograph(&self, decls: &[Sym], s: &Sym) -> bool {
-        let Sym::Sub(new) = s else { return false };
-        decls
-            .iter()
-            .any(|d| matches!(d, Sym::Sub(old) if self.same_profile(*old, *new)))
+        decls.iter().any(|d| match (d, s) {
+            (Sym::Sub(a), Sym::Sub(b)) => self.same_profile(*a, *b),
+            (Sym::EnumLit(t, _), Sym::Sub(f)) | (Sym::Sub(f), Sym::EnumLit(t, _)) => {
+                self.own_params(*f).is_empty() && self.returns(*f, *t)
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether `f` is a function whose result has the base type of `t`.
+    fn returns(&self, f: SubId, t: TypeId) -> bool {
+        self.subprograms[f]
+            .ret
+            .is_some_and(|r| self.base(r) == self.base(t))
     }
 
     /// The base types whose predefined operator `op` (without quotes) is

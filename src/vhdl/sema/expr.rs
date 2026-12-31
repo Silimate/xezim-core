@@ -1183,17 +1183,18 @@ impl Design {
             // parameters is (§5.2): only the functions that a call
             // without arguments fits compete with it (§12.5).
             subs.retain(|c| self.subprograms[*c].is_function && self.min_args(*c) == 0);
+            // `lookup` leaves out hidden homographs, so where a literal and
+            // a function of one type are left, neither is preferred.
             let fits = |t: TypeId| expect.is_none_or(|e| self.base(e) == self.base(t));
-            let lit = syms
-                .iter()
-                .position(|s| matches!(s, Sym::EnumLit(t, _) if fits(*t)));
-            let fun = syms.iter().position(|s| {
-                matches!(s, Sym::Sub(c) if subs.contains(c)
-                    && self.subprograms[*c].ret.is_some_and(fits))
-            });
-            // Of a literal and a function of one type, the inner declaration
-            // hides the outer one (§12.3); `syms` has the inner one first.
-            if fun.is_none() || expect.is_some() && lit.is_some() && lit < fun {
+            let returns = |t: TypeId| subs.iter().any(|f| self.returns(*f, t));
+            if lits.iter().any(|(t, _)| fits(*t) && returns(*t)) {
+                self.error(
+                    n.span.clone(),
+                    format!("ambiguous call of {}", name_text(n)),
+                );
+                return None;
+            }
+            if !expect.map_or(!subs.is_empty(), returns) {
                 return self.pick_enum_lit(&lits, expect, &name_text(n), n.span.clone());
             }
         }
