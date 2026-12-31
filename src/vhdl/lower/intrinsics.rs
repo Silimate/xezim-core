@@ -4,7 +4,8 @@
 //! '1' the result is plain binary arithmetic, so a wrapper computes it
 //! natively and calls the specialised body for anything else (a truncation,
 //! whose warning and result stay those of the IEEE source). numeric_bit
-//! values have no metavalues, so their arithmetic is native.
+//! values have no metavalues, so their arithmetic is native. Shifts, RESIZE,
+//! TO_HSTRING and the reductions are native for every element value.
 //!
 //! A std_ulogic element is its position (`U X 0 1 Z W L H -` = 0..8) in 4
 //! bits. 'L' and 'H' are '0' and '1' with bit 2 set; clearing it is TO_01.
@@ -15,6 +16,7 @@
 //! The specialised body does that with an interpreted TO_01 loop, which is
 //! about a millisecond for an 8-bit compare.
 
+use std::cmp::Ordering;
 use std::fmt::Write as _;
 
 use super::{Lw, Repr};
@@ -336,6 +338,15 @@ impl<'a> Lw<'a> {
                 let (x, y) = (self.ex_as(&args[0], &r), self.ex_as(&args[1], &r));
                 Some(format!("{}({}, {})", f, x, y))
             }
+            [Cls::UlVec] if logical => self.reduction(name, &args[0]),
+            [Cls::UlVec] if name == "to_hstring" => {
+                let Repr::Pk(4, n) = self.erepr(&args[0]) else {
+                    return None;
+                };
+                let f = self.hex_fn(n);
+                let x = self.ex(&args[0]);
+                Some(format!("vh_str({}({}))", f, x))
+            }
             [Cls::UlVec] if name == "not" => {
                 let Repr::Pk(4, n) = self.erepr(&args[0]) else {
                     return None;
@@ -361,8 +372,113 @@ impl<'a> Lw<'a> {
         }
     }
 
+    /// A reduction operator on a packed vector, or on a slice of one whose
+    /// length is only known at run time: the elements outside the slice are
+    /// then replaced by one that does not change the result.
+    fn reduction(&mut self, name: &str, a: &HExpr) -> Option<String> {
+        let (op, inv) = match name {
+            "nand" => ("and", true),
+            "nor" => ("or", true),
+            "xnor" => ("xor", true),
+            _ => (name, false),
+        };
+        let (n, x) = if let Repr::Pk(4, n) = self.erepr(a) {
+            (n, self.ex(a))
+        } else {
+            let HExprKind::Slice(b, r) = &a.kind else {
+                return None;
+            };
+            let Repr::Pk(4, n) = self.erepr(b) else {
+                return None;
+            };
+            if r.of_obj.is_some() || self.is_moving(b) || self.range_bounds(r).is_some() {
+                return None;
+            }
+            let bb = self.shape(b).filter(|bb| bb.1 == r.dir)?;
+            let (left, right, _) = self.range_parts(r);
+            let (bl, br, bdn) = self.bounds_sv(bb);
+            let (f, l, _) = self.file_line(&a.loc);
+            let win = self.window_fn(n, if op == "and" { '3' } else { '2' });
+            let v = self.ex(b);
+            let file = super::sv_string(&f);
+            (
+                n,
+                format!("{win}({v}, {left}, {right}, {bl}, {br}, {bdn}, {file}, {l})"),
+            )
+        };
+        let f = format!("vh_red_{}{}", op, n);
+        if self.pk_fns.insert(f.clone()) {
+            // '1'/'H' are the codes with bits 0 and 1, '0'/'L' those with bit
+            // 1 only; 'U' is 0, and gives 'U' where nothing decides.
+            let (one, two) = (nib_pat(n, '1'), nib_pat(n, '2'));
+            let fast = match op {
+                "or" => format!(
+                    "    if ((v & (v >> 1) & {one}) != 0) return 3;\n    if ((v & {two}) == {two}) return 2;\n"
+                ),
+                "and" => format!(
+                    "    if ((~v & (v >> 1) & {one}) != 0) return 2;\n    if ((v & {two}) == {two}) return 3;\n"
+                ),
+                _ => format!("    if ((v & {two}) == {two}) return (^(v & {one})) ? 3 : 2;\n"),
+            };
+            let _ = write!(
+                self.type_defs,
+                "  function automatic byte unsigned {f}(bit [{hi}:0] v);\n{fast}    if (((v | (v >> 1) | (v >> 2) | (v >> 3)) & {one}) != {one}) return 0;\n    return 1;\n  endfunction\n",
+                hi = 4 * n - 1,
+            );
+        }
+        let v = format!("{}({})", f, x);
+        Some(if inv { format!("vh_ul_not({})", v) } else { v })
+    }
+
+    /// The function giving slice `left..right` of an `n`-element vector with
+    /// bounds `l..r` at the right end, the other elements `fill`; its checks
+    /// are those of the struct's `_slice`.
+    fn window_fn(&mut self, n: i64, fill: char) -> String {
+        let f = format!("vh_win{}_{}", fill, n);
+        if self.pk_fns.insert(f.clone()) {
+            let _ = write!(
+                self.type_defs,
+                "  function automatic bit [{hi}:0] {f}(bit [{hi}:0] v, longint left, longint right, longint l, longint r, bit dn, string file, int line);\n    bit [{hi}:0] m;\n    longint len, off;\n    len = dn ? left - right + 1 : right - left + 1;\n    if (len <= 0) return {pat};\n    off = vh_sx(left, right, l, r, dn, file, line);\n    if (len >= {n}) return v;\n    m = 0;\n    m = (~m) << (4 * len);\n    return ((v >> (4 * ({n} - off - len))) & ~m) | (m & {pat});\n  endfunction\n",
+                hi = 4 * n - 1,
+                pat = nib_pat(n, fill),
+            );
+        }
+        f
+    }
+
+    /// The function giving TO_HSTRING of an `n`-element vector: a digit for
+    /// four values '0'/'1' (or 'L'/'H'), 'Z' for four 'Z', else 'X'; padded
+    /// on the left with '0', or with 'Z' when the left element is one.
+    fn hex_fn(&mut self, n: i64) -> String {
+        let f = format!("vh_hex{}", n);
+        if self.pk_fns.insert(f.clone()) {
+            let d = (n + 3) / 4;
+            let pad = 4 * d - n;
+            let fill = if pad > 0 {
+                format!(
+                    "{{(v[{hi}:{lo}] == 4) ? {z} : {o}, v}}",
+                    hi = 4 * n - 1,
+                    lo = 4 * n - 4,
+                    z = nib_pat(pad, '4'),
+                    o = nib_pat(pad, '2')
+                )
+            } else {
+                "v".to_string()
+            };
+            let _ = write!(
+                self.type_defs,
+                "  function automatic string {f}(bit [{hi}:0] v);\n    bit [{ph}:0] p;\n    bit [{rh}:0] r;\n    bit [15:0] q;\n    int x;\n    p = {fill};\n    for (int k = 0; k < {d}; k++) begin\n      q = p[16 * k +: 16];\n      if ((q & 16'haaaa) == 16'h2222) begin\n        x = {{q[12], q[8], q[4], q[0]}};\n        r[8 * k +: 8] = x < 10 ? 48 + x : 55 + x;\n      end else r[8 * k +: 8] = q == 16'h4444 ? 90 : 88;\n    end\n    return string'(r);\n  endfunction\n",
+                hi = 4 * n - 1,
+                ph = 16 * d - 1,
+                rh = 8 * d - 1,
+            );
+        }
+        f
+    }
+
     /// numeric_std (`bit_elem` false) and numeric_bit (`true`): `+`, `-`,
-    /// the relational operators, TO_INTEGER, TO_UNSIGNED and TO_SIGNED.
+    /// `*`, the relational operators, the shifts, RESIZE, TO_INTEGER,
+    /// TO_UNSIGNED and TO_SIGNED; TO_HSTRING of UNSIGNED.
     fn intrinsic_numeric(
         &mut self,
         s: SubId,
@@ -382,9 +498,18 @@ impl<'a> Lw<'a> {
         };
         let signed = |c: Cls| matches!(c, Cls::S | Cls::BitS);
         let rel = matches!(name, "=" | "/=" | "<" | "<=" | ">" | ">=");
-        let arith = matches!(name, "+" | "-");
+        let arith = matches!(name, "+" | "-" | "*");
         let shift = matches!(name, "shift_left" | "shift_right");
-        if !(arith || rel || shift || matches!(name, "to_integer" | "to_unsigned" | "to_signed"))
+        // These only move elements: the operand's value is not wanted.
+        let moves = shift || name == "resize";
+        if name == "to_hstring" && cls == [Cls::U] {
+            // TO_HSTRING(STD_ULOGIC_VECTOR(value)).
+            return self.intrinsic_1164(s, name, &[Cls::UlVec], args);
+        }
+        if !(arith
+            || rel
+            || shift
+            || matches!(name, "resize" | "to_integer" | "to_unsigned" | "to_signed"))
             || args.len() > 2
             || args.len() != cls.len()
         {
@@ -421,6 +546,16 @@ impl<'a> Lw<'a> {
         // std_logic vector formals, so a metavalue can return before the body.
         let mut weak: Vec<(&str, i64)> = Vec::new();
         let names = ["a", "b"];
+        // The length operands are taken to: the longest one's, for `*` the
+        // sum (an integer has the length of the vector). Signed operands are
+        // 64-bit numbers up to 63, else sign-extended vectors.
+        let len = |i: usize| ns.get(i).copied().flatten();
+        let (n0, n1) = (
+            len(0).or(len(1)).unwrap_or(1),
+            len(1).or(len(0)).unwrap_or(1),
+        );
+        let tw = if name == "*" { n0 + n1 } else { n0.max(n1) };
+        let wide = (arith || rel) && tw > 63 && cls.iter().any(|c| signed(*c));
         for (i, (c, a)) in cls.iter().zip(args).enumerate() {
             let nm = names[i];
             match ns[i] {
@@ -437,7 +572,21 @@ impl<'a> Lw<'a> {
                         val.push(format!("x{}", nm));
                         decl.push_str(&format!("    x{} = {}({});\n", nm, cf, src));
                     }
-                    if signed(*c) {
+                    if signed(*c) && wide {
+                        let _ = writeln!(decls, "    bit [{}:0] s{};", tw - 1, nm);
+                        let v = &val[i];
+                        let _ = if n < tw {
+                            writeln!(
+                                decl,
+                                "    s{nm} = {{{{{k}{{{v}[{m}]}}}}, {v}}};",
+                                k = tw - n,
+                                m = n - 1
+                            )
+                        } else {
+                            writeln!(decl, "    s{nm} = {v};")
+                        };
+                        val[i] = format!("s{}", nm);
+                    } else if signed(*c) && !moves {
                         // As a 64-bit two's complement number.
                         if n > 63 {
                             return None;
@@ -457,10 +606,30 @@ impl<'a> Lw<'a> {
                 }
                 None => {
                     formals.push(format!("longint {}", nm));
-                    val.push(nm.to_string());
+                    val.push(if wide && tw > 64 {
+                        format!("{{{{{}{{{nm}[63]}}}}, {nm}}}", tw - 64)
+                    } else {
+                        nm.to_string()
+                    });
                 }
             }
         }
+        if wide && rel {
+            // Two's complement numbers in the order of unsigned ones.
+            for (i, v) in val.iter_mut().enumerate() {
+                let _ = writeln!(decls, "    bit [{}:0] o{};", tw - 1, names[i]);
+                let _ = writeln!(
+                    decl,
+                    "    o{nm} = {v}; o{nm}[{m}] = ~o{nm}[{m}];",
+                    nm = names[i],
+                    m = tw - 1
+                );
+                *v = format!("o{}", names[i]);
+            }
+        }
+        // `+`, `-` and `*` of an operand with a metavalue: every element 'X'
+        // (TO_01 with XMAP 'X'), without a report.
+        let mut unknown: Option<String> = None;
         // The integer operand must fit the vector's length (TO_UNSIGNED /
         // TO_SIGNED warn and truncate otherwise).
         let fits = |n: i64, sg: bool, k: &str| -> String {
@@ -496,13 +665,13 @@ impl<'a> Lw<'a> {
                 if signed(*c0) != signed(*c1) {
                     return None;
                 }
-                let (n0, n1) = (ns[0].unwrap(), ns[1].unwrap());
                 if arith {
                     let (n, rs) = ret_pk(self)?;
-                    if n != n0.max(n1) {
+                    if n != tw {
                         return None;
                     }
                     ret_sv = rs;
+                    unknown = (!bit_elem).then(|| format!("    return {};\n", nib_pat(n, '1')));
                     let res = if bit_elem {
                         format!("x = {} {} {};\n    return x;", val[0], sv_op, val[1])
                     } else {
@@ -530,23 +699,26 @@ impl<'a> Lw<'a> {
                 }
                 let n = ns[vi].unwrap();
                 let sg = signed(cls[vi]);
-                conds.push(fits(n, sg, names[ki]));
+                let fit = fits(n, sg, names[ki]);
                 if arith {
                     let (rn, rs) = ret_pk(self)?;
-                    if rn != n {
+                    if rn != tw {
                         return None;
                     }
                     ret_sv = rs;
+                    // An integer that does not fit is truncated with a report.
+                    unknown = (!bit_elem)
+                        .then(|| format!("    if ({fit}) return {};\n", nib_pat(tw, '1')));
                     let res = if bit_elem {
                         format!("x = {} {} {};\n    return x;", val[0], sv_op, val[1])
                     } else {
-                        let sf = self.spr_fn(n);
+                        let sf = self.spr_fn(tw);
                         format!(
                             "x = {} {} {};\n    return {}(x);",
                             val[0], sv_op, val[1], sf
                         )
                     };
-                    let _ = writeln!(decls, "    bit [{}:0] x;", n - 1);
+                    let _ = writeln!(decls, "    bit [{}:0] x;", tw - 1);
                     body = format!("{}    {}", decl, res);
                 } else {
                     ret_sv = "byte unsigned".into();
@@ -555,6 +727,35 @@ impl<'a> Lw<'a> {
                         decl, val[0], sv_op, val[1]
                     );
                 }
+                conds.push(fit);
+            }
+            // RESIZE to a static length: elements as they are, metavalues
+            // included. UNSIGNED: '0' on the left or the right elements;
+            // SIGNED: the left element repeated, or kept with the right ones.
+            ("resize", [c0, Cls::Int]) if is_vec(*c0) => {
+                let n = ns[0].unwrap();
+                let (rn, rs) = ret_pk(self)?;
+                ret_sv = rs;
+                conds.clear();
+                let b = |k: i64| w as i64 * k;
+                let left = format!("a[{}:{}]", b(n) - 1, b(n - 1));
+                body = match (rn.cmp(&n), signed(*c0)) {
+                    (Ordering::Equal, _) => "    return a;".to_string(),
+                    (Ordering::Less, false) => format!("    return a[{}:0];", b(rn) - 1),
+                    (Ordering::Less, true) if rn == 1 => format!("    return {left};"),
+                    (Ordering::Less, true) => {
+                        format!("    return {{{left}, a[{}:0]}};", b(rn - 1) - 1)
+                    }
+                    (Ordering::Greater, true) => {
+                        format!("    return {{{{{}{{{left}}}}}, a}};", rn - n)
+                    }
+                    (Ordering::Greater, false) if bit_elem => {
+                        format!("    return {{{}'d0, a}};", rn - n)
+                    }
+                    (Ordering::Greater, false) => {
+                        format!("    return {{{}, a}};", nib_pat(rn - n, '2'))
+                    }
+                };
             }
             // SHIFT_LEFT / SHIFT_RIGHT by a NATURAL (XSLL, XSRL, XSRA in the
             // IEEE body): elements move, metavalues included, so any operand
@@ -636,7 +837,7 @@ impl<'a> Lw<'a> {
             let fargs: Vec<&str> = names[..args.len()].to_vec();
             let _ = write!(
                 self.type_defs,
-                "  function automatic {ret} {f}({formals});\n{decls}    if ({cond}) begin\n  {body}\n    end\n{meta}    return {fb}({fargs});\n  endfunction\n",
+                "  function automatic {ret} {f}({formals});\n{decls}    if ({cond}) begin\n  {body}\n    end\n{meta}{unknown}    return {fb}({fargs});\n  endfunction\n",
                 ret = ret_sv,
                 f = f,
                 formals = formals.join(", "),
@@ -644,6 +845,7 @@ impl<'a> Lw<'a> {
                 cond = cond,
                 body = body.replace('\n', "\n  "),
                 meta = meta,
+                unknown = unknown.unwrap_or_default(),
                 fb = fb,
                 fargs = fargs.join(", ")
             );
