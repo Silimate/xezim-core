@@ -606,7 +606,7 @@ mod tests {
                 });
             }
         });
-        crate::scope_tree::build_design(&mut descs);
+        crate::scope_tree::build_design(&mut descs, None);
         let tree = crate::scope_tree::tree_of("tb").unwrap();
         assert!(tree.lookup(tree.root, "a").is_some());
         assert!(tree.lookup(tree.root, "OUT_q").is_none());

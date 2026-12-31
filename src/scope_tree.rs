@@ -905,8 +905,8 @@ pub(crate) fn design_names() -> Rc<DesignNames> {
 
 /// Build and keep the trees of a design and bind its definitions. A later
 /// definition of a name replaces an earlier one, as in the definitions map
-/// (§3.3).
-pub fn build_design(descs: &mut [Description]) {
+/// (§3.3). `top` is the module that the user named to elaborate.
+pub fn build_design(descs: &mut [Description], top: Option<&str>) {
     let names = Rc::new(DesignNames::collect(descs));
     let unit = unit_params(descs);
     let audit = bind::audit_enabled();
@@ -918,7 +918,7 @@ pub fn build_design(descs: &mut [Description]) {
         }
         all.push(trees);
     }
-    let paths = crate::vhdl::Paths::collect(descs, &all);
+    let paths = crate::vhdl::Paths::collect(descs, &all, top);
     for (d, trees) in descs.iter_mut().zip(&all) {
         bind::bind_description(d, trees, &names, paths.as_ref(), audit);
     }

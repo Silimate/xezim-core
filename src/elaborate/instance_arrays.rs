@@ -2072,7 +2072,7 @@ mod generated_instance_tests {
             ));
             assert!(result.errors.is_empty(), "{:?}", result.errors);
             let mut descs = result.source.descriptions;
-            crate::scope_tree::build_design(&mut descs);
+            crate::scope_tree::build_design(&mut descs, None);
             let crate::ast::Description::Module(module) = &descs[0] else {
                 panic!("missing top");
             };

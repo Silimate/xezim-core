@@ -22,6 +22,8 @@ pub(crate) struct Paths<'t> {
     definitions: BTreeMap<&'t str, Definition<'t>>,
     /// Where each definition is instantiated.
     parents: BTreeMap<&'t str, Vec<(Definition<'t>, ScopeId)>>,
+    /// The definition that the user named to elaborate.
+    top: Option<&'t str>,
 }
 
 /// The spellings of a path after its head, one for each scope that the head
@@ -31,7 +33,11 @@ type Found = BTreeSet<Vec<String>>;
 impl<'t> Paths<'t> {
     /// `trees` has those of each description: its nested definitions' and
     /// then its own. `None` for a design without VHDL.
-    pub(crate) fn collect(descs: &[Description], trees: &'t [Vec<ScopeTree>]) -> Option<Self> {
+    pub(crate) fn collect(
+        descs: &[Description],
+        trees: &'t [Vec<ScopeTree>],
+        top: Option<&'t str>,
+    ) -> Option<Self> {
         let lowered = |d: &Description| matches!(d, Description::Module(m) if super::is_generated_span(m.name.span));
         if !descs.iter().any(lowered) {
             return None;
@@ -48,6 +54,7 @@ impl<'t> Paths<'t> {
         let mut paths = Paths {
             definitions,
             parents: BTreeMap::new(),
+            top,
         };
         let mut parents: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for &d in paths.definitions.values() {
@@ -92,9 +99,9 @@ impl<'t> Paths<'t> {
         });
     }
 
-    /// The same for a path from `$root` (§23.6).
+    /// The same for a path from `$root` (§23.6), which begins at a top.
     pub(crate) fn spell_from_top(&self, path: &mut [&mut Identifier]) {
-        self.spell(path, |head, rest, found| self.top(head, rest, found));
+        self.spell(path, |head, rest, found| self.enter(head, rest, found));
     }
 
     /// §23.8: the same for a path in `tree` whose head it does not declare:
@@ -102,17 +109,28 @@ impl<'t> Paths<'t> {
     pub(crate) fn spell_upward(&self, tree: &ScopeTree, path: &mut [&mut Identifier]) {
         self.spell(path, |head, rest, found| {
             self.upward(&tree.def, head, rest, &mut BTreeSet::new(), found);
-            if found.is_empty() {
-                self.top(head, rest, found);
+            if found.is_empty() && self.is_top(head) {
+                self.enter(head, rest, found);
             }
         });
     }
 
-    fn top(&self, name: &str, rest: &[&str], found: &mut Found) {
-        if let Some(top) = self.definitions.get(name)
-            && !self.parents.contains_key(name)
-        {
-            self.walk(*top, top.tree.root, rest, Vec::new(), found);
+    /// Several named tops are instances of a wrapper. Without a name, each
+    /// definition that nothing instantiates is a top (§23.3.1).
+    fn is_top(&self, name: &str) -> bool {
+        let mut parents = self.parents.get(name).into_iter().flatten();
+        match self.top {
+            Some(crate::MULTI_TOP_WRAPPER) => {
+                parents.any(|(p, _)| p.tree.def == crate::MULTI_TOP_WRAPPER)
+            }
+            Some(top) => top == name,
+            None => parents.next().is_none(),
+        }
+    }
+
+    fn enter(&self, name: &str, rest: &[&str], found: &mut Found) {
+        if let Some(d) = self.definitions.get(name) {
+            self.walk(*d, d.tree.root, rest, Vec::new(), found);
         }
     }
 
@@ -322,7 +340,7 @@ mod tests {
             struct packed { logic _F_; } r;
             assign q = u_leaf.Sig; assign q = r._F_; endmodule";
         descs.extend(super::super::parse_generated(hub).unwrap());
-        crate::scope_tree::build_design(&mut descs);
+        crate::scope_tree::build_design(&mut descs, None);
         let mut checked = 0;
         for d in &descs {
             let Description::Module(m) = d else { continue };
@@ -385,7 +403,7 @@ mod tests {
         let mut descs = parser.parse_source_text().descriptions;
         descs
             .extend(super::super::parse_generated("module hub; wire usb_data; endmodule").unwrap());
-        crate::scope_tree::build_design(&mut descs);
+        crate::scope_tree::build_design(&mut descs, None);
         let mut got = Vec::new();
         for d in &descs {
             if let Description::Module(m) = d {

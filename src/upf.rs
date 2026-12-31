@@ -6701,12 +6701,11 @@ impl<'a> Design<'a> {
                     name,
                     expr,
                     implicit,
-                } if name.name == port => {
-                    if *implicit {
-                        return Some((port.to_owned(), String::new()));
-                    }
-                    expr.as_deref()?
-                }
+                } if name.name == port => match expr {
+                    Some(e) => e,
+                    None if *implicit => return Some((port.to_owned(), String::new())),
+                    None => return None,
+                },
                 PortConnection::NamedIdent { name, actual, .. } if name.name == port => {
                     return Some((actual.name.clone(), String::new()));
                 }
