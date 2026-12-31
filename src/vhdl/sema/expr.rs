@@ -1177,8 +1177,25 @@ impl Design {
                 _ => None,
             })
             .collect();
-        if args.is_empty() && !lits.is_empty() && subs.is_empty() {
-            return self.pick_enum_lit(&lits, expect, &name_text(n), n.span.clone());
+        let mut subs = subs;
+        if args.is_empty() && !lits.is_empty() {
+            // An enumeration literal is overloaded as a function without
+            // parameters is (§5.2): only the functions that a call
+            // without arguments fits compete with it (§12.5).
+            subs.retain(|c| self.subprograms[*c].is_function && self.min_args(*c) == 0);
+            let fits = |t: TypeId| expect.is_none_or(|e| self.base(e) == self.base(t));
+            let lit = syms
+                .iter()
+                .position(|s| matches!(s, Sym::EnumLit(t, _) if fits(*t)));
+            let fun = syms.iter().position(|s| {
+                matches!(s, Sym::Sub(c) if subs.contains(c)
+                    && self.subprograms[*c].ret.is_some_and(fits))
+            });
+            // Of a literal and a function of one type, the inner declaration
+            // hides the outer one (§12.3); `syms` has the inner one first.
+            if fun.is_none() || expect.is_some() && lit.is_some() && lit < fun {
+                return self.pick_enum_lit(&lits, expect, &name_text(n), n.span.clone());
+            }
         }
         if subs.is_empty() && lits.is_empty() {
             match syms.first() {
@@ -1244,15 +1261,6 @@ impl Design {
             return self.pick_enum_lit(&lits, expect, &name_text(n), n.span.clone());
         }
         let picked = self.resolve(r, &cands, args, expect, true, n.span.clone())?;
-        if args.is_empty() && !lits.is_empty() {
-            // An enumeration literal and a parameterless function of the
-            // same name: the literal if it fits.
-            if let Some(t) = expect
-                && lits.iter().any(|(lt, _)| self.base(*lt) == self.base(t))
-            {
-                return self.pick_enum_lit(&lits, expect, &name_text(n), n.span.clone());
-            }
-        }
         self.call_expr(r, picked, args, expect, loc)
     }
 
