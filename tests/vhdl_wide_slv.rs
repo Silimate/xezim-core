@@ -96,7 +96,7 @@ architecture a of t is
     x : std_logic_vector(31 downto 0);
     y : std_logic;
   end record;
-  type arr_t is array (0 to 3) of f_t;
+  type arr_t is array (0 to 99) of f_t;
   signal clk : std_logic := '0';
   signal r : arr_t := (others => (x => (others => '0'), y => '0'));
 begin

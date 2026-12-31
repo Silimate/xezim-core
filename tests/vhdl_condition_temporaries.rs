@@ -1,9 +1,9 @@
-//! Reading a bit or a slice of an array element, or of a function's result,
-//! goes through a temporary. A condition's temporaries are assigned each
-//! time just before it is tested, and only when it is reached: conditions of
-//! `if`/`elsif` (IEEE 1076 §10.8) and `case` (§10.9), of `while` (§10.10)
-//! and `wait until` (§10.2), the right operand of a short-circuit operator
-//! (§9.2.2) and the message of an assertion (§10.3).
+//! Reading a bit or a slice of a function's result goes through a temporary
+//! (SystemVerilog has no select of a call, IEEE 1800 §11.5). A condition's
+//! temporaries are assigned each time just before it is tested, and only when
+//! it is reached: conditions of `if`/`elsif` (IEEE 1076 §10.8) and `case`
+//! (§10.9), of `while` (§10.10) and `wait until` (§10.2), the right operand of
+//! a short-circuit operator (§9.2.2) and the message of an assertion (§10.3).
 
 use xezim_core::vhdl;
 
@@ -15,8 +15,13 @@ library ieee;
 use ieee.std_logic_1164.all;
 entity t is end;
 architecture a of t is
-  type mem_t is array (0 to 3) of std_ulogic_vector(3 downto 0);
-  signal m : mem_t;
+  subtype nib_t is std_ulogic_vector(3 downto 0);
+  type mem_t is array (0 to 4095) of nib_t;
+  signal w : mem_t;
+  impure function m(k : integer) return nib_t is
+  begin
+    return w(k);
+  end function;
 begin
   process
     variable i : integer := 0;
@@ -72,7 +77,7 @@ fn if_reads_the_element_before_the_test() {
         &sv,
         &[
             "~ = ",
-            ".d[1];\n",
+            "(64'sd1);\n",
             "if ((~[15:12] == 3)) begin",
             "vh_chk(64'sd1,",
         ],
@@ -109,7 +114,7 @@ fn case_reads_the_element_before_the_choices() {
         &sv,
         &[
             "~ = ",
-            ".d[1];\n",
+            "(64'sd1);\n",
             "case (~[15:12]) inside",
             "vh_chk(64'sd1,",
         ],
@@ -118,7 +123,7 @@ fn case_reads_the_element_before_the_choices() {
         process("case m(1)(3 downto 2) is when \"10\" => i := 1; when others => i := 2; end case;");
     in_order(
         &sv,
-        &["~ = ", ".d[1];\n", "if ((", ") begin", "vh_chk(64'sd1,"],
+        &["~ = ", "(64'sd1);\n", "if ((", ") begin", "vh_chk(64'sd1,"],
     );
 }
 
@@ -174,6 +179,18 @@ fn short_circuit_guards_the_right_element() {
 fn assertion_message_is_evaluated_on_failure() {
     let sv = process("assert i < 4 report std_ulogic'image(m(i)(0)) severity note;");
     in_order(&sv, &["if (!(", ") begin\n~ = ", "vh_report(", "end"]);
+}
+
+/// An element of a memory is selected where it is read. `&&` leaves the
+/// right operand out when the left one is false (IEEE 1800 §11.4.7).
+#[test]
+fn a_memory_element_needs_no_temporary() {
+    let sv = process("if i < 4 and w(i)(0) = '1' then i := 1; end if;");
+    in_order(
+        &sv,
+        &["if ((((", " < (64'sd4))) && ((vh_s0.d[", "][3:0] == 3)"],
+    );
+    assert!(!sv.contains("vh_e") && !sv.contains("vh_l"), "{sv}");
 }
 
 /// Conditions that need no temporary keep their form.
