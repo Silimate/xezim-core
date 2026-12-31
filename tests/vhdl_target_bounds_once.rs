@@ -84,6 +84,8 @@ fn a_delayed_waveform_calls_each_bound_once() {
 fn a_slice_with_one_static_bound_calls_the_other_once() {
     check("v(ixf(3) downto 2) := \"11\";", 1);
     check("s(15 downto ixf(14)) <= \"10\";", 1);
+    // The right bound of a variable's slice was not evaluated at all.
+    check("v(15 downto ixf(14)) := \"10\";", 1);
 }
 
 #[test]
