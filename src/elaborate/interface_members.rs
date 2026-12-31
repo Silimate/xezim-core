@@ -12,7 +12,8 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const QUERIES: [&str; 9] = [
+/// The system functions of §20.6.2 and §20.7 that size a declaration.
+pub(super) const QUERIES: [&str; 9] = [
     "$bits",
     "$size",
     "$left",

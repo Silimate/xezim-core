@@ -1918,6 +1918,14 @@ pub(super) fn prebind_bits_of_signals(
             }
             return out;
         }
+        // §20.7, §23.10: an array query of a declared variable has no answer
+        // in the scope of the instance that the value is passed to.
+        if interface_members::QUERIES.contains(&name.as_str())
+            && args.first().is_some_and(is_decl_shape_operand)
+            && let Some(v) = const_eval_i64_with_params(e, Some(params))
+        {
+            return int_literal(v, e.span);
+        }
     }
     // Recurse into the common composite forms so `$bits(sig)-1` works.
     macro_rules! rb {
@@ -1947,6 +1955,15 @@ pub(super) fn prebind_bits_of_signals(
         }
         ExprKind::Paren(inner) => {
             **inner = rb!(inner);
+        }
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            for part in [condition, then_expr, else_expr] {
+                **part = rb!(part);
+            }
         }
         ExprKind::SystemCall(bx_system_call5) => {let args = &mut bx_system_call5.args;
             for a in args.iter_mut() {
