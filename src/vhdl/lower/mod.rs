@@ -228,8 +228,8 @@ struct Lw<'a> {
     /// (`packed::record_layout`; `None`: a struct).
     #[allow(clippy::type_complexity)]
     rec_layouts: RefCell<HashMap<TypeId, Option<Rc<Vec<(u32, u32)>>>>>,
-    /// Index and access expressions of an actual (by address) evaluated
-    /// before a call, for the store after it (`var_actual`).
+    /// Index, bound and access expressions of a name (by address) evaluated
+    /// before the statement that uses it (`freeze`).
     frozen: HashMap<*const HExpr, String>,
     /// Procedures lowered per calling process and signal actuals.
     specs: Vec<elab::Spec>,
@@ -3479,9 +3479,9 @@ impl<'a> Lw<'a> {
                         return String::new();
                     };
                     let bf = self.coerce(base.clone(), &br, &fat, Some(bsv.clone()), &loc);
-                    let (left, _, _) = self.range_parts(r);
+                    let (left, right, dn) = self.range_parts(r);
                     let put = format!(
-                        "{name}_put({bf}, vh_ix({left}, {bl}, {brr}, {bdn}, {f}, {l}), {value}, {f}, {l})",
+                        "{name}_put({bf}, vh_ix({left}, {bl}, {brr}, {bdn}, {f}, {l}), {value}, vh_len({left}, {right}, {dn}), {f}, {l})",
                         name = name,
                         bf = bf,
                         left = left,
@@ -3496,9 +3496,9 @@ impl<'a> Lw<'a> {
                     return format!("{}{} = {};\n", pad, base, back);
                 }
                 let name = self.arr_name(b.ty, &loc);
-                let (left, _right, _dn) = self.range_parts(r);
+                let (left, right, dn) = self.range_parts(r);
                 format!(
-                    "{pad}{base} = {name}_put({base}, vh_ix({left}, {base}.l, {base}.r, {base}.dn, {f}, {l}), {value}, {f}, {l});\n",
+                    "{pad}{base} = {name}_put({base}, vh_ix({left}, {base}.l, {base}.r, {base}.dn, {f}, {l}), {value}, vh_len({left}, {right}, {dn}), {f}, {l});\n",
                     pad = pad,
                     base = base,
                     name = name,
@@ -3683,8 +3683,11 @@ impl<'a> Lw<'a> {
                 if self.struct_root(target) {
                     self.proc_slow = true;
                 }
+                self.freeze_calls(target);
                 let v = self.store_value(target, value);
-                self.assign_to(target, v, ind)
+                let out = self.assign_to(target, v, ind);
+                self.frozen.clear();
+                out
             }
             HStmtKind::Force { target, value } => self.force(target, value.as_ref(), ind),
             HStmtKind::Assert {
@@ -3827,7 +3830,12 @@ impl<'a> Lw<'a> {
                 target,
                 delay,
                 waves,
-            } => self.signal_assign(target, delay.as_ref(), waves, ind),
+            } => {
+                self.freeze_calls(target);
+                let out = self.signal_assign(target, delay.as_ref(), waves, ind);
+                self.frozen.clear();
+                out
+            }
             HStmtKind::Call(sub, args) => self.proc_call(*sub, args, ind, &s.loc),
         }
     }
@@ -4145,7 +4153,7 @@ impl<'a> Lw<'a> {
         loc: &Loc,
     ) -> String {
         let pad = " ".repeat(ind);
-        self.freeze(x);
+        self.freeze(x, true);
         self.tmp += 1;
         let t = format!("vh_sa{}", self.tmp);
         self.temps.push((t.clone(), pr.sv()));
@@ -4159,9 +4167,24 @@ impl<'a> Lw<'a> {
         t
     }
 
-    /// Evaluate the indexes, slice bounds and access values of name `x`
-    /// into temporaries, which `ex` gives until `frozen` is cleared.
-    fn freeze(&mut self, x: &HExpr) {
+    /// `freeze` for an assignment's target, when evaluating one of its
+    /// indexes or bounds calls a function, which can report: the store may
+    /// name an index once per element that it writes, and one bound only.
+    /// An element of a whole object is stored by its one index.
+    fn freeze_calls(&mut self, target: &HExpr) {
+        if let HExprKind::Index(b, idx) = &target.kind
+            && matches!((&b.kind, idx.len()), (HExprKind::Obj(_), 1))
+            && self.d.is_scalar(target.ty)
+        {
+            return;
+        }
+        self.freeze(target, false);
+    }
+
+    /// Evaluate the indexes, slice bounds and access values of name `x` (with
+    /// `all` unset, those that call a function) into temporaries, which `ex`
+    /// gives until `frozen` is cleared.
+    fn freeze(&mut self, x: &HExpr, all: bool) {
         let mut parts: Vec<&HExpr> = Vec::new();
         let mut cur = x;
         loop {
@@ -4185,8 +4208,14 @@ impl<'a> Lw<'a> {
             }
         }
         for e in parts {
-            let fixed = matches!(&e.kind, HExprKind::Obj(o)
-                if matches!(self.d.objects[*o].kind, ObjKind::Constant | ObjKind::Generic | ObjKind::LoopParam));
+            let fixed = if all {
+                matches!(&e.kind, HExprKind::Obj(o)
+                    if matches!(self.d.objects[*o].kind, ObjKind::Constant | ObjKind::Generic | ObjKind::LoopParam))
+            } else {
+                let mut called = Vec::new();
+                crate::vhdl::sema::calls_in_expr(e, &mut called);
+                called.iter().all(|s| self.d.subprograms[*s].builtin.is_some())
+            };
             if fixed || self.eval_env(e).is_some() {
                 continue;
             }
