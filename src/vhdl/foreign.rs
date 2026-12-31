@@ -149,10 +149,10 @@ fn request(
     })
 }
 
-/// The lowered module's name for the port that SV calls `name`: VHDL's basic
+/// The lowered module's name for what SV calls `name`: VHDL's basic
 /// identifiers do not distinguish case (IEEE 1076-2008 §15.4.2), its extended
 /// ones do (§15.4.3).
-fn lowered_name(name: &str) -> String {
+pub(crate) fn lowered_name(name: &str) -> String {
     super::lower::sv_ident(&fold(name))
 }
 

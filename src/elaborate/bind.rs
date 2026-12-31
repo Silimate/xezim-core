@@ -15,7 +15,7 @@ use super::{class_const_scope, constraint_takes, eval_const_expr_val, local_type
 use crate::ast::binding::{Bound, DeclId, DeclKind, ScopeId};
 use crate::ast::decl::*;
 use crate::ast::expr::{
-    AssignmentPatternItem, ExprKind, Expression, HierPathSegment, HierarchicalIdentifier,
+    AssignmentPatternItem, ExprKind, Expression, HierPathSegment, HierRoot, HierarchicalIdentifier,
     NumberBase, NumberLiteral,
 };
 use crate::ast::module::PortList;
@@ -55,6 +55,8 @@ pub struct DesignNames {
     /// §23.3.2.4: the named ports of each module, interface and program,
     /// which a `.*` connection list connects by name.
     ports: HashMap<String, Vec<String>>,
+    /// §23.6: the paths that can lead into VHDL instances.
+    vhdl: Option<std::rc::Rc<crate::vhdl::Paths>>,
 }
 
 #[derive(Clone, Default)]
@@ -65,7 +67,10 @@ struct ClassNames {
 
 impl DesignNames {
     pub fn collect(descs: &[Description]) -> Self {
-        let mut n = Self::default();
+        let mut n = Self {
+            vhdl: crate::vhdl::Paths::collect(descs).map(std::rc::Rc::new),
+            ..Self::default()
+        };
         let mut instantiated = std::collections::HashSet::new();
         for d in descs {
             let (name, items) = match d {
@@ -606,6 +611,8 @@ struct Binder<'a> {
     formals: Vec<String>,
     /// The next head is the callee of a call.
     callee: bool,
+    /// The next expression is the prefix of a member or select.
+    prefix: bool,
     pos: &'static str,
     mentions: Option<Vec<AuditLine>>,
     /// §9.3.4: the labels of the procedure being walked that its enclosing
@@ -904,6 +911,58 @@ impl<'a> Binder<'a> {
             self.note(h.span, &name, outcome);
         }
         self.callee = false;
+    }
+
+    /// IEEE 1076-2008 §15.4.2: a path into a VHDL instance finds its names
+    /// whatever their case. `e` is the whole path, whose head is bound.
+    fn vhdl_path(&self, e: &mut Expression) {
+        let Some(paths) = self.names.vhdl.as_deref() else {
+            return;
+        };
+        let mut members = Vec::new();
+        let mut base = e;
+        let h = loop {
+            match &mut base.kind {
+                ExprKind::MemberAccess(m) if !m.scoped => {
+                    let m = &mut **m;
+                    members.push(&mut m.member);
+                    base = &mut m.expr;
+                }
+                ExprKind::Index { expr, .. } => base = expr,
+                ExprKind::RangeSelect(r) => base = &mut r.expr,
+                ExprKind::Ident(h) => break &mut **h,
+                _ => return,
+            }
+        };
+        if h.path.iter().any(|s| s.scoped) {
+            return;
+        }
+        let (root, bound) = (h.root, h.bound);
+        let mut path: Vec<_> = h.path.iter_mut().map(|s| &mut s.name).collect();
+        path.extend(members.into_iter().rev());
+        let explicit = root.is_none() && path[0].name == "$root";
+        let path = &mut path[usize::from(explicit)..];
+        let rooted = explicit || root == Some(HierRoot::Root);
+        let Some(head) = path.first().map(|name| name.name.as_str()) else {
+            return;
+        };
+        let hierarchical = rooted
+            || root.is_none()
+                && match bound.as_decl() {
+                    Some(d) => matches!(
+                        self.tree.decls[d.0 as usize].kind,
+                        DeclKind::Instance | DeclKind::Label
+                    ),
+                    // A top is found by its name (§23.8.1).
+                    None => {
+                        bound == Bound::UPWARD
+                            || self.names.tops.contains(head)
+                                && self.resolve(head, false) == Outcome::None(Hide::Qualified)
+                    }
+                };
+        if hierarchical {
+            paths.spell(&self.tree.def, rooted, path);
+        }
     }
 
     fn head_ident(&mut self, id: &Identifier, bound: &mut Bound) {
@@ -1488,6 +1547,7 @@ impl<'a> Binder<'a> {
             outer,
             formals: Vec::new(),
             callee: false,
+            prefix: false,
             pos: self.pos,
             mentions,
             process_labels: Vec::new(),
@@ -2435,6 +2495,19 @@ impl<'a> Binder<'a> {
     }
 
     fn expr(&mut self, e: &mut Expression) {
+        let prefix = std::mem::take(&mut self.prefix);
+        self.expr_kind(e);
+        if !prefix {
+            self.vhdl_path(e);
+        }
+    }
+
+    fn prefix(&mut self, e: &mut Expression) {
+        self.prefix = true;
+        self.expr(e);
+    }
+
+    fn expr_kind(&mut self, e: &mut Expression) {
         match &mut e.kind {
             ExprKind::Number(_)
             | ExprKind::StringLiteral(_)
@@ -2551,14 +2624,14 @@ impl<'a> Binder<'a> {
                 self.expr(expr);
                 self.pattern_exprs(pattern);
             }
-            ExprKind::MemberAccess(bx_member_access2) => { let expr = &mut bx_member_access2.expr; self.expr(expr) },
+            ExprKind::MemberAccess(bx_member_access2) => { let expr = &mut bx_member_access2.expr; self.prefix(expr) },
             ExprKind::Specialization(bx_specialization) => { let base = &mut bx_specialization.base; self.expr(base) },
             ExprKind::Index { expr, index } => {
-                self.expr(expr);
+                self.prefix(expr);
                 self.expr(index);
             }
             ExprKind::RangeSelect(bx_range_select1) => {let (expr, left, right) = (&mut bx_range_select1.expr, &mut bx_range_select1.left, &mut bx_range_select1.right);
-                self.expr(expr);
+                self.prefix(expr);
                 self.expr(left);
                 self.expr(right);
             }
@@ -2747,6 +2820,7 @@ fn run<'a>(
         outer: Vec::new(),
         formals: Vec::new(),
         callee: false,
+        prefix: false,
         pos: "process",
         mentions: record.then(Vec::new),
         process_labels: Vec::new(),
