@@ -1632,12 +1632,50 @@ impl Design {
             self.error(n.span.clone(), "a type conversion takes one operand");
             return None;
         };
-        let x = self.expr(r, e, None)?;
+        let errs = self.errors.len();
+        let x = match self.expr(r, e, None) {
+            Some(x) => x,
+            None => {
+                // More lenient than the standard, on purpose: the type of
+                // the operand is to be determined without the target type
+                // (§9.3.6), so `unsigned("000" & v)` is ambiguous where an
+                // array type of v's type is visible: "&" could also join two
+                // elements of that. Designs rely on tools that accept it. Of
+                // several possible types, take the only one that is closely
+                // related to the target; if more are, the error stays.
+                let mut types = self.possible_types(r, e).types;
+                let several = types.len() > 1;
+                types.retain(|x| self.closely_related(*x, t));
+                let [only] = types[..] else { return None };
+                if !several {
+                    return None;
+                }
+                self.errors.truncate(errs);
+                self.expr(r, e, Some(only))?
+            }
+        };
         Some(HExpr {
             kind: HExprKind::Convert(Box::new(x)),
             ty: t,
             loc,
         })
+    }
+
+    /// Whether two types are closely related (§9.3.6): the same type, two
+    /// abstract numeric types, or array types of the same number of
+    /// dimensions whose element types are closely related.
+    fn closely_related(&self, a: TypeId, b: TypeId) -> bool {
+        let (a, b) = (self.base(a), self.base(b));
+        let numeric = |t| self.is_integer(t) || self.is_real(t);
+        a == b
+            || numeric(a) && numeric(b)
+            || match (&self.types[a].kind, &self.types[b].kind) {
+                (
+                    TypeKind::Array { index: ia, elem: ea },
+                    TypeKind::Array { index: ib, elem: eb },
+                ) => ia.len() == ib.len() && self.closely_related(*ea, *eb),
+                _ => false,
+            }
     }
 
     /// `a(i, j)` (index) or `a(3 downto 0)` / `a(t'range)` (slice).
