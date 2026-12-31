@@ -186,20 +186,17 @@ pub fn rewrite(descs: &mut [Description], reqs: &[RootReq], names: &[String]) {
                     match c {
                         PortConnection::Named {
                             name,
+                            expr: expr @ None,
                             implicit: true,
-                            ..
                         } => {
                             // §23.3.2.2: `.name` also names the net, which
-                            // keeps its own spelling.
+                            // keeps its own spelling and has to exist.
                             let port = lowered_name(&name.name);
                             if port != name.name {
-                                let actual = name.clone();
+                                let unset = crate::ast::binding::Bound::UNSET;
+                                let net = PortConnection::ident_expr(name, unset);
+                                *expr = Some(Box::new(net));
                                 name.name = port;
-                                *c = PortConnection::NamedIdent {
-                                    name: name.clone(),
-                                    actual,
-                                    bound: crate::ast::binding::Bound::UNSET,
-                                };
                             }
                         }
                         PortConnection::Named { name, .. }
@@ -282,8 +279,7 @@ impl Names {
         for it in &i.items {
             match &it.item {
                 Some(n) => {
-                    self.named
-                        .insert(n.name.clone(), it.package.name.clone());
+                    self.named.insert(n.name.clone(), it.package.name.clone());
                 }
                 None => self.wild.push(it.package.name.clone()),
             }

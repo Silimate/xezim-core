@@ -55,8 +55,6 @@ pub struct DesignNames {
     /// §23.3.2.4: the named ports of each module, interface and program,
     /// which a `.*` connection list connects by name.
     ports: HashMap<String, Vec<String>>,
-    /// §23.6: the paths that can lead into VHDL instances.
-    vhdl: Option<std::rc::Rc<crate::vhdl::Paths>>,
 }
 
 #[derive(Clone, Default)]
@@ -67,10 +65,7 @@ struct ClassNames {
 
 impl DesignNames {
     pub fn collect(descs: &[Description]) -> Self {
-        let mut n = Self {
-            vhdl: crate::vhdl::Paths::collect(descs).map(std::rc::Rc::new),
-            ..Self::default()
-        };
+        let mut n = Self::default();
         let mut instantiated = std::collections::HashSet::new();
         for d in descs {
             let (name, items) = match d {
@@ -595,6 +590,8 @@ enum Receiver {
 struct Binder<'a> {
     tree: &'a ScopeTree,
     names: &'a DesignNames,
+    /// §23.6: the paths of a design with VHDL in it.
+    paths: Option<&'a crate::vhdl::Paths<'a>>,
     /// Nested definitions' trees of this description.
     others: &'a [ScopeTree],
     scope: ScopeId,
@@ -916,7 +913,7 @@ impl<'a> Binder<'a> {
     /// IEEE 1076-2008 §15.4.2: a path into a VHDL instance finds its names
     /// whatever their case. `e` is the whole path, whose head is bound.
     fn vhdl_path(&self, e: &mut Expression) {
-        let Some(paths) = self.names.vhdl.as_deref() else {
+        let Some(paths) = self.paths else {
             return;
         };
         let mut members = Vec::new();
@@ -946,22 +943,23 @@ impl<'a> Binder<'a> {
         let Some(head) = path.first().map(|name| name.name.as_str()) else {
             return;
         };
-        let hierarchical = rooted
-            || root.is_none()
-                && match bound.as_decl() {
-                    Some(d) => matches!(
-                        self.tree.decls[d.0 as usize].kind,
-                        DeclKind::Instance | DeclKind::Label
-                    ),
-                    // A top is found by its name (§23.8.1).
-                    None => {
-                        bound == Bound::UPWARD
-                            || self.names.tops.contains(head)
-                                && self.resolve(head, false) == Outcome::None(Hide::Qualified)
+        match bound.as_decl() {
+            _ if rooted => paths.spell_from_top(path),
+            _ if root.is_some() => {}
+            Some(d) => paths.spell_from(self.tree, d, path),
+            None if bound == Bound::UPWARD => paths.spell_upward(self.tree, path),
+            None => match self.resolve(head, false) {
+                // The head can be the name of a definition (§23.8).
+                Outcome::None(Hide::Qualified) => paths.spell_upward(self.tree, path),
+                Outcome::None(Hide::Outer) => {
+                    let mut outer = self.outer.iter().rev();
+                    let found = outer.find_map(|&(tree, s)| Some((tree, tree.lookup(s, head)?)));
+                    if let Some((tree, d)) = found {
+                        paths.spell_from(tree, d, path);
                     }
-                };
-        if hierarchical {
-            paths.spell(&self.tree.def, rooted, path);
+                }
+                _ => {}
+            },
         }
     }
 
@@ -1539,6 +1537,7 @@ impl<'a> Binder<'a> {
         let mut inner = Binder {
             tree,
             names: self.names,
+            paths: self.paths,
             others: self.others,
             scope: tree.root,
             next_child: vec![0; tree.scopes.len()],
@@ -2807,11 +2806,13 @@ fn run<'a>(
     tree: &'a ScopeTree,
     others: &'a [ScopeTree],
     names: &'a DesignNames,
+    paths: Option<&'a crate::vhdl::Paths<'a>>,
     record: bool,
 ) -> Binder<'a> {
     Binder {
         tree,
         names,
+        paths,
         others,
         scope: tree.root,
         next_child: vec![0; tree.scopes.len()],
@@ -2851,29 +2852,32 @@ fn definition_parts(d: &mut Description) -> Option<DefinitionParts<'_>> {
 
 /// Bind one description that is a definition; `trees` ends with its tree and
 /// holds those of its nested definitions.
-pub fn bind_description(
+pub(crate) fn bind_description(
     d: &mut Description,
     trees: &[ScopeTree],
     names: &DesignNames,
+    paths: Option<&crate::vhdl::Paths>,
     audit: bool,
 ) {
     let Some((name, params, ports, items)) = definition_parts(d) else {
         return;
     };
-    bind_definition(name, params, ports, items, trees, names, audit);
+    bind_definition(name, params, ports, items, trees, names, paths, audit);
 }
 
 /// See `bind_description`.
-pub fn bind_definition(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bind_definition(
     name: &str,
     params: &mut [ParameterDeclaration],
     ports: &mut PortList,
     items: &mut [ModuleItem],
     trees: &[ScopeTree],
     names: &DesignNames,
+    paths: Option<&crate::vhdl::Paths>,
     audit: bool,
 ) {
-    for l in &bind_lines(params, ports, items, trees, names, audit) {
+    for l in &bind_lines(params, ports, items, trees, names, paths, audit) {
         eprintln!(
             "[bind-audit] {}",
             l.render(&super::audit_location(name, l.span))
@@ -2887,12 +2891,13 @@ fn bind_lines(
     items: &mut [ModuleItem],
     trees: &[ScopeTree],
     names: &DesignNames,
+    paths: Option<&crate::vhdl::Paths>,
     audit: bool,
 ) -> Vec<AuditLine> {
     let Some((tree, others)) = trees.split_last() else {
         return Vec::new();
     };
-    let mut b = run(tree, others, names, audit);
+    let mut b = run(tree, others, names, paths, audit);
     b.definition(params, ports, items);
     b.mentions.take().unwrap_or_default()
 }
@@ -3047,7 +3052,7 @@ pub fn audit_design(descs: &mut [Description]) -> Vec<AuditLine> {
         let Some((_, params, ports, items)) = definition_parts(d) else {
             continue;
         };
-        out.extend(bind_lines(params, ports, items, &trees, &names, true));
+        out.extend(bind_lines(params, ports, items, &trees, &names, None, true));
     }
     out
 }

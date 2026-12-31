@@ -6,149 +6,127 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::foreign::lowered_name;
-use crate::ast::decl::ModuleItem;
+use crate::ast::binding::{DeclId, DeclKind, ScopeId};
 use crate::ast::{Description, Identifier};
+use crate::scope_tree::ScopeTree;
 
-/// What a name of a definition leads to.
-enum Child {
-    /// An instance of the definition named.
-    Instance(String),
-    /// A generate block.
-    Block(Names),
-}
-
-/// The instances and generate blocks of a scope. A name has several where
-/// the branches of a conditional generate share a label (§27.5); blocks
-/// without a label are under the empty name.
-#[derive(Default)]
-struct Names(BTreeMap<String, Vec<Child>>);
-
-struct Definition {
-    names: Names,
+#[derive(Clone, Copy)]
+struct Definition<'t> {
+    tree: &'t ScopeTree,
     /// Lowered from VHDL.
     vhdl: bool,
 }
 
-/// The definitions of a design with VHDL in it and what they instantiate.
-#[derive(Default)]
-pub(crate) struct Paths {
-    definitions: BTreeMap<String, Definition>,
-    /// The definitions that instantiate each one.
-    parents: BTreeMap<String, BTreeSet<String>>,
+/// The definitions of a design with VHDL in it, by their trees' names.
+pub(crate) struct Paths<'t> {
+    definitions: BTreeMap<&'t str, Definition<'t>>,
+    /// Where each definition is instantiated.
+    parents: BTreeMap<&'t str, Vec<(Definition<'t>, ScopeId)>>,
 }
 
-impl Names {
-    fn add(&mut self, name: &str, child: Child) {
-        self.0.entry(name.to_string()).or_default().push(child);
-    }
+/// The spellings of a path after its head, one for each scope that the head
+/// can name.
+type Found = BTreeSet<Vec<String>>;
 
-    fn block(&mut self, label: Option<&str>, items: &[ModuleItem]) {
-        let mut names = Names::default();
-        names.items(items);
-        if !names.0.is_empty() {
-            self.add(label.unwrap_or_default(), Child::Block(names));
-        }
-    }
-
-    fn items(&mut self, items: &[ModuleItem]) {
-        for item in items {
-            match item {
-                ModuleItem::ModuleInstantiation(mi) => {
-                    for i in &mi.instances {
-                        self.add(&i.name.name, Child::Instance(mi.module_name.name.clone()));
-                    }
-                }
-                ModuleItem::GenerateRegion(g) => self.items(&g.items),
-                ModuleItem::GenerateIf(g) => {
-                    for (i, (_, items)) in g.branches.iter().enumerate() {
-                        let label = g.branch_labels.get(i).and_then(|l| l.as_deref());
-                        self.block(label, items);
-                    }
-                }
-                ModuleItem::GenerateFor(g) => self.block(g.name.as_deref(), &g.items),
-                ModuleItem::GenerateCase(g) => {
-                    for arm in &g.arms {
-                        self.block(arm.label.as_deref(), &arm.items);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn instantiated<'a>(&'a self, out: &mut BTreeSet<&'a str>) {
-        for child in self.0.values().flatten() {
-            match child {
-                Child::Instance(definition) => {
-                    out.insert(definition);
-                }
-                Child::Block(names) => names.instantiated(out),
-            }
-        }
-    }
-
-    /// What `name` leads to here or in a block inside.
-    fn find<'a>(&'a self, name: &str, out: &mut Vec<&'a Child>) {
-        out.extend(self.0.get(name).into_iter().flatten());
-        for child in self.0.values().flatten() {
-            if let Child::Block(names) = child {
-                names.find(name, out);
-            }
-        }
-    }
-}
-
-impl Paths {
-    /// `None` for a design without VHDL.
-    pub(crate) fn collect(descs: &[Description]) -> Option<Paths> {
-        let lowered = |name: &Identifier| super::is_generated_span(name.span);
-        let vhdl = |d: &Description| matches!(d, Description::Module(m) if lowered(&m.name));
-        if !descs.iter().any(vhdl) {
+impl<'t> Paths<'t> {
+    /// `trees` has those of each description: its nested definitions' and
+    /// then its own. `None` for a design without VHDL.
+    pub(crate) fn collect(descs: &[Description], trees: &'t [Vec<ScopeTree>]) -> Option<Self> {
+        let lowered = |d: &Description| matches!(d, Description::Module(m) if super::is_generated_span(m.name.span));
+        if !descs.iter().any(lowered) {
             return None;
         }
-        let mut paths = Paths::default();
-        for d in descs {
-            let (name, items) = match d {
-                Description::Module(m) => (&m.name, &m.items),
-                Description::Interface(m) => (&m.name, &m.items),
-                Description::Program(m) => (&m.name, &m.items),
-                _ => continue,
-            };
-            let mut names = Names::default();
-            names.items(items);
-            let mut children = BTreeSet::new();
-            names.instantiated(&mut children);
-            for child in children {
-                let parents = paths.parents.entry(child.to_string()).or_default();
-                parents.insert(name.name.clone());
-            }
-            let vhdl = lowered(name);
-            let definition = Definition { names, vhdl };
-            paths.definitions.insert(name.name.clone(), definition);
+        let mut definitions = BTreeMap::new();
+        for (d, trees) in descs.iter().zip(trees) {
+            let vhdl = lowered(d);
+            definitions.extend(
+                trees
+                    .iter()
+                    .map(|t| (t.def.as_str(), Definition { tree: t, vhdl })),
+            );
         }
+        let mut paths = Paths {
+            definitions,
+            parents: BTreeMap::new(),
+        };
+        let mut parents: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for &d in paths.definitions.values() {
+            for &i in d.tree.instances.keys() {
+                if let Some(child) = paths.instantiated(d.tree, i) {
+                    let scope = d.tree.decls[i.0 as usize].scope;
+                    parents
+                        .entry(child.tree.def.as_str())
+                        .or_default()
+                        .push((d, scope));
+                }
+            }
+        }
+        paths.parents = parents;
         Some(paths)
     }
 
-    /// Give the segments of `path`, a name written in the definition `from`,
-    /// the spelling of the lowered modules that they lead through. Left as
-    /// it is where the scopes its head can name (§23.8) do not agree.
-    pub(crate) fn spell(&self, from: &str, rooted: bool, path: &mut [&mut Identifier]) {
-        // A lowered module's own names have it already.
-        if self.definitions.get(from).is_some_and(|d| d.vhdl) {
-            return;
+    /// The definition of the instance `i` of `tree`. §23.4: a definition
+    /// nested in a scope around the instance hides one of the design.
+    fn instantiated(&self, tree: &ScopeTree, i: DeclId) -> Option<Definition<'t>> {
+        let name = tree.instances.get(&i)?;
+        let scope = tree.decls[i.0 as usize].scope;
+        let mut around = format!("{}.{}", tree.def, tree.path(scope));
+        loop {
+            if let Some(d) = self.definitions.get(format!("{around}.{name}").as_str()) {
+                return Some(*d);
+            }
+            match around.rfind('.') {
+                Some(dot) => around.truncate(dot),
+                None => return self.definitions.get(name.as_str()).copied(),
+            }
         }
+    }
+
+    /// Give the segments of `path` the spelling of the lowered modules that
+    /// they lead through. Its head is the declaration `d` of `tree`, whose
+    /// own names are as they should be, also where it is a lowered module.
+    pub(crate) fn spell_from(&self, tree: &ScopeTree, d: DeclId, path: &mut [&mut Identifier]) {
+        let from = Definition { tree, vhdl: false };
+        self.spell(path, |_, rest, found| {
+            self.follow(from, d, rest, Vec::new(), found);
+        });
+    }
+
+    /// The same for a path from `$root` (§23.6).
+    pub(crate) fn spell_from_top(&self, path: &mut [&mut Identifier]) {
+        self.spell(path, |head, rest, found| self.top(head, rest, found));
+    }
+
+    /// §23.8: the same for a path in `tree` whose head it does not declare:
+    /// its own name, a name around an instance of it, or a top.
+    pub(crate) fn spell_upward(&self, tree: &ScopeTree, path: &mut [&mut Identifier]) {
+        self.spell(path, |head, rest, found| {
+            self.upward(&tree.def, head, rest, &mut BTreeSet::new(), found);
+            if found.is_empty() {
+                self.top(head, rest, found);
+            }
+        });
+    }
+
+    fn top(&self, name: &str, rest: &[&str], found: &mut Found) {
+        if let Some(top) = self.definitions.get(name)
+            && !self.parents.contains_key(name)
+        {
+            self.walk(*top, top.tree.root, rest, Vec::new(), found);
+        }
+    }
+
+    /// Left as it is where the scopes that the head can name do not agree.
+    fn spell(&self, path: &mut [&mut Identifier], find: impl FnOnce(&str, &[&str], &mut Found)) {
         let Some((head, rest)) = path.split_first_mut() else {
             return;
         };
         if rest.iter().all(|s| lowered_name(&s.name) == s.name) {
             return;
         }
-        let head = head.name.as_str();
         let written: Vec<&str> = rest.iter().map(|s| s.name.as_str()).collect();
-        let mut found = BTreeSet::new();
-        if rooted || !self.search(from, head, &written, &mut BTreeSet::new(), &mut found) {
-            self.enter(head, &written, Vec::new(), &mut found);
-        }
+        let mut found = Found::new();
+        find(&head.name, &written, &mut found);
         if found.len() == 1
             && let Some(names) = found.pop_first()
         {
@@ -158,98 +136,93 @@ impl Paths {
         }
     }
 
-    /// §23.8: look `head` up in `from`, as the name of `from` itself, then in
-    /// the definitions that instantiate it. Whether any has it.
-    fn search(
-        &self,
-        from: &str,
+    fn upward<'a>(
+        &'a self,
+        from: &'a str,
         head: &str,
         rest: &[&str],
-        seen: &mut BTreeSet<String>,
-        found: &mut BTreeSet<Vec<String>>,
-    ) -> bool {
-        if !seen.insert(from.to_string()) {
-            return false;
-        }
-        let Some(definition) = self.definitions.get(from) else {
-            return false;
-        };
-        let mut children = Vec::new();
-        definition.names.find(head, &mut children);
-        if !children.is_empty() {
-            for child in children {
-                self.follow(child, definition.vhdl, rest, Vec::new(), found);
-            }
-            return true;
-        }
-        if from == head {
-            self.enter(from, rest, Vec::new(), found);
-            return true;
-        }
-        let mut any = false;
-        for parent in self.parents.get(from).into_iter().flatten() {
-            any |= self.search(parent, head, rest, seen, found);
-        }
-        any
-    }
-
-    fn enter(
-        &self,
-        definition: &str,
-        rest: &[&str],
-        done: Vec<String>,
-        found: &mut BTreeSet<Vec<String>>,
+        seen: &mut BTreeSet<&'a str>,
+        found: &mut Found,
     ) {
-        match self.definitions.get(definition) {
-            Some(d) => self.walk(&d.names, d.vhdl, rest, done, found),
-            // A definition the design does not have: nothing to follow.
-            None => self.walk(&Names::default(), false, rest, done, found),
+        if !seen.insert(from) {
+            return;
+        }
+        if from == head
+            && let Some(d) = self.definitions.get(from)
+        {
+            return self.walk(*d, d.tree.root, rest, Vec::new(), found);
+        }
+        for &(parent, scope) in self.parents.get(from).into_iter().flatten() {
+            match parent.tree.lookup(scope, head) {
+                Some(d) => self.follow(parent, d, rest, Vec::new(), found),
+                None => self.upward(&parent.tree.def, head, rest, seen, found),
+            }
         }
     }
 
+    /// Add to `found` the spellings of `rest` from the declaration `d` of
+    /// `from`, after the segments in `done`.
     fn follow(
         &self,
-        child: &Child,
-        vhdl: bool,
+        from: Definition,
+        d: DeclId,
         rest: &[&str],
-        done: Vec<String>,
-        found: &mut BTreeSet<Vec<String>>,
+        mut done: Vec<String>,
+        found: &mut Found,
     ) {
-        match child {
-            Child::Instance(definition) => self.enter(definition, rest, done, found),
-            Child::Block(names) => self.walk(names, vhdl, rest, done, found),
+        let decl = &from.tree.decls[d.0 as usize];
+        if decl.kind == DeclKind::Instance
+            && let Some(of) = self.instantiated(from.tree, d)
+        {
+            return self.walk(of, of.tree.root, rest, done, found);
+        }
+        // §27.5: the branches of a conditional generate may share a label.
+        let mut blocks = Vec::new();
+        if decl.kind == DeclKind::Label {
+            blocks.clone_from(&from.tree.scopes[decl.scope.0 as usize].children);
+            blocks.retain(|b| from.tree.scopes[b.0 as usize].seg.as_deref() == Some(&*decl.name));
+        }
+        if blocks.is_empty() {
+            // An object, whose elements follow, or a procedure's block.
+            done.extend(rest.iter().map(|s| from.spelling(s)));
+            found.insert(done);
+            return;
+        }
+        for block in blocks {
+            self.walk(from, block, rest, done.clone(), found);
         }
     }
 
-    /// Add to `found` the spellings of `rest` from the scope that has
-    /// `names`, after the segments in `done`.
+    /// The same from a scope of `from`.
     fn walk(
         &self,
-        names: &Names,
-        vhdl: bool,
+        from: Definition,
+        scope: ScopeId,
         rest: &[&str],
         mut done: Vec<String>,
-        found: &mut BTreeSet<Vec<String>>,
+        found: &mut Found,
     ) {
         let Some((segment, rest)) = rest.split_first() else {
             found.insert(done);
             return;
         };
-        let name = if vhdl {
+        let name = from.spelling(segment);
+        // The path does not lead through a scope without the name.
+        let names = &from.tree.scopes[scope.0 as usize].by_name;
+        if let Some(d) = names.get(name.as_str()) {
+            done.push(name);
+            self.follow(from, *d, rest, done, found);
+        }
+    }
+}
+
+impl Definition<'_> {
+    /// The name in it for what a path calls `segment`.
+    fn spelling(&self, segment: &str) -> String {
+        if self.vhdl {
             lowered_name(segment)
         } else {
             segment.to_string()
-        };
-        let children = names.0.get(&name);
-        done.push(name);
-        match children {
-            Some(children) => {
-                for child in children {
-                    self.follow(child, vhdl, rest, done.clone(), found);
-                }
-            }
-            // An object: what follows selects elements of its record type.
-            None => self.walk(&Names::default(), vhdl, rest, done, found),
         }
     }
 }
