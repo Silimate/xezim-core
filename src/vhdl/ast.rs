@@ -547,6 +547,8 @@ pub struct AttributeSpec {
     pub attr: Ident,
     /// The named entities (`others`/`all` as an empty list with the flag).
     pub entities: Vec<Ident>,
+    /// Which overload of a subprogram is meant (all without one).
+    pub signature: Option<Signature>,
     pub all_or_others: bool,
     pub class: String,
     pub value: Expr,

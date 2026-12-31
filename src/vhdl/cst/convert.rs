@@ -997,8 +997,12 @@ impl<'a> Converter<'a> {
                 span,
             },
             v::Declaration::Attribute(v::Attribute::Specification(a)) => {
+                let mut signature = None;
                 let (entities, all_or_others) = match &a.entity_name {
                     v::EntityName::Name(tag) => {
+                        if let Some(s) = &tag.signature {
+                            signature = Some(self.signature(&s.item)?);
+                        }
                         let mut v = Vec::new();
                         if let v::Designator::Identifier(sym) = &tag.designator.item.item {
                             v.push(Ident {
@@ -1013,6 +1017,7 @@ impl<'a> Converter<'a> {
                 Decl::AttributeSpec(AttributeSpec {
                     attr: self.ident(&a.ident.item),
                     entities,
+                    signature,
                     all_or_others,
                     class: format!("{:?}", a.entity_class).to_ascii_lowercase(),
                     value: self.cond_expr(&a.expr)?,

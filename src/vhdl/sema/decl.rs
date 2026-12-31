@@ -278,8 +278,7 @@ impl Design {
                     self.declare(r, &name.name, Sym::Attribute(t));
                 }
             }
-            // User-defined attribute values: not used by the simulation.
-            ast::Decl::AttributeSpec(_) => {}
+            ast::Decl::AttributeSpec(a) => self.attribute_spec(r, a),
             ast::Decl::SubprogramDecl(spec) if !spec.generics.is_empty() => {
                 self.declare_generic_sub(r, spec, None)
             }
@@ -1456,6 +1455,7 @@ impl Design {
                 ret,
                 builtin: Some(builtin),
                 body: None,
+                foreign: None,
                 loc: None,
                 path: format!("<file>.{}", sub),
             });
@@ -2181,6 +2181,7 @@ impl Design {
             ret,
             builtin: None,
             body: None,
+            foreign: None,
             loc: Some(self.loc(spec.designator.span())),
             path: format!("{}.{}", path, name),
         });
@@ -2222,6 +2223,70 @@ impl Design {
                 .iter()
                 .zip(pb)
                 .all(|(x, y)| self.base(self.objects[*x].ty) == self.base(self.objects[*y].ty))
+    }
+
+    /// An attribute specification (§7.2). The simulation uses only the
+    /// attribute FOREIGN of STD.STANDARD (§16.3); the values of the user's own
+    /// attributes aren't read.
+    fn attribute_spec(&mut self, r: RegionId, a: &ast::AttributeSpec) {
+        if a.attr.name != "foreign" {
+            return;
+        }
+        // An attribute of the same name declared by the user hides it.
+        let mut reg = Some(r);
+        while let Some(id) = reg {
+            if self.regions[id].syms.contains_key("foreign") {
+                return;
+            }
+            reg = self.regions[id].parent;
+        }
+        let what = a
+            .entities
+            .first()
+            .map_or("ALL or OTHERS".to_string(), |e| format!("'{}'", e.name));
+        if !matches!(a.class.as_str(), "function" | "procedure") {
+            self.error(
+                a.span.clone(),
+                format!(
+                    "the attribute FOREIGN of {} {}: only subprograms can be foreign",
+                    a.class, what
+                ),
+            );
+            return;
+        }
+        let string = self.std.string;
+        let Some(h) = self.expr(r, &a.value, Some(string)) else {
+            return;
+        };
+        let Some(text) = self.eval_static(&h).as_ref().and_then(string_of) else {
+            self.error(
+                a.value.span.clone(),
+                format!("the value of the attribute FOREIGN of {} isn't static", what),
+            );
+            return;
+        };
+        // The subprograms of that name declared so far in this declarative
+        // part (§7.2).
+        let is_function = a.class == "function";
+        let mut found = false;
+        for name in a.entities.iter().map(|e| &e.name) {
+            for s in self.regions[r].syms.get(name).cloned().unwrap_or_default() {
+                if let Sym::Sub(id) = s
+                    && self.subprograms[id].is_function == is_function
+                    && self.signature_matches(r, &s, a.signature.as_ref())
+                {
+                    found = true;
+                    self.subprograms[id].foreign = Some((text.clone(), h.loc.clone()));
+                    self.subprograms[id].body = None;
+                }
+            }
+        }
+        if !found {
+            self.error(
+                a.span.clone(),
+                format!("the attribute FOREIGN names no {} {} of this declarative part", a.class, what),
+            );
+        }
     }
 
     pub(super) fn subprogram_body(
@@ -2318,7 +2383,10 @@ impl Design {
         let saved_blocks = std::mem::take(&mut self.block_locals);
         let stmts = self.seq_stmts(body_r, &b.stmts, &stmt_ctx_fn(ret));
         locals.extend(std::mem::replace(&mut self.block_locals, saved_blocks));
-        self.subprograms[target].body = Some(Body { locals, stmts });
+        // The body of a foreign subprogram is analysed and never run.
+        if self.subprograms[target].foreign.is_none() {
+            self.subprograms[target].body = Some(Body { locals, stmts });
+        }
         // A std subprogram with a VHDL body (STD.ENV's calendar functions,
         // libraries/std/env-body.vhdl) runs it rather than a native.
         if matches!(self.subprograms[target].builtin, Some(Builtin::Native(_))) {
@@ -2446,4 +2514,16 @@ pub fn to_f64(v: &Value) -> f64 {
         Value::Enum(e) => *e as f64,
         _ => 0.0,
     }
+}
+
+/// The text of a STRING value.
+fn string_of(v: &Value) -> Option<String> {
+    let Value::Array(a) = v else { return None };
+    a.elems
+        .iter()
+        .map(|e| match e {
+            Value::Enum(c) => char::from_u32(*c),
+            _ => None,
+        })
+        .collect()
 }
