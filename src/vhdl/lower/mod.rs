@@ -4486,6 +4486,10 @@ impl<'a> Lw<'a> {
             let (f, l, _) = self.file_line(&v.loc);
             return format!("{}_conv({}, {}, {}, {})", name, d, x, sv_string(&f), l);
         }
+        if let Repr::Arr(..) = tr {
+            // The bounds are the value's (§5.3.2.2), which may be packed.
+            return self.ex_as(v, &tr);
+        }
         let x = self.ex(v);
         if self.d.is_integer(target.ty) {
             return self.checked_int(x, target.ty, &v.loc);
