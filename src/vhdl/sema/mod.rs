@@ -460,7 +460,8 @@ impl Design {
 
     /// The named entities `name` denotes in `region` (§12.3, §12.4):
     /// directly visible declarations, inner hiding outer, then the names use
-    /// clauses make potentially visible. Overloadable names accumulate.
+    /// clauses make potentially visible. Overloadable names accumulate, but
+    /// for homographs of a declaration further in.
     pub fn lookup(&mut self, region: RegionId, name: &str) -> Vec<Sym> {
         // The methods of a protected type, as method calls name them.
         if name.starts_with("<m") {
@@ -473,6 +474,7 @@ impl Design {
         let mut out: Vec<Sym> = Vec::new();
         let mut r = Some(region);
         while let Some(id) = r {
+            let inner = out.len();
             if let Some(syms) = self.regions[id].syms.get(name) {
                 for s in syms.clone() {
                     if !s.overloadable() {
@@ -481,14 +483,17 @@ impl Design {
                         }
                         return out;
                     }
-                    if !out.contains(&s) {
+                    if !out.contains(&s) && !self.has_homograph(&out[..inner], &s) {
                         out.push(s);
                     }
                 }
             }
             r = self.regions[id].parent;
         }
-        // Potentially visible through use clauses.
+        // Potentially visible through use clauses: made directly visible,
+        // but not within the immediate scope of a homograph (§12.4). Two
+        // homographs from use clauses are both kept, so a call is ambiguous.
+        let direct = out.len();
         let mut r = Some(region);
         let mut found_non_overloadable: Vec<Sym> = Vec::new();
         while let Some(id) = r {
@@ -504,7 +509,7 @@ impl Design {
                 };
                 for s in syms {
                     if s.overloadable() {
-                        if !out.contains(&s) {
+                        if !out.contains(&s) && !self.has_homograph(&out[..direct], &s) {
                             out.push(s);
                         }
                     } else if !found_non_overloadable.contains(&s) {
@@ -525,6 +530,16 @@ impl Design {
             }
         }
         out
+    }
+
+    /// Whether one of `decls` is a homograph of `s` (§12.3): a subprogram of
+    /// the same name with the same parameter and result type profile
+    /// (§4.5.1), whatever its parameters are called.
+    fn has_homograph(&self, decls: &[Sym], s: &Sym) -> bool {
+        let Sym::Sub(new) = s else { return false };
+        decls
+            .iter()
+            .any(|d| matches!(d, Sym::Sub(old) if self.same_profile(*old, *new)))
     }
 
     /// The base types whose predefined operator `op` (without quotes) is
