@@ -1671,8 +1671,14 @@ impl Design {
             || numeric(a) && numeric(b)
             || match (&self.types[a].kind, &self.types[b].kind) {
                 (
-                    TypeKind::Array { index: ia, elem: ea },
-                    TypeKind::Array { index: ib, elem: eb },
+                    TypeKind::Array {
+                        index: ia,
+                        elem: ea,
+                    },
+                    TypeKind::Array {
+                        index: ib,
+                        elem: eb,
+                    },
                 ) => ia.len() == ib.len() && self.closely_related(*ea, *eb),
                 _ => false,
             }

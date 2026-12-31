@@ -26,20 +26,32 @@ const LITERAL: &str = "assert f(ra_or_zero) and s /= ra_or_zero;\ns <= ra_or_zer
 #[test]
 fn function_that_needs_arguments() {
     let sub = "function ra_or_zero(a, b : integer) return integer";
-    let e = check(sub, "return a + b;", &format!("{LITERAL}\nn <= ra_or_zero(2, 3);"));
+    let e = check(
+        sub,
+        "return a + b;",
+        &format!("{LITERAL}\nn <= ra_or_zero(2, 3);"),
+    );
     assert_eq!(e, "");
 }
 
 #[test]
 fn function_of_the_same_result_type_that_needs_arguments() {
     let sub = "function ra_or_zero(a : integer) return work.p1.t";
-    let e = check(sub, "return work.p1.ra;", &format!("{LITERAL}\ns <= ra_or_zero(2);"));
+    let e = check(
+        sub,
+        "return work.p1.ra;",
+        &format!("{LITERAL}\ns <= ra_or_zero(2);"),
+    );
     assert_eq!(e, "");
 }
 
 #[test]
 fn procedure_of_the_same_name() {
-    let e = check("procedure ra_or_zero", "null;", &format!("{LITERAL}\nra_or_zero;"));
+    let e = check(
+        "procedure ra_or_zero",
+        "null;",
+        &format!("{LITERAL}\nra_or_zero;"),
+    );
     assert_eq!(e, "");
 }
 

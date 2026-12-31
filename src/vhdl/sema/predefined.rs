@@ -3,8 +3,8 @@
 //! `Builtin` body on demand for the operand types in play, and the native
 //! subprograms of packages STANDARD, ENV and TEXTIO.
 
-use super::{Design, RegionId};
 use super::hir::*;
+use super::{Design, RegionId};
 
 /// The types an expression could have, before its context picks one
 /// (used by overload resolution, §12.5).
