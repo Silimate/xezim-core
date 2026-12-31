@@ -453,6 +453,33 @@ pub(super) fn sv_string(s: &str) -> String {
     out
 }
 
+/// A part of a message (`ex_text`): literal text or an SV string.
+enum Text {
+    Lit(String),
+    Sv(String),
+}
+
+/// Whether every parenthesis of SV text `s` closes in it.
+fn balanced(s: &str) -> bool {
+    let (mut depth, mut quoted, mut esc) = (0i32, false, false);
+    for c in s.chars() {
+        match c {
+            _ if esc => esc = false,
+            '\\' if quoted => esc = true,
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
 impl<'a> Lw<'a> {
     fn err(&mut self, loc: &Loc, msg: impl Into<String>) {
         let (f, l, c) = self.d.file_line(loc);
@@ -3443,6 +3470,71 @@ impl<'a> Lw<'a> {
         }
     }
 
+    /// STRING `h` as an SV string. The parts of a concatenation are joined
+    /// as strings: as an array, each would be copied element by element.
+    fn ex_text(&mut self, h: &HExpr) -> String {
+        let mut parts = Vec::new();
+        self.text_parts(h, &mut parts);
+        let sv: Vec<String> = parts
+            .into_iter()
+            .map(|p| match p {
+                Text::Lit(s) => sv_string(&s),
+                Text::Sv(s) => s,
+            })
+            .collect();
+        match sv.as_slice() {
+            [] => "\"\"".into(),
+            [one] => one.clone(),
+            _ => format!("{{{}}}", sv.join(", ")),
+        }
+    }
+
+    fn text_parts(&mut self, h: &HExpr, out: &mut Vec<Text>) {
+        let is_char = self.base(h.ty) == self.d.std.character;
+        match &h.kind {
+            HExprKind::Qualified(x) => return self.text_parts(x, out),
+            HExprKind::Lit(v) => {
+                let elems = match v {
+                    Value::Array(av) => av.elems.as_slice(),
+                    v => std::slice::from_ref(v),
+                };
+                // Printable ASCII; other characters go by code, below.
+                let text: Option<String> = elems
+                    .iter()
+                    .map(|e| match e {
+                        Value::Enum(c @ 32..=126) => char::from_u32(*c),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(text) = text {
+                    if let Some(Text::Lit(last)) = out.last_mut() {
+                        last.push_str(&text);
+                    } else if !text.is_empty() {
+                        out.push(Text::Lit(text));
+                    }
+                    return;
+                }
+            }
+            HExprKind::Call(s, args) if matches!(&self.d.subprograms[*s].builtin, Some(Builtin::Op(op)) if op == "&") =>
+            {
+                for a in args {
+                    self.text_parts(a, out);
+                }
+                return;
+            }
+            _ => {}
+        }
+        let v = self.ex(h);
+        out.push(Text::Sv(if is_char {
+            format!("vh_sc({})", v)
+        } else {
+            match v.strip_prefix("vh_str(").and_then(|x| x.strip_suffix(')')) {
+                Some(s) if balanced(s) => s.to_string(),
+                _ => format!("vh_sv({})", v),
+            }
+        }));
+    }
+
     /// The value to store in an object of type `t` (array: length check
     /// and the target's bounds; scalar: range check).
     fn store_value(&mut self, target: &HExpr, v: &HExpr) -> String {
@@ -3569,7 +3661,7 @@ impl<'a> Lw<'a> {
                     }
                 };
                 let msg = match report {
-                    Some(m) => format!("vh_sv({})", self.ex(m)),
+                    Some(m) => self.ex_text(m),
                     None => "\"Assertion violation.\"".into(),
                 };
                 let call = format!(
