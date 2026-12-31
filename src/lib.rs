@@ -1571,13 +1571,10 @@ fn new_design_preprocessor(
         pp.add_include_dir(std::path::PathBuf::from(dir));
     }
     for (name, val) in defines {
+        let body = val.as_deref().unwrap_or_default();
         pp.define(
             name.clone(),
-            preprocessor::MacroDef {
-                name: name.clone(),
-                params: None,
-                body: val.clone().unwrap_or_default(),
-            },
+            preprocessor::MacroDef::from_command_line(name, body),
         );
     }
     pp
