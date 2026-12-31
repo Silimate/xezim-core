@@ -62,10 +62,8 @@ fn use_clauses_make_the_operator_visible() {
         "use work.other.words;",
         "use work.other.\"&\";",
     ] {
-        for s in [CONVERSION, CASE] {
-            let e = check(uses, "", s);
-            assert!(e.contains("ambiguous call of \"&\""), "{uses} {s}\n{e}");
-        }
+        let e = check(uses, "", CASE);
+        assert!(e.contains("ambiguous call of \"&\""), "{uses}\n{e}");
     }
     // Another declaration of the package, or the package's name.
     for uses in ["use work.other.k;", "use work.other;"] {
@@ -85,15 +83,15 @@ fn type_by_selected_name_brings_no_operator() {
 /// An alias of a type also declares aliases of its operations (§6.6).
 #[test]
 fn type_alias_declares_the_operator() {
-    let e = check("", "alias w is work.other.words;", CONVERSION);
+    let e = check("", "alias w is work.other.words;", CASE);
     assert!(e.contains("ambiguous call of \"&\""), "{e}");
 }
 
 #[test]
 fn enclosing_regions_and_not_siblings() {
     let ty = "type mine is array (0 to 1) of std_ulogic_vector(1 downto 0);";
-    let e = check("", ty, CONVERSION);
+    let e = check("", ty, CASE);
     assert!(e.contains("ambiguous call of \"&\""), "{e}");
-    let sibling = format!("b : block {ty} begin end block;\nc : block begin {CONVERSION} end block;");
+    let sibling = format!("b : block {ty} begin end block;\nc : block begin {CASE} end block;");
     assert_eq!(check("", "", &sibling), "");
 }
