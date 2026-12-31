@@ -3,7 +3,7 @@
 //! interface instance connected to it. Elaboration read them as 0, so a port
 //! sized by one was a bit wide and a generate condition took another branch.
 
-use xezim_core::elaborate::ElaboratedModule;
+use xezim_core::elaborate::{ElaboratedModule, resolve_type_width};
 
 const BUS: &str = "\
 package pk; typedef struct packed { logic [2:0] kind; logic [1:0][3:0] lanes; } info_t; endpackage
@@ -338,6 +338,89 @@ module top; other o (); mid m (); endmodule",
     );
 }
 
+/// §13.3, §13.4: the arguments and the result of a subroutine are sized in
+/// the scope that declares it.
+#[test]
+fn arguments_and_results_have_the_sizes_of_the_instance() {
+    let design = elaborate(
+        "\
+module dut (bus_if m); logic [5:0] v; logic u [4];
+  function automatic logic [$bits(m.id)-1:0] f(
+      input logic [$bits(m.id)-1:0] a, input logic [$size(m.mem)+1:0] b,
+      input logic [$bits(v)-1:0] c, input logic [$size(u)-1:0] d);
+    return a;
+  endfunction
+  task t(input logic [$bits(m.req.user)-1:0] a); endtask
+endmodule
+module top; bus_if #(8, 5) i (); bus_if #(3, 2) j (); dut x (i); dut y (j); endmodule",
+    )
+    .unwrap_or_else(|e| panic!("elaboration failed: {e}"));
+    let widths = |instance: &str| {
+        let f = &design.functions[&format!("{instance}.f")];
+        let t = &design.tasks[&format!("{instance}.t")];
+        let ports = f.ports.iter().chain(&t.ports).map(|p| &p.data_type);
+        std::iter::once(&f.return_type)
+            .chain(ports)
+            .map(|dt| resolve_type_width(dt, None, None))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(widths("x"), [8, 8, 10, 6, 4, 10]);
+    assert_eq!(widths("y"), [3, 3, 5, 6, 4, 4]);
+}
+
+/// §13.3, §13.4, §23.3: also in the top module and in its generate blocks.
+#[test]
+fn arguments_and_results_have_the_sizes_of_the_top_module() {
+    let design = elaborate(
+        "\
+module top; logic [26:0] v; logic [3:0] u [5];
+  function automatic logic [$bits(v)-1:0] f(input logic [$bits(v):0] a, logic [$size(u)-1:0] b);
+    return '1; endfunction
+  task t(input logic [$bits(u)-1:0] a); endtask
+  if (1) begin : g logic [2:0] w;
+    function automatic int f(input logic [$bits(v)-1:0] a, logic [$bits(w)-1:0] b); return 1; endfunction
+    task t(input logic [$bits(w)-1:0] a); endtask
+  end
+endmodule",
+    )
+    .unwrap_or_else(|e| panic!("elaboration failed: {e}"));
+    let widths = |scope: &str| {
+        let f = &design.functions[&format!("{scope}f")];
+        let t = &design.tasks[&format!("{scope}t")];
+        let ports = f.ports.iter().chain(&t.ports).map(|p| &p.data_type);
+        std::iter::once(&f.return_type)
+            .chain(ports)
+            .map(|dt| resolve_type_width(dt, None, None))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(widths(""), [27, 28, 5, 20]);
+    assert_eq!(widths("g."), [32, 27, 3, 3]);
+}
+
+/// §13.3, §23.9: a query names an earlier argument before a variable, a
+/// parameter or an interface port around the subroutine.
+#[test]
+fn arguments_have_the_sizes_of_earlier_arguments() {
+    let design = elaborate(
+        "\
+module dut (bus_if m); logic [15:0] v; localparam logic [31:0] P = 0;
+  function automatic int f(input logic [3:0] v, input logic [$bits(v)-1:0] a, input logic [5:0] P [3],
+      input logic [$size(P)-1:0] b, input logic [$bits(m.id)-1:0] c);
+    return 1;
+  endfunction
+  task t(input logic [1:0] m, input logic [$bits(m)-1:0] a, input logic [$bits(v)-1:0] b); endtask
+endmodule
+module top; bus_if #(8) i (); dut x (i); endmodule",
+    )
+    .unwrap_or_else(|e| panic!("elaboration failed: {e}"));
+    let widths = |ports: &[xezim_core::ast::decl::FunctionPort]| -> Vec<_> {
+        let types = ports.iter().map(|p| &p.data_type);
+        types.map(|dt| resolve_type_width(dt, None, None)).collect()
+    };
+    assert_eq!(widths(&design.functions["x.f"].ports), [4, 4, 6, 3, 8]);
+    assert_eq!(widths(&design.tasks["x.t"].ports), [2, 2, 16]);
+}
+
 /// §11.2.1: a size that is not known is an error, not 0; at run time and in a
 /// generate block that is not elaborated (§27.5) the query is legal.
 #[test]
@@ -353,6 +436,7 @@ module top; dyn_if i (); dut d (i); endmodule\n";
             "$size",
             "function int f(input logic [$size(m.q):0] a); return 1; endfunction",
         ),
+        ("$size", "task t(input logic [$size(m.q):0] a); endtask"),
     ] {
         let e = elaborate(&format!("{dynamic}module dut (dyn_if m); {body} endmodule"))
             .err()
