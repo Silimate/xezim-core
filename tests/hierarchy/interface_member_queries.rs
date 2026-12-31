@@ -3,6 +3,7 @@
 //! interface instance connected to it. Elaboration read them as 0, so a port
 //! sized by one was a bit wide and a generate condition took another branch.
 
+use xezim_core::ast::stmt::StatementKind;
 use xezim_core::elaborate::{ElaboratedModule, resolve_type_width};
 
 const BUS: &str = "\
@@ -419,6 +420,35 @@ module top; bus_if #(8) i (); dut x (i); endmodule",
     };
     assert_eq!(widths(&design.functions["x.f"].ports), [4, 4, 6, 3, 8]);
     assert_eq!(widths(&design.tasks["x.t"].ports), [2, 2, 16]);
+}
+
+/// §6.21, §13.3, §13.4: so are the variables declared in its body.
+#[test]
+fn variables_of_a_subroutine_have_the_sizes_of_the_instance() {
+    let design = elaborate(
+        "\
+module dut (bus_if m);
+  function automatic int f(); logic [$bits(m.id)-1:0] a; logic [$size(m.lanes, 2):1] b;
+    return $bits(a) + $bits(b); endfunction
+  task t(); logic [$bits(m.req.user)-1:0] a [2]; endtask
+endmodule
+module top; bus_if #(8, 5) i (); bus_if #(3, 2) j (); dut x (i); dut y (j); endmodule",
+    )
+    .unwrap_or_else(|e| panic!("elaboration failed: {e}"));
+    let widths = |instance: &str| {
+        let f = &design.functions[&format!("{instance}.f")];
+        let t = &design.tasks[&format!("{instance}.t")];
+        let body = f.items.iter().chain(t.items.iter());
+        body.filter_map(|s| match &s.kind {
+            StatementKind::VarDecl { data_type, .. } => {
+                Some(resolve_type_width(data_type, None, None))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(widths("x"), [8, 5, 10]);
+    assert_eq!(widths("y"), [3, 2, 4]);
 }
 
 /// §11.2.1: a size that is not known is an error, not 0; at run time and in a
