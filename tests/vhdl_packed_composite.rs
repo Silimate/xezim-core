@@ -192,3 +192,34 @@ end;
         }
     }
 }
+
+/// §5.3.2.2: an array constant without an index constraint takes the bounds of
+/// its value. It is a struct with bounds, the aggregate a vector.
+#[test]
+fn a_constant_takes_the_bounds_of_a_packed_aggregate() {
+    let sv = lowered(
+        r#"
+library ieee;
+use ieee.std_logic_1164.all;
+entity t is end;
+architecture a of t is
+  type pair_t is record p, q : std_ulogic; end record;
+  type pairs_t is array (natural range <>) of pair_t;
+  constant c : pairs_t := (('0', '1'), ('1', '0'), ('1', '1'));
+  constant v : std_ulogic_vector := ('0', '1', 'X');
+begin
+  process begin
+    report integer'image(c'left) & std_ulogic'image(c(1).p) & to_string(v);
+    wait;
+  end process;
+end;
+"#,
+    );
+    for (name, call) in [("_c = ", "_pk8_3("), ("_v = ", "_pk4_3(")] {
+        let line = sv
+            .lines()
+            .find(|l| l.trim_start().starts_with("vh_o") && l.contains(name))
+            .expect("the constant's value");
+        assert!(line.contains(call), "a vector stored as a struct: {line}");
+    }
+}
