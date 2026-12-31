@@ -566,7 +566,7 @@ mod tests {
     fn instance_names_follow_vhdl_case_rules() {
         let sv = r"module tb; wire a, b;
             Leaf #(.WIDTH(4), .\\Depth\ (2)) u
-              (.USB_VBus(a), .IN_Data(a & b), .OUT_q, .b, .Open(), .\\Mixed\ (b));
+              (.Bus_Live(a), .IN_Data(a & b), .OUT_q, .b, .Open(), .\\Mixed\ (b));
             endmodule";
         let mut parser = crate::sv_parser::parse::Parser::new(
             crate::sv_parser::lexer::Lexer::new(sv).tokenize(),
@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(
             got,
             [
-                ("usb_vbus", "a"),
+                ("bus_live", "a"),
                 ("in_data", "false"),
                 ("out_q", "true OUT_q"),
                 ("b", "true"),

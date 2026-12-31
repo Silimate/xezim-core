@@ -1,7 +1,7 @@
 //! IEEE 1800-2023 §23.6, §23.8: hierarchical names from SystemVerilog into
 //! VHDL instances. VHDL's basic identifiers do not distinguish case (IEEE
-//! 1076-2008 §15.4.2), so `u_hub.USB_Enable` names the port that the lowered
-//! module calls `usb_enable`.
+//! 1076-2008 §15.4.2), so `u_hub.Bus_Enable` names the port that the lowered
+//! module calls `bus_enable`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -287,40 +287,40 @@ mod tests {
             names.iter().enumerate().map(assign).collect()
         };
         let tb = [
-            ("dut.u_hub.USB_Data.High", "dut.u_hub.usb_data.high"),
-            ("dut.u_hub.USB_Data[K]", "dut.u_hub.usb_data"),
-            ("dut.u_hub.USB_Data[K][3:0]", "dut.u_hub.usb_data"),
-            ("g[1].w.u_hub.USB_Data", "g.w.u_hub.usb_data"),
-            ("g[0].w.u_hub.USB_Data[0]", "g.w.u_hub.usb_data"),
-            ("U_Hub.USB_Data", "U_Hub.usb_data"),
+            ("dut.u_hub.Bus_Data.High", "dut.u_hub.bus_data.high"),
+            ("dut.u_hub.Bus_Data[K]", "dut.u_hub.bus_data"),
+            ("dut.u_hub.Bus_Data[K][3:0]", "dut.u_hub.bus_data"),
+            ("g[1].w.u_hub.Bus_Data", "g.w.u_hub.bus_data"),
+            ("g[0].w.u_hub.Bus_Data[0]", "g.w.u_hub.bus_data"),
+            ("U_Hub.Bus_Data", "U_Hub.bus_data"),
             (r"dut.u_hub.\\Data\  ", "dut.u_hub._Data_"),
             (r"dut.u_hub.\Reg .\Logic ", "dut.u_hub.reg.logic"),
             ("dut.u_hub.U_Leaf.Sig", "dut.u_hub.u_leaf.Sig"),
-            ("tb.dut.u_hub.USB_Data", "tb.dut.u_hub.usb_data"),
-            ("$root.tb.dut.u_hub.USB_Data", "$root.tb.dut.u_hub.usb_data"),
-            ("dut.U_Hub.USB_Data", "dut.U_Hub.USB_Data"),
-            ("s.USB_Data", "s.USB_Data"),
-            ("r.USB_Data", "r.USB_Data"),
+            ("tb.dut.u_hub.Bus_Data", "tb.dut.u_hub.bus_data"),
+            ("$root.tb.dut.u_hub.Bus_Data", "$root.tb.dut.u_hub.bus_data"),
+            ("dut.U_Hub.Bus_Data", "dut.U_Hub.Bus_Data"),
+            ("s.Bus_Data", "s.Bus_Data"),
+            ("r.Bus_Data", "r.Bus_Data"),
         ];
         let monitor = [
-            ("u_hub.USB_Data", "u_hub.usb_data"),
-            ("wrap.u_hub.USB_Data", "wrap.u_hub.usb_data"),
-            ("tb.dut.u_hub.USB_Data", "tb.dut.u_hub.usb_data"),
+            ("u_hub.Bus_Data", "u_hub.bus_data"),
+            ("wrap.u_hub.Bus_Data", "wrap.u_hub.bus_data"),
+            ("tb.dut.u_hub.Bus_Data", "tb.dut.u_hub.bus_data"),
         ];
         let probe = [
-            ("tb.dut.u_hub.USB_Data", "tb.dut.u_hub.usb_data"),
-            ("x.USB_Data", "x.USB_Data"),
-            ("unknown.USB_Data", "unknown.USB_Data"),
+            ("tb.dut.u_hub.Bus_Data", "tb.dut.u_hub.bus_data"),
+            ("x.Bus_Data", "x.Bus_Data"),
+            ("unknown.Bus_Data", "unknown.Bus_Data"),
         ];
         let sources = |cases: &[(&'static str, &'static str)]| {
             written(&cases.iter().map(|c| c.0).collect::<Vec<_>>())
         };
         let sv = format!(
-            "module leaf; wire Sig, USB_Data; endmodule
+            "module leaf; wire Sig, Bus_Data; endmodule
             module wrap; hub u_hub (); monitor m (); endmodule
             module monitor; wire [31:0] w; {} endmodule
             module tb;
-                localparam K = 1; wire [31:0] w; struct {{ bit USB_Data; }} r;
+                localparam K = 1; wire [31:0] w; struct {{ bit Bus_Data; }} r;
                 wrap dut (); leaf s ();
                 for (genvar i = 0; i < 2; i++) begin : g wrap w (); end
                 hub U_Hub ();
@@ -336,7 +336,7 @@ mod tests {
         let tokens = crate::sv_parser::lexer::Lexer::new(&sv).tokenize();
         let mut parser = crate::sv_parser::parse::Parser::new(tokens);
         let mut descs = parser.parse_source_text().descriptions;
-        let hub = r"module hub; wire _Data_, usb_data, \reg ; leaf u_leaf ();
+        let hub = r"module hub; wire _Data_, bus_data, \reg ; leaf u_leaf ();
             struct packed { logic _F_; } r;
             assign q = u_leaf.Sig; assign q = r._F_; endmodule";
         descs.extend(super::super::parse_generated(hub).unwrap());
@@ -365,7 +365,7 @@ mod tests {
     /// instance, and a VHDL instance only where it can see it.
     #[test]
     fn a_head_names_the_innermost_declaration() {
-        let sv = "module leaf; wire USB_Data; endmodule
+        let sv = "module leaf; wire Bus_Data; endmodule
             module tb; top_of_mid t (); endmodule
             module top_of_mid; leaf z (); mid m (); endmodule
             module mid;
@@ -373,36 +373,36 @@ mod tests {
                 if (1) begin : y hub z (); end
             endmodule
             module process;
-                initial begin : u_hub int USB_Data; USB_Data = 1; end
-                assign q = u_hub.USB_Data;
-                if (1) begin : x hub u_hub (); assign q = u_hub.USB_Data; end
+                initial begin : u_hub int Bus_Data; Bus_Data = 1; end
+                assign q = u_hub.Bus_Data;
+                if (1) begin : x hub u_hub (); assign q = u_hub.Bus_Data; end
             endmodule
             module blocks;
-                if (1) begin : u_hub wire USB_Data; end
-                assign q = u_hub.USB_Data;
-                if (1) begin : b hub u (); assign q = u.USB_Data; end
-                if (1) begin : c leaf u (); assign q = u.USB_Data; end
-                assign q = b.u.USB_Data; assign q = c.u.USB_Data;
+                if (1) begin : u_hub wire Bus_Data; end
+                assign q = u_hub.Bus_Data;
+                if (1) begin : b hub u (); assign q = u.Bus_Data; end
+                if (1) begin : c leaf u (); assign q = u.Bus_Data; end
+                assign q = b.u.Bus_Data; assign q = c.u.Bus_Data;
             endmodule
             module arms #(parameter K = 1);
                 if (K) begin : a hub u (); end else begin : a leaf u (); end
-                assign q = a.u.USB_Data;
+                assign q = a.u.Bus_Data;
                 if (K) begin : e hub u (); end else begin : e leaf v (); end
-                assign q = e.u.USB_Data;
+                assign q = e.u.Bus_Data;
             endmodule
             module outer;
-                module inner; leaf hub (); assign q = hub.USB_Data; endmodule
-                module leaf; hub u (); assign q = u.USB_Data; assign q = h.USB_Data; endmodule
+                module inner; leaf hub (); assign q = hub.Bus_Data; endmodule
+                module leaf; hub u (); assign q = u.Bus_Data; assign q = h.Bus_Data; endmodule
                 hub h ();
                 inner i (); leaf l ();
-                assign q = l.u.USB_Data; assign q = i.hub.USB_Data;
+                assign q = l.u.Bus_Data; assign q = i.hub.Bus_Data;
             endmodule
-            module below; assign q = u_hub.USB_Data; assign q = z.USB_Data; endmodule";
+            module below; assign q = u_hub.Bus_Data; assign q = z.Bus_Data; endmodule";
         let tokens = crate::sv_parser::lexer::Lexer::new(sv).tokenize();
         let mut parser = crate::sv_parser::parse::Parser::new(tokens);
         let mut descs = parser.parse_source_text().descriptions;
         descs
-            .extend(super::super::parse_generated("module hub; wire usb_data; endmodule").unwrap());
+            .extend(super::super::parse_generated("module hub; wire bus_data; endmodule").unwrap());
         crate::scope_tree::build_design(&mut descs, None);
         let mut got = Vec::new();
         for d in &descs {
@@ -411,22 +411,22 @@ mod tests {
             }
         }
         let expected = [
-            "u_hub.USB_Data",
-            "u_hub.usb_data",
-            "u_hub.USB_Data",
-            "u.usb_data",
-            "u.USB_Data",
-            "b.u.usb_data",
-            "c.u.USB_Data",
-            "a.u.USB_Data",
-            "e.u.usb_data",
-            "hub.USB_Data",
-            "u.usb_data",
-            "h.usb_data",
-            "l.u.usb_data",
-            "i.hub.USB_Data",
-            "u_hub.usb_data",
-            "z.USB_Data",
+            "u_hub.Bus_Data",
+            "u_hub.bus_data",
+            "u_hub.Bus_Data",
+            "u.bus_data",
+            "u.Bus_Data",
+            "b.u.bus_data",
+            "c.u.Bus_Data",
+            "a.u.Bus_Data",
+            "e.u.bus_data",
+            "hub.Bus_Data",
+            "u.bus_data",
+            "h.bus_data",
+            "l.u.bus_data",
+            "i.hub.Bus_Data",
+            "u_hub.bus_data",
+            "z.Bus_Data",
         ];
         assert_eq!(got, expected);
     }
@@ -436,10 +436,10 @@ mod tests {
     /// is no top is not one.
     #[test]
     fn a_top_may_have_an_unused_wrapper() {
-        let sv = "module tb; hub u_hub (); assign q = $root.tb.u_hub.USB_Data; endmodule
+        let sv = "module tb; hub u_hub (); assign q = $root.tb.u_hub.Bus_Data; endmodule
             module checks;
-                assign q = tb.u_hub.USB_Data; assign q = $root.tb.u_hub.USB_Data;
-                assign q = hub.USB_Data;
+                assign q = tb.u_hub.Bus_Data; assign q = $root.tb.u_hub.Bus_Data;
+                assign q = hub.Bus_Data;
             endmodule
             module unused; tb t (); endmodule";
         let wrapper = crate::MULTI_TOP_WRAPPER;
@@ -448,7 +448,7 @@ mod tests {
             let tokens = crate::sv_parser::lexer::Lexer::new(sv).tokenize();
             let mut parser = crate::sv_parser::parse::Parser::new(tokens);
             let mut descs = parser.parse_source_text().descriptions;
-            let hub = "module hub; wire usb_data; endmodule";
+            let hub = "module hub; wire bus_data; endmodule";
             descs.extend(super::super::parse_generated(hub).unwrap());
             crate::scope_tree::build_design(&mut descs, Some(top));
             let mut got = Vec::new();
@@ -458,10 +458,10 @@ mod tests {
                 }
             }
             let expected = [
-                "$root.tb.u_hub.usb_data",
-                "tb.u_hub.usb_data",
-                "$root.tb.u_hub.usb_data",
-                "hub.USB_Data",
+                "$root.tb.u_hub.bus_data",
+                "tb.u_hub.bus_data",
+                "$root.tb.u_hub.bus_data",
+                "hub.Bus_Data",
             ];
             assert_eq!(got, expected, "with top {top}");
         }
