@@ -12,6 +12,7 @@ use crate::ast::expr::{BinaryOp, ExprKind, Expression, NumberBase, NumberLiteral
 use crate::ast::module::PortList;
 use crate::ast::types::DataType;
 
+use super::cst::fold;
 use super::sema::{RootReq, SvConst, SvModule};
 
 /// The SV modules (also interfaces and programs), by lower-case name.
@@ -123,7 +124,7 @@ fn request(
     for pc in mi.params.iter().flatten() {
         let (name, v) = match pc {
             ParamConnection::Ordered(v) => (None, v),
-            ParamConnection::Named { name, value } => (Some(name.name.to_ascii_lowercase()), value),
+            ParamConnection::Named { name, value } => (Some(fold(&name.name)), value),
         };
         let Some(ParamValue::Expr(e)) = v else {
             continue;
@@ -148,9 +149,16 @@ fn request(
     })
 }
 
+/// The lowered module's name for the port that SV calls `name`: VHDL's basic
+/// identifiers do not distinguish case (IEEE 1076-2008 §15.4.2), its extended
+/// ones do (§15.4.3).
+fn lowered_name(name: &str) -> String {
+    super::lower::sv_ident(&fold(name))
+}
+
 /// Point the SV instances of VHDL entities at the lowered modules
 /// (`names`, by request), without parameter overrides (the module is
-/// lowered for them) and with the port names VHDL gives (lower case).
+/// lowered for them) and with the port names it has.
 pub fn rewrite(descs: &mut [Description], reqs: &[RootReq], names: &[String]) {
     let defined: BTreeSet<String> = sv_modules(descs).into_values().map(|m| m.name).collect();
     let entities: BTreeSet<String> = reqs.iter().map(|r| r.entity.clone()).collect();
@@ -175,8 +183,30 @@ pub fn rewrite(descs: &mut [Description], reqs: &[RootReq], names: &[String]) {
             mi.params = None;
             for inst in &mut mi.instances {
                 for c in &mut inst.connections {
-                    if let PortConnection::Named { name, .. } = c {
-                        name.name = super::lower_ident(&name.name);
+                    match c {
+                        PortConnection::Named {
+                            name,
+                            implicit: true,
+                            ..
+                        } => {
+                            // §23.3.2.2: `.name` also names the net, which
+                            // keeps its own spelling.
+                            let port = lowered_name(&name.name);
+                            if port != name.name {
+                                let actual = name.clone();
+                                name.name = port;
+                                *c = PortConnection::NamedIdent {
+                                    name: name.clone(),
+                                    actual,
+                                    bound: crate::ast::binding::Bound::UNSET,
+                                };
+                            }
+                        }
+                        PortConnection::Named { name, .. }
+                        | PortConnection::NamedIdent { name, .. } => {
+                            name.name = lowered_name(&name.name);
+                        }
+                        _ => {}
                     }
                 }
             }
