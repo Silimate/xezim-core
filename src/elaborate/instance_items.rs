@@ -87,15 +87,17 @@ pub(super) fn inline_instantiation_items(
     // §23.10.1: which pending defparams matched an instance of this scope.
     // The caller records the others (`unmatched_defparams`).
     let mut dp_matched = vec![false; defparams.len()];
-    for item in items {
-        let item_floor = *items_end;
-        *items_end = (*items_end).max(match item {
-            ModuleItem::InitialConstruct(ic) => ic.span.end as usize,
-            ModuleItem::AlwaysConstruct(ac) => ac.span.end as usize,
-            ModuleItem::AssertionItem(a) => a.span.end as usize,
-            ModuleItem::ModuleInstantiation(mi) => mi.span.end as usize,
-            _ => 0,
-        });
+    let order = interface_members::visit_order(
+        items,
+        source_def.name(),
+        definitions,
+        &cache.interface_queries,
+        *items_end,
+    );
+    for i in 0..items.len() {
+        let (i, item_floor) = order.as_ref().map_or((i, *items_end), |order| order[i]);
+        let item = &items[i];
+        *items_end = (*items_end).max(interface_members::item_end(item));
         if let ModuleItem::ModuleInstantiation(inst) = item {
             let sub_mod_name = &inst.module_name.name;
             let __inst_t0 = iprof_now();
@@ -2677,6 +2679,12 @@ pub(super) fn inline_instantiation_items(
                     sub_mod.ports(),
                     &sub_local_params,
                 );
+                let queries_interfaces = cache.interface_queries.made_by(&sub_mod);
+                if queries_interfaces {
+                    let bindings =
+                        interface_members::resolved(&sub_interface_map, &inst_prefix, elab);
+                    decl_shapes::bind_interfaces(bindings);
+                }
                 for (formal, bound) in &sub_interface_map {
                     elab.interface_port_aliases
                         .insert(cat2(&inst_prefix, formal), bound.clone());
@@ -2919,6 +2927,14 @@ pub(super) fn inline_instantiation_items(
                     param_scope,
                 )?;
                 iprof_since("prepare_module_items", __tp);
+                if queries_interfaces {
+                    interface_members::note_unsized_in_body(
+                        sub_mod,
+                        &prepared_sub.effective_items,
+                        &sub_local_params,
+                    );
+                    interface_members::report_unsized(elab, sub_mod.name())?;
+                }
                 if !inherited_constants.is_empty() {
                     let mut declared = HashSet::default();
                     for pd in item_param_decls(&prepared_sub.effective_items) {
@@ -4159,6 +4175,17 @@ pub(super) fn inline_instantiation_items(
                             }
                         }
                     }
+                }
+                if matches!(sub_mod, Definition::Interface(_)) {
+                    interface_members::capture(
+                        inst_prefix.trim_end_matches('.'),
+                        sub_mod,
+                        &prepared_sub.effective_items,
+                        &sub_interface_map,
+                        &sub_merged_params,
+                        elab,
+                        &cache.interface_queries,
+                    );
                 }
                 // §8.25, §23.10: the types this instance binds its type names
                 // to, for the arguments of class specializations.

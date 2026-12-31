@@ -31,6 +31,7 @@ mod context_maps;
 #[cfg(test)]
 mod context_maps_tests;
 mod interface_arrays;
+mod interface_members;
 pub mod interface_ports;
 mod exported_tasks;
 pub use exported_tasks::resolve_exported_tasks;
@@ -4736,6 +4737,8 @@ struct InlineCache {
     forced_ports: forced_ports::ForcedPorts,
     /// Portless compilation-unit binds keyed by target definition (§23.11).
     unit_module_binds: HashMap<String, Vec<crate::ast::decl::BindDirective>>,
+    /// The definitions that query members of their interface ports.
+    interface_queries: interface_members::Queries,
     /// Prepared bodies (`prepare_module_items`).
     prepared: prepared_bodies::PreparedBodies,
     /// Whether preparation leaves value-parameter references symbolic.

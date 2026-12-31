@@ -50,7 +50,11 @@ pub(super) fn literalize_stmt_decl_dims(items: &mut [ModuleItem], params: &HashM
     // logic [n-1:0] a;`). Nothing else binds that name for the run-time
     // sizing, so a module without parameters or typedefs still needs the
     // fold when one of its bodies declares a parameter.
-    if params.is_empty() && tds.is_empty() && !items_declare_stmt_params(items) {
+    if params.is_empty()
+        && tds.is_empty()
+        && decl_shapes::interface_bindings().is_none()
+        && !items_declare_stmt_params(items)
+    {
         return;
     }
     lsdd_items(items, params, &tds);
@@ -136,10 +140,14 @@ fn lsdd_items(
                 lsdd_body(std::slice::from_mut(&mut fc.stmt), params, tds)
             }
             ModuleItem::TaskDeclaration(td) => {
+                let _hidden =
+                    decl_shapes::hide_interfaces(td.ports.iter().map(|p| p.name.name.as_str()));
                 let seen = LsddNames::new(params, tds).in_class(&classes, &td.name.scopes);
                 lsdd_shared_body(&mut td.items, &seen.params, &seen.tds)
             }
             ModuleItem::FunctionDeclaration(fd) => {
+                let _hidden =
+                    decl_shapes::hide_interfaces(fd.ports.iter().map(|p| p.name.name.as_str()));
                 let seen = LsddNames::new(params, tds).in_class(&classes, &fd.name.scopes);
                 lsdd_shared_body(&mut fd.items, &seen.params, &seen.tds)
             }
@@ -454,6 +462,11 @@ fn lsdd_queries_a_declaration(expr: &Expression, env: &HashMap<String, Value>) -
 /// the query against the parameter-only scope. Preserve each substituted
 /// parameter's original width and sign for enclosing casts and operations.
 fn lsdd_bind_query_operands(e: &mut Expression, env: &HashMap<String, Value>) {
+    // §20.6.2, §20.7, §25.3: an interface port is known only here.
+    if let Some(v) = interface_members::query(e, env) {
+        *e = int_literal(v, e.span);
+        return;
+    }
     match &mut e.kind {
         ExprKind::Ident(bx_ident) if (&**bx_ident).root.is_none() && (&**bx_ident).path.len() == 1 && (&**bx_ident).path[0].selects.is_empty() => { let h = &mut **bx_ident;
             if let Some(bound) = env.get(&h.path[0].name.name).and_then(|v| const_value_literal(v, e.span)) {
@@ -565,6 +578,15 @@ fn lsdd_scope(
     tds: &HashMap<String, DataType>,
 ) {
     let mut saved: Vec<(String, Option<Value>)> = Vec::new();
+    let _hidden = decl_shapes::hide_interfaces(stmts.iter().flat_map(|s| {
+        match &s.kind {
+            StatementKind::ParamDecl { declarators, .. }
+            | StatementKind::VarDecl { declarators, .. } => declarators.as_slice(),
+            _ => &[],
+        }
+        .iter()
+        .map(|d| d.name.name.as_str())
+    }));
     for s in stmts.iter() {
         match &s.kind {
             StatementKind::ParamDecl { declarators, .. } => {
@@ -725,6 +747,56 @@ pub(super) fn lsdd_data_type(dt: &mut DataType, env: &HashMap<String, Value>) {
         if let PackedDimension::Range { left, right, .. } = dim {
             lsdd_expr(left, env);
             lsdd_expr(right, env);
+        }
+    }
+}
+
+/// §13.3, §13.4, §20.6.2, §20.7: fold the declaration queries that size the
+/// arguments of a subroutine (`input logic [$bits(v)-1:0] a`). Nothing in the
+/// subroutine is named there, and the call, which sizes them, doesn't know the
+/// declarations of the scope around it. An argument can be named after its
+/// declaration (`input logic [3:0] a, input logic [$bits(a)-1:0] b`).
+pub(super) fn fold_argument_queries(ports: &mut [FunctionPort], params: &HashMap<String, Value>) {
+    for i in 0..ports.len() {
+        let (earlier, rest) = ports.split_at_mut(i);
+        let port = &mut rest[0];
+        let mut names = Vec::new();
+        interface_members::bounds(&port.data_type, &port.dimensions, &mut |e| {
+            if lsdd_queries_a_declaration(e, &HashMap::default()) {
+                lsdd_all_names(e, &mut names);
+            }
+        });
+        let named: Vec<_> = earlier
+            .iter()
+            .filter(|p| names.contains(&p.name.name))
+            .collect();
+        if named.is_empty() {
+            if !names.is_empty() {
+                fold_actual_decl_queries(&mut port.data_type, &mut port.dimensions, params);
+            }
+            continue;
+        }
+        let mut params = params.clone();
+        params.retain(|name, _| !named.iter().any(|p| p.name.name == *name));
+        if let Some(_declared) = decl_shapes::declare_arguments(&named) {
+            fold_actual_decl_queries(&mut port.data_type, &mut port.dimensions, &params);
+        }
+    }
+}
+
+/// `fold_argument_queries` for the arguments and results of the subroutines
+/// that `items` declare.
+pub(super) fn fold_signature_queries(items: &mut [ModuleItem], params: &HashMap<String, Value>) {
+    for item in items {
+        match item {
+            ModuleItem::TaskDeclaration(td) if !td.name.has_scope() => {
+                fold_argument_queries(&mut td.ports, params)
+            }
+            ModuleItem::FunctionDeclaration(fd) if !fd.name.has_scope() => {
+                fold_actual_decl_queries(&mut fd.return_type, &mut [], params);
+                fold_argument_queries(&mut fd.ports, params)
+            }
+            _ => {}
         }
     }
 }

@@ -528,8 +528,9 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             }
             // §20.6.2, §7.2: a member of a declared variable by its declared
             // type first, see `$bits` in `const_eval_i64_with_params`.
-            let declared =
-                decl_member_bits(inner, Some(params)).and_then(|b| u32::try_from(b).ok());
+            let declared = scoped_constant_bits(inner, params).or_else(|| {
+                decl_member_bits(inner, Some(params)).and_then(|b| u32::try_from(b).ok())
+            });
             let w: u32 = match &inner.kind {
                 _ if declared.is_some() => declared.unwrap_or(0),
                 // §6.16: a character of a `string` parameter is a `byte`.
@@ -570,6 +571,9 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                                     .and_then(|k| m.get(k).copied())
                                     .or_else(|| m.get(n).copied())
                             })
+                        })
+                        .or_else(|| {
+                            (hier.path.len() == 1).then(|| imported_constant_bits(n, params))?
                         })
                         // §20.6.2 over a BUILT-IN type — see the matching arm
                         // in `const_eval_i64_with_params`.
