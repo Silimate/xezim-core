@@ -556,3 +556,59 @@ fn sv_const(e: &Expression, scope: &Scope, depth: u32) -> Option<SvConst> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// IEEE 1076-2008 §15.4.2, §15.4.3; IEEE 1800-2023 §23.3.2: every form of
+    /// a named connection finds a VHDL port or generic whatever its case, and
+    /// an extended identifier only as it is written. A connection to a plain
+    /// name kept the case SV gave it and named no port.
+    #[test]
+    fn instance_names_follow_vhdl_case_rules() {
+        let sv = r"module tb; wire a, OUT_q, b;
+            Leaf #(.WIDTH(4), .\\Depth\ (2)) u
+              (.USB_VBus(a), .IN_Data(a & b), .OUT_q, .b, .Open(), .\\Mixed\ (b));
+            endmodule";
+        let mut parser = crate::sv_parser::parse::Parser::new(
+            crate::sv_parser::lexer::Lexer::new(sv).tokenize(),
+        );
+        let mut descs = parser.parse_source_text().descriptions;
+        let entities = BTreeSet::from(["leaf".to_string()]);
+        let reqs = root_requests(&descs, &entities).unwrap();
+        let generics: Vec<_> = reqs[0].generics.iter().map(|g| g.0.as_deref()).collect();
+        assert_eq!(generics, [Some("width"), Some(r"\Depth\")]);
+
+        rewrite(&mut descs, &reqs, &["leaf".to_string()]);
+        let Description::Module(m) = &descs[0] else {
+            panic!("not a module");
+        };
+        let mut got = Vec::new();
+        visit(&m.items, &mut |mi| {
+            for c in &mi.instances[0].connections {
+                got.push(match c {
+                    PortConnection::Named { name, implicit, .. } => {
+                        (name.name.clone(), implicit.to_string())
+                    }
+                    PortConnection::NamedIdent { name, actual, .. } => {
+                        (name.name.clone(), actual.name.clone())
+                    }
+                    _ => panic!("not a named connection"),
+                });
+            }
+        });
+        let got: Vec<_> = got.iter().map(|(p, a)| (p.as_str(), a.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("usb_vbus", "a"),
+                ("in_data", "false"),
+                ("out_q", "OUT_q"),
+                ("b", "true"),
+                ("open", "false"),
+                ("_Mixed_", "b"),
+            ]
+        );
+    }
+}

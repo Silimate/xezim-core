@@ -253,3 +253,106 @@ impl Paths {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::expr::{ExprKind, Expression};
+
+    fn dotted(e: &Expression) -> String {
+        match &e.kind {
+            ExprKind::Ident(h) => {
+                let path: Vec<_> = h.path.iter().map(|s| s.name.name.as_str()).collect();
+                path.join(".")
+            }
+            ExprKind::MemberAccess(m) => format!("{}.{}", dotted(&m.expr), m.member.name),
+            ExprKind::Index { expr, .. } => dotted(expr),
+            ExprKind::RangeSelect(r) => dotted(&r.expr),
+            _ => panic!("not a name: {e:?}"),
+        }
+    }
+
+    /// IEEE 1800-2023 §23.6, §23.8, IEEE 1076-2008 §15.4.2: the segments of a
+    /// path below a VHDL instance take the spelling of its lowered module,
+    /// those below a SystemVerilog instance keep theirs, and so does a path
+    /// whose head names one or the other.
+    #[test]
+    fn paths_into_vhdl_take_its_spelling() {
+        let written = |names: &[&str]| -> String {
+            let assign = |(i, name): (usize, &&str)| format!("assign w[{i}] = {name};\n");
+            names.iter().enumerate().map(assign).collect()
+        };
+        let tb = [
+            ("dut.u_hub.USB_Data.High", "dut.u_hub.usb_data.high"),
+            ("dut.u_hub.USB_Data[K]", "dut.u_hub.usb_data"),
+            ("dut.u_hub.USB_Data[K][3:0]", "dut.u_hub.usb_data"),
+            ("g[1].w.u_hub.USB_Data", "g.w.u_hub.usb_data"),
+            ("g[0].w.u_hub.USB_Data[0]", "g.w.u_hub.usb_data"),
+            ("U_Hub.USB_Data", "U_Hub.usb_data"),
+            (r"dut.u_hub.\\Data\  ", "dut.u_hub._Data_"),
+            (r"dut.u_hub.\Reg .\Logic ", "dut.u_hub.reg.logic"),
+            ("dut.u_hub.U_Leaf.Sig", "dut.u_hub.u_leaf.Sig"),
+            ("tb.dut.u_hub.USB_Data", "tb.dut.u_hub.usb_data"),
+            ("$root.tb.dut.u_hub.USB_Data", "$root.tb.dut.u_hub.usb_data"),
+            ("dut.U_Hub.USB_Data", "dut.U_Hub.USB_Data"),
+            ("s.USB_Data", "s.USB_Data"),
+            ("r.USB_Data", "r.USB_Data"),
+        ];
+        let monitor = [
+            ("u_hub.USB_Data", "u_hub.usb_data"),
+            ("tb.dut.u_hub.USB_Data", "tb.dut.u_hub.usb_data"),
+        ];
+        let probe = [
+            ("tb.dut.u_hub.USB_Data", "tb.dut.u_hub.usb_data"),
+            ("x.USB_Data", "x.USB_Data"),
+            ("unknown.USB_Data", "unknown.USB_Data"),
+        ];
+        let sources = |cases: &[(&'static str, &'static str)]| {
+            written(&cases.iter().map(|c| c.0).collect::<Vec<_>>())
+        };
+        let sv = format!(
+            "module leaf; endmodule
+            module wrap; hub u_hub (); monitor m (); endmodule
+            module monitor; wire [31:0] w; {} endmodule
+            module tb;
+                localparam K = 1; wire [31:0] w; struct {{ bit USB_Data; }} r;
+                wrap dut (); leaf s ();
+                for (genvar i = 0; i < 2; i++) begin : g wrap w (); end
+                if (1) begin hub U_Hub (); end
+                {}
+            endmodule
+            module other; hub x (); probe p (); endmodule
+            module another; leaf x (); probe p (); endmodule
+            module probe; wire [31:0] w; {} endmodule",
+            sources(&monitor),
+            sources(&tb),
+            sources(&probe)
+        );
+        let tokens = crate::sv_parser::lexer::Lexer::new(&sv).tokenize();
+        let mut parser = crate::sv_parser::parse::Parser::new(tokens);
+        let mut descs = parser.parse_source_text().descriptions;
+        let hub = "module hub; wire _Data_; leaf u_leaf (); assign q = u_leaf.Sig; endmodule";
+        descs.extend(super::super::parse_generated(hub).unwrap());
+        crate::scope_tree::build_design(&mut descs);
+        let mut checked = 0;
+        for d in &descs {
+            let Description::Module(m) = d else { continue };
+            let cases: &[_] = match m.name.name.as_str() {
+                "tb" => &tb,
+                "monitor" => &monitor,
+                "probe" => &probe,
+                "hub" => &[("u_leaf.Sig", "u_leaf.Sig")],
+                _ => continue,
+            };
+            let assigns = m.items.iter().filter_map(|item| match item {
+                ModuleItem::ContinuousAssign(a) => Some(&a.assignments[0].1),
+                _ => None,
+            });
+            let got: Vec<_> = assigns.map(dotted).collect();
+            let expected: Vec<_> = cases.iter().map(|c| c.1).collect();
+            assert_eq!(got, expected, "in {}", m.name.name);
+            checked += got.len();
+        }
+        assert_eq!(checked, 20);
+    }
+}
