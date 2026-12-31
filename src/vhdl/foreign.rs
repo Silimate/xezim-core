@@ -560,10 +560,11 @@ mod tests {
     /// IEEE 1076-2008 §15.4.2, §15.4.3; IEEE 1800-2023 §23.3.2: every form of
     /// a named connection finds a VHDL port or generic whatever its case, and
     /// an extended identifier only as it is written. A connection to a plain
-    /// name kept the case SV gave it and named no port.
+    /// name kept the case SV gave it and named no port. `.OUT_q` needs a net
+    /// of that name (§23.3.2.2) and declares none.
     #[test]
     fn instance_names_follow_vhdl_case_rules() {
-        let sv = r"module tb; wire a, OUT_q, b;
+        let sv = r"module tb; wire a, b;
             Leaf #(.WIDTH(4), .\\Depth\ (2)) u
               (.USB_VBus(a), .IN_Data(a & b), .OUT_q, .b, .Open(), .\\Mixed\ (b));
             endmodule";
@@ -584,8 +585,19 @@ mod tests {
         visit(&m.items, &mut |mi| {
             for c in &mi.instances[0].connections {
                 got.push(match c {
-                    PortConnection::Named { name, implicit, .. } => {
-                        (name.name.clone(), implicit.to_string())
+                    PortConnection::Named {
+                        name,
+                        expr,
+                        implicit,
+                    } => {
+                        let net = expr.as_ref().filter(|_| *implicit).map(|e| match &e.kind {
+                            ExprKind::Ident(h) => format!(" {}", h.path[0].name.name),
+                            _ => panic!("not a name"),
+                        });
+                        (
+                            name.name.clone(),
+                            format!("{implicit}{}", net.unwrap_or_default()),
+                        )
                     }
                     PortConnection::NamedIdent { name, actual, .. } => {
                         (name.name.clone(), actual.name.clone())
@@ -594,13 +606,17 @@ mod tests {
                 });
             }
         });
+        crate::scope_tree::build_design(&mut descs);
+        let tree = crate::scope_tree::tree_of("tb").unwrap();
+        assert!(tree.lookup(tree.root, "a").is_some());
+        assert!(tree.lookup(tree.root, "OUT_q").is_none());
         let got: Vec<_> = got.iter().map(|(p, a)| (p.as_str(), a.as_str())).collect();
         assert_eq!(
             got,
             [
                 ("usb_vbus", "a"),
                 ("in_data", "false"),
-                ("out_q", "OUT_q"),
+                ("out_q", "true OUT_q"),
                 ("b", "true"),
                 ("open", "false"),
                 ("_Mixed_", "b"),

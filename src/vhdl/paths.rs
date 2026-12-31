@@ -230,6 +230,7 @@ impl Definition<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ast::decl::ModuleItem;
     use crate::ast::expr::{ExprKind, Expression};
 
     fn dotted(e: &Expression) -> String {
@@ -242,6 +243,18 @@ mod tests {
             ExprKind::Index { expr, .. } => dotted(expr),
             ExprKind::RangeSelect(r) => dotted(&r.expr),
             _ => panic!("not a name: {e:?}"),
+        }
+    }
+
+    /// The right sides of the continuous assignments in `items`, in order.
+    fn assigned(items: &[ModuleItem], out: &mut Vec<String>) {
+        for item in items {
+            match item {
+                ModuleItem::ContinuousAssign(a) => out.push(dotted(&a.assignments[0].1)),
+                ModuleItem::GenerateIf(g) => g.branches.iter().for_each(|b| assigned(&b.1, out)),
+                ModuleItem::NestedModule(m) => assigned(&m.items, out),
+                _ => {}
+            }
         }
     }
 
@@ -273,6 +286,7 @@ mod tests {
         ];
         let monitor = [
             ("u_hub.USB_Data", "u_hub.usb_data"),
+            ("wrap.u_hub.USB_Data", "wrap.u_hub.usb_data"),
             ("tb.dut.u_hub.USB_Data", "tb.dut.u_hub.usb_data"),
         ];
         let probe = [
@@ -284,14 +298,14 @@ mod tests {
             written(&cases.iter().map(|c| c.0).collect::<Vec<_>>())
         };
         let sv = format!(
-            "module leaf; endmodule
+            "module leaf; wire Sig, USB_Data; endmodule
             module wrap; hub u_hub (); monitor m (); endmodule
             module monitor; wire [31:0] w; {} endmodule
             module tb;
                 localparam K = 1; wire [31:0] w; struct {{ bit USB_Data; }} r;
                 wrap dut (); leaf s ();
                 for (genvar i = 0; i < 2; i++) begin : g wrap w (); end
-                if (1) begin hub U_Hub (); end
+                hub U_Hub ();
                 {}
             endmodule
             module other; hub x (); probe p (); endmodule
@@ -304,7 +318,9 @@ mod tests {
         let tokens = crate::sv_parser::lexer::Lexer::new(&sv).tokenize();
         let mut parser = crate::sv_parser::parse::Parser::new(tokens);
         let mut descs = parser.parse_source_text().descriptions;
-        let hub = "module hub; wire _Data_; leaf u_leaf (); assign q = u_leaf.Sig; endmodule";
+        let hub = r"module hub; wire _Data_, usb_data, \reg ; leaf u_leaf ();
+            struct packed { logic _F_; } r;
+            assign q = u_leaf.Sig; assign q = r._F_; endmodule";
         descs.extend(super::super::parse_generated(hub).unwrap());
         crate::scope_tree::build_design(&mut descs);
         let mut checked = 0;
@@ -314,18 +330,86 @@ mod tests {
                 "tb" => &tb,
                 "monitor" => &monitor,
                 "probe" => &probe,
-                "hub" => &[("u_leaf.Sig", "u_leaf.Sig")],
+                "hub" => &[("u_leaf.Sig", "u_leaf.Sig"), ("r._F_", "r._F_")],
                 _ => continue,
             };
-            let assigns = m.items.iter().filter_map(|item| match item {
-                ModuleItem::ContinuousAssign(a) => Some(&a.assignments[0].1),
-                _ => None,
-            });
-            let got: Vec<_> = assigns.map(dotted).collect();
+            let mut got = Vec::new();
+            assigned(&m.items, &mut got);
             let expected: Vec<_> = cases.iter().map(|c| c.1).collect();
             assert_eq!(got, expected, "in {}", m.name.name);
             checked += got.len();
         }
-        assert_eq!(checked, 20);
+        assert_eq!(checked, 22);
+    }
+
+    /// IEEE 1800-2023 §23.8, §23.9, §27.5, §23.4: the head of a path names
+    /// what the scopes around it declare first, also a block that holds no
+    /// instance, and a VHDL instance only where it can see it.
+    #[test]
+    fn a_head_names_the_innermost_declaration() {
+        let sv = "module leaf; wire USB_Data; endmodule
+            module tb; top_of_mid t (); endmodule
+            module top_of_mid; leaf z (); mid m (); endmodule
+            module mid;
+                hub u_hub (); process p (); blocks b (); arms a (); outer o (); below l ();
+                if (1) begin : y hub z (); end
+            endmodule
+            module process;
+                initial begin : u_hub int USB_Data; USB_Data = 1; end
+                assign q = u_hub.USB_Data;
+                if (1) begin : x hub u_hub (); assign q = u_hub.USB_Data; end
+            endmodule
+            module blocks;
+                if (1) begin : u_hub wire USB_Data; end
+                assign q = u_hub.USB_Data;
+                if (1) begin : b hub u (); assign q = u.USB_Data; end
+                if (1) begin : c leaf u (); assign q = u.USB_Data; end
+                assign q = b.u.USB_Data; assign q = c.u.USB_Data;
+            endmodule
+            module arms #(parameter K = 1);
+                if (K) begin : a hub u (); end else begin : a leaf u (); end
+                assign q = a.u.USB_Data;
+                if (K) begin : e hub u (); end else begin : e leaf v (); end
+                assign q = e.u.USB_Data;
+            endmodule
+            module outer;
+                module inner; leaf hub (); assign q = hub.USB_Data; endmodule
+                module leaf; hub u (); assign q = u.USB_Data; assign q = h.USB_Data; endmodule
+                hub h ();
+                inner i (); leaf l ();
+                assign q = l.u.USB_Data; assign q = i.hub.USB_Data;
+            endmodule
+            module below; assign q = u_hub.USB_Data; assign q = z.USB_Data; endmodule";
+        let tokens = crate::sv_parser::lexer::Lexer::new(sv).tokenize();
+        let mut parser = crate::sv_parser::parse::Parser::new(tokens);
+        let mut descs = parser.parse_source_text().descriptions;
+        descs
+            .extend(super::super::parse_generated("module hub; wire usb_data; endmodule").unwrap());
+        crate::scope_tree::build_design(&mut descs);
+        let mut got = Vec::new();
+        for d in &descs {
+            if let Description::Module(m) = d {
+                assigned(&m.items, &mut got);
+            }
+        }
+        let expected = [
+            "u_hub.USB_Data",
+            "u_hub.usb_data",
+            "u_hub.USB_Data",
+            "u.usb_data",
+            "u.USB_Data",
+            "b.u.usb_data",
+            "c.u.USB_Data",
+            "a.u.USB_Data",
+            "e.u.usb_data",
+            "hub.USB_Data",
+            "u.usb_data",
+            "h.usb_data",
+            "l.u.usb_data",
+            "i.hub.USB_Data",
+            "u_hub.usb_data",
+            "z.USB_Data",
+        ];
+        assert_eq!(got, expected);
     }
 }
