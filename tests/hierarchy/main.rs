@@ -40,6 +40,7 @@ mod generated_aggregate_metadata;
 mod hierarchical_whole_array_assign;
 mod incremental_bind_elaboration;
 mod instance_extern_methods;
+mod interface_member_queries;
 mod issue_scope_shadowing;
 mod module_class_lookup;
 mod package_array_params;
