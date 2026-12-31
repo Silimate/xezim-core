@@ -211,6 +211,9 @@ struct Lw<'a> {
     /// driven by field (`leaves::Step::PRec`), one leaf per element and
     /// field, so several processes may drive different elements.
     record_pack_split: BTreeSet<TypeId>,
+    /// Index and bound expressions of a name (by address) evaluated before
+    /// the statement that uses it (`freeze`).
+    frozen: HashMap<*const HExpr, String>,
     /// Procedures lowered per calling process and signal actuals.
     specs: Vec<elab::Spec>,
     spec_keys: HashMap<String, usize>,
@@ -384,6 +387,7 @@ impl<'a> Lw<'a> {
             forced: BTreeSet::new(),
             record_pack_ok: BTreeSet::new(),
             record_pack_split: BTreeSet::new(),
+            frozen: HashMap::new(),
             specs: Vec::new(),
             spec_keys: HashMap::new(),
             spec_todo: Vec::new(),
@@ -1068,6 +1072,11 @@ impl<'a> Lw<'a> {
     // ---- expressions -----------------------------------------------------------------
 
     fn ex(&mut self, h: &HExpr) -> String {
+        if !self.frozen.is_empty()
+            && let Some(t) = self.frozen.get(&std::ptr::from_ref(h))
+        {
+            return t.clone();
+        }
         match &h.kind {
             HExprKind::Lit(v) => {
                 if let (Value::Array(av), Repr::Pk(w, _)) = (v, self.erepr(h)) {
@@ -3434,9 +3443,9 @@ impl<'a> Lw<'a> {
                         return String::new();
                     };
                     let bf = self.coerce(base.clone(), &br, &fat, Some(bsv.clone()), &loc);
-                    let (left, _, _) = self.range_parts(r);
+                    let (left, right, dn) = self.range_parts(r);
                     let put = format!(
-                        "{name}_put({bf}, vh_ix({left}, {bl}, {brr}, {bdn}, {f}, {l}), {value}, {f}, {l})",
+                        "{name}_put({bf}, vh_ix({left}, {bl}, {brr}, {bdn}, {f}, {l}), {value}, vh_len({left}, {right}, {dn}), {f}, {l})",
                         name = name,
                         bf = bf,
                         left = left,
@@ -3451,9 +3460,9 @@ impl<'a> Lw<'a> {
                     return format!("{}{} = {};\n", pad, base, back);
                 }
                 let name = self.arr_name(b.ty, &loc);
-                let (left, _right, _dn) = self.range_parts(r);
+                let (left, right, dn) = self.range_parts(r);
                 format!(
-                    "{pad}{base} = {name}_put({base}, vh_ix({left}, {base}.l, {base}.r, {base}.dn, {f}, {l}), {value}, {f}, {l});\n",
+                    "{pad}{base} = {name}_put({base}, vh_ix({left}, {base}.l, {base}.r, {base}.dn, {f}, {l}), {value}, vh_len({left}, {right}, {dn}), {f}, {l});\n",
                     pad = pad,
                     base = base,
                     name = name,
@@ -3638,8 +3647,11 @@ impl<'a> Lw<'a> {
                 if self.struct_root(target) {
                     self.proc_slow = true;
                 }
+                self.freeze_calls(target);
                 let v = self.store_value(target, value);
-                self.assign_to(target, v, ind)
+                let out = self.assign_to(target, v, ind);
+                self.frozen.clear();
+                out
             }
             HStmtKind::Force { target, value } => self.force(target, value.as_ref(), ind),
             HStmtKind::Assert {
@@ -3782,7 +3794,12 @@ impl<'a> Lw<'a> {
                 target,
                 delay,
                 waves,
-            } => self.signal_assign(target, delay.as_ref(), waves, ind),
+            } => {
+                self.freeze_calls(target);
+                let out = self.signal_assign(target, delay.as_ref(), waves, ind);
+                self.frozen.clear();
+                out
+            }
             HStmtKind::Call(sub, args) => self.proc_call(*sub, args, ind, &s.loc),
         }
     }
@@ -4089,6 +4106,59 @@ impl<'a> Lw<'a> {
                     after
                 )
             }
+        }
+    }
+
+    /// `freeze` for an assignment's target, when evaluating one of its
+    /// indexes or bounds calls a function, which can report: the store may
+    /// name an index once per element that it writes, and one bound only.
+    /// An element of a whole object is stored by its one index.
+    fn freeze_calls(&mut self, target: &HExpr) {
+        if let HExprKind::Index(b, idx) = &target.kind
+            && matches!((&b.kind, idx.len()), (HExprKind::Obj(_), 1))
+            && self.d.is_scalar(target.ty)
+        {
+            return;
+        }
+        self.freeze(target);
+    }
+
+    /// Evaluate the indexes and slice bounds of name `x` that call a
+    /// function into temporaries, which `ex` gives until `frozen` is
+    /// cleared.
+    fn freeze(&mut self, x: &HExpr) {
+        let mut parts: Vec<&HExpr> = Vec::new();
+        let mut cur = x;
+        loop {
+            match &cur.kind {
+                HExprKind::Index(b, idx) => {
+                    parts.extend(idx);
+                    cur = b;
+                }
+                HExprKind::Slice(b, r) => {
+                    if r.of_obj.is_none() {
+                        parts.extend([&*r.left, &*r.right]);
+                    }
+                    cur = b;
+                }
+                HExprKind::Field(b, _)
+                | HExprKind::Qualified(b)
+                | HExprKind::Convert(b)
+                | HExprKind::Deref(b) => cur = b,
+                _ => break,
+            }
+        }
+        for e in parts {
+            let mut called = Vec::new();
+            crate::vhdl::sema::calls_in_expr(e, &mut called);
+            let reports = called.iter().any(|s| self.d.subprograms[*s].builtin.is_none());
+            if !reports || self.eval_env(e).is_some() {
+                continue;
+            }
+            let v = self.ex(e);
+            let ty = self.erepr(e).sv();
+            let t = self.as_tmp(v, &ty);
+            self.frozen.insert(std::ptr::from_ref(e), t);
         }
     }
 
