@@ -101,8 +101,14 @@ pub(super) fn expand_generates(
                 // permanently stalled — see openc910 hello_world bringup.
                 let mut local_params = params.clone();
                 if strict {
-                    for e in gf.init.iter().chain([&gf.cond, &gf.incr]) {
-                        interface_members::note_unsized(e, params);
+                    if let Some(init) = &gf.init {
+                        interface_members::note_unsized(init, params);
+                    }
+                    // §27.4: the condition and the step read the genvar.
+                    let start = genvar_value(generate_for_start(gf, params));
+                    local_params.insert(gf.var.clone(), start);
+                    for e in [&gf.cond, &gf.incr] {
+                        interface_members::note_unsized(e, &local_params);
                     }
                 }
                 let values = match generate_for_values(gf, &mut local_params) {
