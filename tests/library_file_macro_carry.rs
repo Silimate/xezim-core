@@ -125,8 +125,10 @@ fn library_file_macros_follow_the_carry_mode() {
             (Some(src(7, -1)), Some(7)),
             "{carry:?} source macro"
         );
-        // A command-line define reaches every library file; a source file
-        // that redefines it passes its own value on only when it carries.
+        // A command-line define reaches every library file, and a source
+        // file's own `define` of the name does not replace it. A source file
+        // that undefines it first passes its own value on only when it
+        // carries.
         let (x, topx) = run(
             &dir,
             "",
@@ -144,7 +146,18 @@ fn library_file_macros_follow_the_carry_mode() {
             &[("W", "3")],
             v(&["plain_mid.v", "leaf.v"], carry),
         );
-        assert_eq!((x, topx), (Some(src(7, 3)), Some(7)), "{carry:?} redefined");
+        assert_eq!((x, topx), (Some(3), Some(3)), "{carry:?} redefined");
+        let (x, topx) = run(
+            &dir,
+            "`undef W\n`define W 7\n",
+            &[("W", "3")],
+            v(&["plain_mid.v", "leaf.v"], carry),
+        );
+        assert_eq!(
+            (x, topx),
+            (Some(src(7, 3)), Some(7)),
+            "{carry:?} undefined and defined"
+        );
         // The `-y` leaf with the command-line define and no header.
         write(&dir, "y2/mid.v", "module mid;\n  leaf l();\nendmodule\n");
         write(&dir, "y2/leaf.v", leaf);
