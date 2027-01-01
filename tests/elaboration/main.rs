@@ -9,6 +9,7 @@ mod gate_instance_array;
 mod gated_clk_cell_passthrough;
 mod initializer_names_its_own_variable;
 mod lazy_always_forms;
+mod method_named_like_class;
 mod name_key;
 mod nested_extern_methods_842;
 mod package_constants;

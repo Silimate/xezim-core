@@ -1832,7 +1832,7 @@ impl<'a> Lw<'a> {
                     self.d.objects[*param].kind,
                     ObjKind::Param(ObjClass::Variable, Mode::Out | Mode::InOut)
                 );
-                if writes && (self.is_part(x) || pr != self.erepr(x)) {
+                if writes && (self.stored_after_call(x) || pr != self.erepr(x)) {
                     a.push(self.var_actual(x, &pr, &mut before, &mut after, ind, loc));
                 } else {
                     a.extend(self.arg_values(*param, x));

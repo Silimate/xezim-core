@@ -3500,6 +3500,7 @@ impl<'a> Lw<'a> {
                 HExprKind::Deref(_) => return indexed,
                 HExprKind::Index(b, _) => (cur, indexed) = (b, true),
                 HExprKind::Field(b, _) | HExprKind::Qualified(b) => cur = b,
+                HExprKind::Convert(b) => return self.stored_after_call(b),
                 _ => return false,
             }
         }
@@ -3512,6 +3513,16 @@ impl<'a> Lw<'a> {
         }
         let pad = " ".repeat(ind);
         let loc = target.loc.clone();
+        if let HExprKind::Convert(b) = &target.kind
+            && matches!(self.d.types[self.base(b.ty)].kind, TypeKind::Array { .. })
+        {
+            // The actual `t(b)` of an `out` or `inout` parameter: `b` takes
+            // the value, converted to its type (§4.2.2.2, §9.3.6).
+            let (from, to) = (self.erepr(target), self.erepr(b));
+            let bounds = self.bounds_of(b);
+            let value = self.coerce(value, &from, &to, bounds, &loc);
+            return self.assign_to(b, value, ind);
+        }
         let (f, l, _) = self.file_line(&loc);
         if let Some(sel) = self.packed_record_lvalue(target) {
             return format!("{}{} = {};\n", pad, sel, value);

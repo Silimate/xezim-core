@@ -2642,6 +2642,15 @@ impl Rw<'_> {
                             return;
                         }
                     }
+                    // §8.23: before `::` stands the type, also where a member
+                    // of its name hides it from expressions.
+                    if bx_member_access1.scoped
+                        && let Res::To(m) = self.resolve(q)
+                    {
+                        let span = expr.span;
+                        **expr = ident_expr(m, span);
+                        return;
+                    }
                 }
                 self.expr(expr);
             }

@@ -11,6 +11,7 @@ fn process(stmts: &str) -> String {
         r#"
 library ieee;
 use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
 entity t is end;
 architecture a of t is
   subtype word is std_ulogic_vector(63 downto 0);
@@ -23,6 +24,12 @@ architecture a of t is
   procedure next_set (x : out std_ulogic; k : inout integer) is begin k := k + 1; x := '1'; end procedure;
   procedure drop_set (x : out std_ulogic; p : inout mem_p) is begin p := null; x := '1'; end procedure;
   procedure fill (x : out std_ulogic_vector) is begin x := (x'range => '1'); end procedure;
+  procedure next_fill (x : out std_ulogic_vector; k : inout integer) is begin k := k + 1; x := (x'range => '1'); end procedure;
+  procedure next_swap (x, y : inout std_ulogic; k : inout integer) is variable t : std_ulogic; begin k := k + 1; t := x; x := y; y := t; end procedure;
+  procedure late_set (x : out std_ulogic; k : inout integer) is begin wait for 1 ns; k := k + 1; x := '1'; end procedure;
+  procedure late_fill (x : out std_ulogic_vector; k : inout integer) is begin wait for 1 ns; k := k + 1; x := (x'range => '1'); end procedure;
+  procedure count (x : inout unsigned) is begin x := x + 1; end procedure;
+  procedure byte (x : out unsigned(7 downto 0)) is begin x := x"5A"; end procedure;
 begin
   process
     variable m : mem_t;
@@ -134,6 +141,43 @@ fn an_actual_that_is_a_part_of_a_part() {
     stores("vh_heap_", &["set(q(j)(3));", "fill(q(j));"]);
 }
 
+/// §4.2.2.2: also when the procedure waits, and is a task of the process.
+#[test]
+fn a_part_as_an_actual_of_a_procedure_that_waits() {
+    stores(
+        "_m",
+        &[
+            "late_set(m(j)(5), i);",
+            "late_set(m(j)(8*i+7 downto 8*i)(8*i), i);",
+            "late_fill(m(j)(8*i+7 downto 8*i), i);",
+        ],
+    );
+    stores("_r", &["late_set(r(j).v(5), i);"]);
+    stores(
+        "vh_heap_",
+        &["late_set(q(j)(3), i);", "late_fill(q(j), i);"],
+    );
+}
+
+/// §4.2.2.2, §9.3.6: a conversion of the actual is undone on the way back.
+#[test]
+fn a_converted_part_as_an_actual() {
+    stores(
+        "_m",
+        &[
+            "byte(unsigned(m(j)(8*i+7 downto 8*i)));",
+            "count(unsigned(m(j)(7 downto 0)));",
+        ],
+    );
+    stores(
+        "vh_heap_",
+        &[
+            "count(unsigned(q(j)));",
+            "byte(unsigned(q(j)(8*i+7 downto 8*i)));",
+        ],
+    );
+}
+
 /// The slice is read again after the call: another actual may be a part of
 /// it too.
 #[test]
@@ -157,9 +201,18 @@ fn the_actual_is_the_one_before_the_call() {
         ("next_set(v(8*i+7 downto 8*i)(8*i), i);", "_i"),
         ("next_set(q(j)(3), j);", "_j"),
         ("drop_set(q(j)(3), q);", "_q"),
+        ("next_set(r(j).v(5), j);", "_j"),
+        ("next_fill(m(j)(8*i+7 downto 8*i), i);", "_i"),
+        ("next_fill(m(j)(7 downto 0), j);", "_j"),
+        (
+            "next_swap(v(8*i+7 downto 8*i)(8*i), v(8*i+7 downto 8*i)(8*i+1), i);",
+            "_i",
+        ),
+        ("late_set(m(j)(5), j);", "_j"),
+        ("late_fill(r(j).v(8*i+7 downto 8*i), i);", "_i"),
     ] {
         let sv = process(stmt);
-        let call = sv.find("_set(vh_sa").expect("the call");
+        let call = sv.find("(vh_sa").expect("the call");
         let stores: Vec<&str> = sv[call..].lines().skip(1).collect();
         assert!(stores.iter().any(|l| l.contains("vh_sa")), "{stmt}:\n{sv}");
         let name = |l: &&&str| {
