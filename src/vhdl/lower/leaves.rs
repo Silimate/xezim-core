@@ -678,7 +678,9 @@ impl<'a> Lw<'a> {
                 && ds.iter().all(|(p, d)| self.pending_slot_drivers.contains(&(s, *p)) && d.init.is_none())
                 && self.inout_driver(s).is_none()
                 && !self.links.iter().any(|l| l.target.sig == s)
-                && classes.iter().any(|c| c.steps.iter().any(|x| matches!(x, Step::Dim(_))))
+                && classes.iter().any(|c| {
+                    Self::under_array(c) || c.steps.iter().any(|x| matches!(x, Step::Dim(_)))
+                })
                 && classes.iter().all(|c| {
                     let scalar = matches!(
                         self.d.types[self.base(c.scalar)].kind,
