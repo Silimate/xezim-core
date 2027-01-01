@@ -362,6 +362,7 @@ impl<'a> Parser<'a> {
                         params: i.params,
                         ports: i.ports,
                         items: i.items,
+                        let_sampled_usage_spans: i.let_sampled_usage_spans,
                         endlabel: i.endlabel,
                         span: i.span,
                     },
@@ -885,14 +886,14 @@ impl<'a> Parser<'a> {
                         } else if self.eat(TokenKind::KwEdge).is_some() {
                             clock_edge = Some(crate::ast::stmt::Edge::Edge);
                         }
-                        if self.at(TokenKind::Identifier) {
+                        if self.at(TokenKind::Identifier) || self.at(TokenKind::EscapedIdentifier) {
                             let mut id = self.parse_identifier();
                             // §14.3, §25.3: the clocking event may name a
                             // member of an interface or instance
                             // (`@(posedge tif.clk)`); keep the dotted name,
                             // not its first component alone.
                             while self.at(TokenKind::Dot)
-                                && self.peek_kind() == TokenKind::Identifier
+                                && matches!(self.peek_kind(), TokenKind::Identifier | TokenKind::EscapedIdentifier)
                             {
                                 self.bump();
                                 let seg = self.parse_identifier();
@@ -991,7 +992,17 @@ impl<'a> Parser<'a> {
                                 self.bump();
                                 sig_skew = self.parse_clocking_skew_value();
                             }
+                            // A typed clockvar (`input logic q = sig;`) is
+                            // accepted and its type discarded; a net-type
+                            // qualifier (`input wire q = sig;`, §14.3/§14.5
+                            // binding) must be consumed the same way, or the
+                            // whole item was skipped to the `;` and the
+                            // clockvar silently never registered.
+                            if self.is_net_type_keyword() {
+                                let _ = self.parse_optional_net_type();
+                            }
                             if self.is_data_type_keyword()
+                                || self.at(TokenKind::LBracket)
                                 || (self.at(TokenKind::Identifier)
                                     && self.peek_kind() == TokenKind::Identifier)
                             {
@@ -1029,7 +1040,7 @@ impl<'a> Parser<'a> {
                             }
                         }
                         // §14.3 clocking_item: an assertion_item_declaration.
-                        TokenKind::KwProperty | TokenKind::KwSequence => {
+                        TokenKind::KwProperty | TokenKind::KwSequence | TokenKind::KwLet => {
                             if let Some(item) = self.parse_module_item() {
                                 declared.push(item);
                             }
@@ -1096,11 +1107,12 @@ impl<'a> Parser<'a> {
                 let start = self.current_span().start;
                 self.bump();
                 let name = self.parse_identifier();
-                let (ports, local_ports, port_defaults) = if self.at(TokenKind::LParen) {
-                    self.parse_sva_port_names()
-                } else {
-                    (Vec::new(), Vec::new(), Vec::new())
-                };
+                let (ports, local_ports, port_defaults, port_types) =
+                    if self.at(TokenKind::LParen) {
+                        self.parse_sva_port_names()
+                    } else {
+                        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                    };
                 self.expect(TokenKind::Semicolon);
                 // §16.10: assertion-local variable declarations.
                 let mut decls = self.parse_sva_local_declarations();
@@ -1140,9 +1152,13 @@ impl<'a> Parser<'a> {
                     self.in_sva_seq = false;
                     // An unclocked body is taken only when it parses cleanly
                     // (a default clocking or an inferred clock supplies the
-                    // clock); otherwise the token-skip path below runs.
+                    // clock); otherwise the token-skip path below runs. A
+                    // §16.12.16 case body ends at `endcase`, so the body may
+                    // be followed directly by `endproperty` with no `;`.
                     if !clocked
-                        && !(self.diagnostics.len() == save_diag && self.at(TokenKind::Semicolon))
+                        && !(self.diagnostics.len() == save_diag
+                            && (self.at(TokenKind::Semicolon)
+                                || self.at(TokenKind::KwEndproperty)))
                     {
                         self.diagnostics.truncate(save_diag);
                         self.pos = save_pos;
@@ -1190,6 +1206,7 @@ impl<'a> Parser<'a> {
                     name,
                     ports,
                     port_defaults,
+                    port_types,
                     items,
                     body: body_expr,
                     endlabel,
@@ -1201,11 +1218,12 @@ impl<'a> Parser<'a> {
                 let start = self.current_span().start;
                 self.bump();
                 let name = self.parse_identifier();
-                let (ports, local_ports, port_defaults) = if self.at(TokenKind::LParen) {
-                    self.parse_sva_port_names()
-                } else {
-                    (Vec::new(), Vec::new(), Vec::new())
-                };
+                let (ports, local_ports, port_defaults, port_types) =
+                    if self.at(TokenKind::LParen) {
+                        self.parse_sva_port_names()
+                    } else {
+                        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                    };
                 self.expect(TokenKind::Semicolon);
                 // §16.10: assertion-local variable declarations.
                 let mut decls = self.parse_sva_local_declarations();
@@ -1267,6 +1285,7 @@ impl<'a> Parser<'a> {
                     name,
                     ports,
                     port_defaults,
+                    port_types,
                     items,
                     body: body_expr,
                     endlabel,
@@ -1373,11 +1392,15 @@ impl<'a> Parser<'a> {
                 let name = self.parse_identifier();
                 let ports = self.parse_port_list();
                 self.expect(TokenKind::Semicolon);
+                // §14.14: a checker may declare the global clocking for
+                // its body, and is a scope of its own for `$global_clock`.
+                let outer_global_clock = self.enter_global_clock_scope(TokenKind::KwEndchecker);
                 self.push_let_scope();
                 self.checker_depth += 1;
                 let items = self.parse_module_items_until(TokenKind::KwEndchecker);
                 self.checker_depth -= 1;
                 self.pop_let_scope();
+                self.global_clock = outer_global_clock;
                 self.expect(TokenKind::KwEndchecker);
                 let endlabel = self.parse_end_label();
                 Some(ModuleItem::CheckerDeclaration(Box::new(CheckerDeclaration {
@@ -1821,6 +1844,7 @@ impl<'a> Parser<'a> {
                     sq.name.name = format!("{cb}::{}", sq.name.name);
                     clocked(&mut sq.body);
                 }
+                ModuleItem::LetDeclaration(_) => {}
                 _ => continue,
             }
             self.pending_module_items.push(item);

@@ -351,6 +351,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_module_declaration(&mut self) -> ModuleDeclaration {
         let start = self.current_span().start;
         let outer_loops = std::mem::take(&mut self.plain_loop_vars);
+        let outer_let_sampled_usage_spans = std::mem::take(&mut self.let_sampled_usage_spans);
         let kind = if self.eat(TokenKind::KwMacromodule).is_some() {
             ModuleKind::Macromodule
         } else {
@@ -363,7 +364,7 @@ impl<'a> Parser<'a> {
             lifetime,
             imports: header_imports,
             params,
-            ports,
+            mut ports,
             port_exprs,
         } = self.parse_design_header(&name.name, false, lifetime);
         self.expect(TokenKind::Semicolon);
@@ -381,12 +382,14 @@ impl<'a> Parser<'a> {
             items = prefixed;
         }
         self.apply_nonansi_default_net_type(&ports, &mut items, start);
-        self.lower_port_expressions(&ports, &mut items, port_exprs);
+        self.lower_port_expressions(&mut ports, &mut items, port_exprs);
         default_subroutine_lifetime(&mut items, lifetime);
 
         self.expect(TokenKind::KwEndmodule);
         let endlabel = self.parse_end_label_checked(&name.name);
         let loops = std::mem::replace(&mut self.plain_loop_vars, outer_loops);
+        let let_sampled_usage_spans =
+            std::mem::replace(&mut self.let_sampled_usage_spans, outer_let_sampled_usage_spans);
         self.check_generate_loop_vars(&loops, &items);
         self.check_param_specparams(&params, &items);
 
@@ -400,6 +403,7 @@ impl<'a> Parser<'a> {
             params,
             ports,
             items,
+            let_sampled_usage_spans,
             endlabel,
             span: self.span_from(start),
         }
@@ -408,6 +412,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_interface_declaration(&mut self) -> InterfaceDeclaration {
         let start = self.current_span().start;
         let outer_loops = std::mem::take(&mut self.plain_loop_vars);
+        let outer_let_sampled_usage_spans = std::mem::take(&mut self.let_sampled_usage_spans);
         self.expect(TokenKind::KwInterface);
         let lifetime = self.parse_optional_lifetime();
         let name = self.parse_identifier();
@@ -415,7 +420,7 @@ impl<'a> Parser<'a> {
             lifetime,
             imports: header_imports,
             params,
-            ports,
+            mut ports,
             port_exprs,
         } = self.parse_design_header(&name.name, true, lifetime);
         self.expect(TokenKind::Semicolon);
@@ -433,12 +438,14 @@ impl<'a> Parser<'a> {
             items = prefixed;
         }
         self.apply_nonansi_default_net_type(&ports, &mut items, start);
-        self.lower_port_expressions(&ports, &mut items, port_exprs);
+        self.lower_port_expressions(&mut ports, &mut items, port_exprs);
         default_subroutine_lifetime(&mut items, lifetime);
 
         self.expect(TokenKind::KwEndinterface);
         let endlabel = self.parse_end_label();
         let loops = std::mem::replace(&mut self.plain_loop_vars, outer_loops);
+        let let_sampled_usage_spans =
+            std::mem::replace(&mut self.let_sampled_usage_spans, outer_let_sampled_usage_spans);
         self.check_generate_loop_vars(&loops, &items);
 
         InterfaceDeclaration {
@@ -450,6 +457,7 @@ impl<'a> Parser<'a> {
             params,
             ports,
             items,
+            let_sampled_usage_spans,
             endlabel,
             span: self.span_from(start),
         }
@@ -458,12 +466,13 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_program_declaration(&mut self) -> ProgramDeclaration {
         let start = self.current_span().start;
         let outer_loops = std::mem::take(&mut self.plain_loop_vars);
+        let outer_let_sampled_usage_spans = std::mem::take(&mut self.let_sampled_usage_spans);
         self.expect(TokenKind::KwProgram);
         let lifetime = self.parse_optional_lifetime();
         let name = self.parse_identifier();
         let header_imports = self.parse_module_header_imports();
         let params = self.parse_parameter_port_list();
-        let ports = self.parse_port_list();
+        let mut ports = self.parse_port_list();
         let port_exprs = std::mem::take(&mut self.port_exprs);
         self.expect(TokenKind::Semicolon);
 
@@ -480,12 +489,14 @@ impl<'a> Parser<'a> {
             items = prefixed;
         }
         self.apply_nonansi_default_net_type(&ports, &mut items, start);
-        self.lower_port_expressions(&ports, &mut items, port_exprs);
+        self.lower_port_expressions(&mut ports, &mut items, port_exprs);
         default_subroutine_lifetime(&mut items, lifetime);
 
         self.expect(TokenKind::KwEndprogram);
         let endlabel = self.parse_end_label();
         let loops = std::mem::replace(&mut self.plain_loop_vars, outer_loops);
+        let let_sampled_usage_spans =
+            std::mem::replace(&mut self.let_sampled_usage_spans, outer_let_sampled_usage_spans);
         self.check_generate_loop_vars(&loops, &items);
 
         ProgramDeclaration {
@@ -496,6 +507,7 @@ impl<'a> Parser<'a> {
             params,
             ports,
             items,
+            let_sampled_usage_spans,
             endlabel,
             span: self.span_from(start),
         }
@@ -590,6 +602,7 @@ impl<'a> Parser<'a> {
 
         let mut items = Vec::new();
         self.push_design_let_scope();
+        let prev_pkg = self.current_pkg_name.replace(name.name.clone());
         while !self.at(TokenKind::KwEndpackage) && !self.at(TokenKind::Eof) {
             if self.at(TokenKind::KwConstraint) {
                 self.parse_package_ooc_constraint(&mut items);
@@ -603,6 +616,7 @@ impl<'a> Parser<'a> {
             }
             self.release_consumed_tokens();
         }
+        self.current_pkg_name = prev_pkg;
         self.pop_let_scope();
         if lifetime == Some(Lifetime::Automatic) {
             for it in &mut items {

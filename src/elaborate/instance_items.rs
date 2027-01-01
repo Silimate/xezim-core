@@ -50,6 +50,58 @@ fn register_struct_array_elements(
     }
 }
 
+/// §17.2/§17.5: clock context of a checker instance, applied to the
+/// rewritten body items before they are elaborated in the enclosing scope.
+///
+/// Two things the enclosing scope cannot supply:
+/// - §16.14.6 clock inference for a procedural assertion in an
+///   `always_ff @(e2 or e3)` procedure: at parse time the event formals
+///   carry no edge, so inference bails; only after formal substitution
+///   (`@(posedge clk1 or negedge rst)`, with `rst` read in the body
+///   disqualifying the second candidate, §17.5) can the unique clock be
+///   inferred. Re-run inference on the rewritten procedures.
+/// - A checker that redefines the inherited default clocking
+///   (`default clocking cb2 @(posedge clk2);` inside the checker, §17.2):
+///   its assertions clock on `clk2`, not on the enclosing scope's
+///   default. Stamp that event as the inferred clock of every assertion
+///   in the body that has none; an explicit clock in the property and a
+///   procedure-inferred clock both win over it.
+pub(crate) fn checker_apply_clock_context(items: &mut [ModuleItem]) {
+    for item in items.iter_mut() {
+        if let ModuleItem::AlwaysConstruct(ac) = item {
+            sv_parser::parse::Parser::infer_procedural_assertion_clocks(&mut ac.stmt);
+        }
+    }
+    let default_event = items.iter().find_map(|item| match item {
+        ModuleItem::ClockingDeclaration(cd) if cd.is_default => {
+            cd.clock_signal.as_ref().map(|sig| crate::ast::stmt::EventExpr {
+                edge: cd.clock_edge,
+                expr: make_ident_expr(&sig.name),
+                iff: None,
+                span: cd.span,
+            })
+        }
+        _ => None,
+    });
+    let Some(event) = default_event else { return };
+    for item in items.iter_mut() {
+        match item {
+            ModuleItem::AssertionItem(a) => {
+                if a.is_property && a.inferred_clock.is_none() {
+                    a.inferred_clock = Some(Box::new(event.clone()));
+                }
+            }
+            ModuleItem::AlwaysConstruct(ac) => {
+                sv_parser::parse::Parser::stamp_default_assertion_clock(&mut ac.stmt, &event);
+            }
+            ModuleItem::InitialConstruct(ic) => {
+                sv_parser::parse::Parser::stamp_default_assertion_clock(&mut ic.stmt, &event);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inline_instantiation_items(
     elab: &mut ElaboratedModule,
@@ -220,11 +272,12 @@ pub(super) fn inline_instantiation_items(
                                         }
                                     }
                                 }
-                                let rewritten: Vec<ModuleItem> = cd
+                                let mut rewritten: Vec<ModuleItem> = cd
                                     .items
                                     .iter()
                                     .map(|it| rewrite_module_item_subst(it, &subst))
                                     .collect();
+                                checker_apply_clock_context(&mut rewritten);
                                 let prev_default_auto = elab.default_automatic;
                                 elab.default_automatic = false;
                                 let checker_res = elaborate_items(&rewritten, elab, Some(definitions));
@@ -553,7 +606,7 @@ pub(super) fn inline_instantiation_items(
                             // ports are connected as nets. Leaving the arm ANSI-only
                             // dropped clk/rst/wr_en on `sfifo_fill`-style instances
                             // and the unconnected inputs read Z.
-                            let wildcard_ports: Vec<(String, bool)> = match sub_mod.ports() {
+                            let wildcard_ports: Vec<(String, bool, bool)> = match sub_mod.ports() {
                                 PortList::Ansi(ports) => ports
                                     .iter()
                                     .map(|port| {
@@ -562,7 +615,9 @@ pub(super) fn inline_instantiation_items(
                                             .as_ref()
                                             .map(|dt| is_interface_type(dt, definitions))
                                             .unwrap_or(false);
-                                        (port.name.name.clone(), is_if_port)
+                                        let input_default = port.default.is_some()
+                                            && matches!(port.direction, Some(PortDirection::Input) | None);
+                                        (port.name.name.clone(), is_if_port, input_default)
                                     })
                                     .collect(),
                                 // §23.3.2.4: `.*` connects ports that have a
@@ -575,11 +630,11 @@ pub(super) fn inline_instantiation_items(
                                 PortList::NonAnsi(names) => names
                                     .iter()
                                     .filter(|n| !is_unnamed_port_placeholder(&n.name))
-                                    .map(|n| (n.name.clone(), false))
+                                    .map(|n| (n.name.clone(), false, false))
                                     .collect(),
                                 PortList::Empty => Vec::new(),
                             };
-                            for (name, is_if_port) in wildcard_ports {
+                            for (name, is_if_port, input_default) in wildcard_ports {
                                 if explicit.contains(&name)
                                     || port_map.contains_key(&name)
                                     || sub_interface_map.contains_key(&name)
@@ -598,6 +653,17 @@ pub(super) fn inline_instantiation_items(
                                 // of it read z. `rewrite_expr`'s fallback IS
                                 // `prefix + name`, so the unmapped case is unchanged.
                                 let parent_name = cat2(prefix, &name);
+                                // §23.3.2.4: a missing wildcard match leaves the
+                                // input for the default pass after parameter binding.
+                                // Rewriting it now would invent a parent signal.
+                                if input_default
+                                    && !parent_port_map.contains_key(&name)
+                                    && !parent_local_names.contains(&name)
+                                    && !local_params.contains_key(&name)
+                                    && !elab.signals.contains_key(&parent_name)
+                                {
+                                    continue;
+                                }
                                 let actual = rewrite_expr(
                                     &make_ident_expr(&name),
                                     prefix,
@@ -807,11 +873,24 @@ pub(super) fn inline_instantiation_items(
                     }
                 }
 
-                // §23.2.2.4: an input port left unconnected (empty ordered
-                // slot `dut(,x)`, named `.i()`, or absent from a short
-                // connection list) that declares a default value is driven by
-                // that default. Its sub-scope constant is substituted for the
-                // port name throughout the inlined body.
+                // §23.2.2.4: an input port omitted from the connection list
+                // (absent from a short list) that declares a default value is
+                // driven by that default. Its sub-scope constant is
+                // substituted for the port name throughout the inlined body.
+                // §23.3.2.1-2: an ordered blank takes its default, while
+                // .i() explicitly disconnects the port even alongside .*.
+                let explicit_empty: std::collections::HashSet<String> = hi
+                    .connections
+                    .iter()
+                    .filter_map(|conn| match conn {
+                        PortConnection::Named {
+                            name,
+                            expr: None,
+                            implicit: false,
+                        } => Some(name.name.clone()),
+                        _ => None,
+                    })
+                    .collect();
                 let mut port_defaults = Vec::new();
                 if let PortList::Ansi(ports) = sub_mod.ports() {
                     // §22.9: if this module was declared inside an active
@@ -833,9 +912,14 @@ pub(super) fn inline_instantiation_items(
                         }
                         if let Some(def) = &port.default {
                             // Resolved below, once this instance's own
-                            // parameters are known.
-                            port_defaults.push((port, def));
-                        } else if let Some(pull1) = pulled {
+                            // parameters are known. An explicit empty
+                            // connection does not apply the default, but
+                            // the default is still validated (§23.2.2.4:
+                            // it shall be a constant expression).
+                            port_defaults.push((port, def, !explicit_empty.contains(name)));
+                        }
+                        if port.default.is_none() || explicit_empty.contains(name) {
+                            if let Some(pull1) = pulled {
                             let lit = Expression::new(
                                 ExprKind::Number(Box::new(NumberLiteral::UnbasedUnsized(if pull1 {
                                     '1'
@@ -845,6 +929,7 @@ pub(super) fn inline_instantiation_items(
                                 port.name.span,
                             );
                             port_map.insert(name.clone(), lit);
+                            }
                         }
                     }
                 }
@@ -1561,6 +1646,13 @@ pub(super) fn inline_instantiation_items(
                 // `$bits(v)` / `$size(v)`. The parameter overrides above were
                 // the parent's.
                 let _child_shapes = install_decl_shapes(sub_mod);
+                for (formal, bound) in &sub_interface_map {
+                    if let Some(inst) = elab.instances.iter().rev().find(|i| &*i.path == bound.as_str())
+                        && let Some(def @ Definition::Interface(_)) = definitions.get(&*inst.def_name)
+                    {
+                        decl_shapes::bind_interface_shapes(formal, bound, *def, elab);
+                    }
+                }
                 let (sub_decl_types, sub_decl_elem_types) = {
                     let mut m = HashMap::default();
                     let mut e = HashMap::default();
@@ -2872,7 +2964,7 @@ pub(super) fn inline_instantiation_items(
                 // parameter `F`, per instance). The port map holds PARENT-scope
                 // actuals, so a default that names anything is folded to its
                 // value here; a literal default is kept as written.
-                for (port, def) in port_defaults {
+                for (port, def, apply) in port_defaults {
                     let name = &port.name.name;
                     let dims = match port.data_type.as_ref() {
                         Some(DataType::TypeReference { name, .. }) if port.dimensions.is_empty() => {
@@ -2883,7 +2975,8 @@ pub(super) fn inline_instantiation_items(
                     };
                     // §23.2.2.4, §10.9.1: fold an unpacked port's default
                     // with the declared element type as its assignment context.
-                    if !dims.is_empty()
+                    if apply
+                        && !dims.is_empty()
                         && let Some(pattern) = unpacked_port_default(
                             def,
                             dims,
@@ -2913,7 +3006,9 @@ pub(super) fn inline_instantiation_items(
                         let v = eval_const_expr_val(def, &sub_local_params);
                         const_value_literal(&v, def.span).unwrap_or_else(|| def.as_ref().clone())
                     };
-                    port_map.insert(name.clone(), actual);
+                    if apply {
+                        port_map.insert(name.clone(), actual);
+                    }
                 }
 
                 let __tp = iprof_now();
@@ -3907,7 +4002,8 @@ pub(super) fn inline_instantiation_items(
                                     }
                                     Some(p) => p.to_u64() == Some(val),
                                 };
-                                if should_insert {
+                                // §23.6: preserve an enclosing variable.
+                                if should_insert && !elab.signals.contains_key(nm.as_str()) {
                                     elab.set_param(line!(), nm.clone(), v.clone());
                                     signals_insert_traced(
                                         &mut elab.signals,
@@ -7992,15 +8088,23 @@ pub(super) fn inline_instantiation_items(
                     // into this instance's scope (formals shadow ports and
                     // locals and stay bare for the call-site substitution).
                     let named_sva = match sub_item {
-                        ModuleItem::PropertyDeclaration(pd) => {
-                            Some((&pd.name.name, &pd.ports, &pd.body, &pd.port_defaults))
-                        }
-                        ModuleItem::SequenceDeclaration(sd) => {
-                            Some((&sd.name.name, &sd.ports, &sd.body, &sd.port_defaults))
-                        }
+                        ModuleItem::PropertyDeclaration(pd) => Some((
+                            &pd.name.name,
+                            &pd.ports,
+                            &pd.body,
+                            &pd.port_defaults,
+                            &pd.port_types,
+                        )),
+                        ModuleItem::SequenceDeclaration(sd) => Some((
+                            &sd.name.name,
+                            &sd.ports,
+                            &sd.body,
+                            &sd.port_defaults,
+                            &sd.port_types,
+                        )),
                         _ => None,
                     };
-                    if let Some((name, ports, body, defaults)) = named_sva {
+                    if let Some((name, ports, body, defaults, types)) = named_sva {
                         let key = cat2(&inst_prefix, &name);
                         if let Some(body) = body {
                             let formals: Vec<&str> =
@@ -8036,6 +8140,10 @@ pub(super) fn inline_instantiation_items(
                                     }
                                 },
                             );
+                            if types.iter().any(|t| t.is_some()) {
+                                elab.property_param_types
+                                    .insert(key.clone(), types.clone());
+                            }
                             if !ports.is_empty() {
                                 let names: Vec<String> =
                                     ports.iter().map(|p| p.name.clone()).collect();
@@ -8215,6 +8323,7 @@ pub(super) fn inline_instantiation_items(
                         // instance's scope as the class's own do.
                         let cd = &*extern_bodies.complete(sub_item_at, cd, &elab.typedef_types)?;
                         let mut scoped = module_class_scope::class(cd, &inst_prefix, &bindings);
+                        module_class_scope::bind_base_type_param(&mut scoped, &inst_prefix, &elab.typedef_types);
                         module_class_scope::bind_enclosing_dimensions(&mut scoped, &sub_merged_params);
                         for item in &mut scoped.items {
                             if let ClassItem::Method(method) = item {
@@ -8396,6 +8505,7 @@ pub(super) fn inline_instantiation_items(
                     if let ModuleItem::GateInstantiation(gi) = sub_item {
                         // §28.8 switches produce no assign pairs; record them
                         // with terminals rewritten into this instance's scope.
+                        validate_tran_switch_terminals(elab, gi)?;
                         record_tran_switches(gi, elab, sub_mod.default_net_type(), |e| {
                             rewrite_expr(
                                 e,
@@ -8426,7 +8536,7 @@ pub(super) fn inline_instantiation_items(
                                     &pend_ctx.local_names,
                                     &pend_ctx.interface_map,
                                 );
-                                if let Some(n) = ident_flat_name(&lhs) {
+                                for n in cont_assign_lhs_names(&lhs) {
                                     elab.gate_driven_nets.insert(n);
                                 }
                                 elab.pending_cont_assign.push(PendingContAssign::new(

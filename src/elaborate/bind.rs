@@ -1353,6 +1353,7 @@ impl<'a> Binder<'a> {
                     .flatten()
                     .for_each(|e| b.expr(e));
                 for i in &mut g.instances {
+                    b.unpacked(&mut i.dimensions);
                     i.terminals.iter_mut().for_each(|t| b.expr(t));
                 }
             }),
@@ -1589,6 +1590,7 @@ impl<'a> Binder<'a> {
     }
 
     fn class(&mut self, c: &mut ClassDeclaration) {
+        c.decl = self.own_decl(&c.name.name);
         // §6.18: a base may be a typedef of the enclosing scope.
         if let Some(e) = c.extends.as_mut().filter(|e| e.scopes.is_empty()) {
             e.bound = self.resolve(&e.name.name, false).bound();
@@ -1847,8 +1849,24 @@ impl<'a> Binder<'a> {
             if let Some(n) = name {
                 self.hide(&n.name, Hide::Local);
             }
+            if let CovergroupItem::Cross(x) = it {
+                // §19.6.1.3: the implicit cross types, and the cross
+                // body's own functions (§19.6.1), hide outer names.
+                self.hide("CrossValType", Hide::Type);
+                self.hide("CrossQueueType", Hide::Type);
+                for f in &x.functions {
+                    self.hide(&f.name.name.name, Hide::Local);
+                }
+            }
         }
         c.for_each_expr_mut(&mut |e| self.expr(e));
+        for it in &mut c.items {
+            if let CovergroupItem::Cross(x) = it {
+                for f in &mut x.functions {
+                    self.function(f);
+                }
+            }
+        }
         // §19.5.1.2: `with` covers a bin's values through `item`.
         self.hide("item", Hide::Iterator);
         for it in &mut c.items {
