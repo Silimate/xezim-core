@@ -197,7 +197,7 @@ impl Design {
             }
             let bounds = match &formal.kind {
                 HExprKind::Index(b, i) if matches!(b.kind, HExprKind::Obj(_)) && i.len() == 1 => {
-                    let i = self.eval(&i[0]).and_then(|i| i.as_i64());
+                    let i = self.eval_static(&i[0]).and_then(|i| i.as_i64());
                     i.map(|i| (i, i))
                 }
                 HExprKind::Slice(b, r) if matches!(b.kind, HExprKind::Obj(_)) => r
@@ -282,7 +282,7 @@ impl Design {
     /// The left bound, direction and length of a one-dimensional array of
     /// std_ulogic, bit or boolean whose index range can depend on `generics`.
     fn vector_range(
-        &self,
+        &mut self,
         ty: TypeId,
         generics: &[(ObjId, Option<HExpr>)],
     ) -> Option<(i64, Dir, i64)> {
@@ -295,11 +295,11 @@ impl Design {
         if range.of_obj.is_some() {
             return None;
         }
-        let bound = |e: &HExpr| {
+        let mut bound = |e: &HExpr| {
             let e = map_objs(e, &mut |o| {
                 generics.iter().find(|(g, _)| *g == o)?.1.clone()
             });
-            self.eval(&e)?.as_i64()
+            self.eval_static(&e)?.as_i64()
         };
         let (left, right) = (bound(&range.left)?, bound(&range.right)?);
         let last = match range.dir {
