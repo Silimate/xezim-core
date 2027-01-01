@@ -591,7 +591,7 @@ pub(super) fn class(
                     if let Some(e) = &d.init {
                         d.init = Some(Box::new(rewrite_expr(
                             e,
-                            "",
+                            prefix,
                             bindings,
                             &empty_names,
                             &empty_interfaces,
@@ -618,7 +618,7 @@ pub(super) fn class(
                     if let Some(e) = &port.default {
                         port.default = Some(Box::new(rewrite_expr(
                             e,
-                            "",
+                            prefix,
                             bindings,
                             &empty_names,
                             &empty_interfaces,

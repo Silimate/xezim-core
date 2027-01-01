@@ -1748,7 +1748,10 @@ fn rescope_expr(
         ExprKind::Call(bx_call2) => {
             let (func, args) = (&bx_call2.func, &bx_call2.args);
             ExprKind::Call(Box::new(CallData {
-                func: bx(func),
+                func: match module_class_scope::names_type(func, prefix, port_map) {
+                    true => func.clone(),
+                    false => bx(func),
+                },
                 args: args.iter().map(rx).collect(),
             }))
         }
