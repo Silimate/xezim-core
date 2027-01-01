@@ -3392,7 +3392,11 @@ impl<'a> Lw<'a> {
                     out,
                     "  function automatic void vh_upd{s}(bit init);\n{body}    vh_s{s} = nv; vh_s{s}_last = nv;\n  endfunction\n"
                 );
-                let same = self.eq_expr(elem, &format!("vh_dv{s}_{}.d[k]", ds[0].0), &format!("vh_s{s}.d[k]"));
+                let same = self.eq_expr(
+                    elem,
+                    &format!("vh_dv{s}_{}.d[k]", ds[0].0),
+                    &format!("vh_s{s}.d[k]"),
+                );
                 out.push_str(&self.word_update_sv(s, ds[0].0, words, &same));
                 list.push(s);
                 continue;

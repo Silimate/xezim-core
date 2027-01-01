@@ -20,7 +20,9 @@ fn lower(decls: &str, body: &str) -> String {
 /// The text of function `name`.
 fn function<'a>(sv: &'a str, name: &str) -> &'a str {
     let head = format!("function automatic void {name}(");
-    let start = sv.find(&head).unwrap_or_else(|| panic!("no {name} in:\n{sv}"));
+    let start = sv
+        .find(&head)
+        .unwrap_or_else(|| panic!("no {name} in:\n{sv}"));
     let len = sv[start..].find("endfunction").unwrap();
     &sv[start..start + len]
 }
@@ -83,10 +85,22 @@ fn a_small_array_keeps_the_whole_copy() {
 
 #[test]
 fn delays_and_several_drivers_keep_the_whole_copy() {
-    by_whole_copy(&lower(SIGS, "process (i) begin m(i) <= d after 1 ns; end process;"), 0);
-    by_whole_copy(&lower(SIGS, "process (i) begin m(i) <= transport d after 1 ns; end process;"), 0);
     by_whole_copy(
-        &lower(SIGS, "p : process (i) begin m(1) <= d; end process; q : process (i) begin m(2) <= d; end process;"),
+        &lower(SIGS, "process (i) begin m(i) <= d after 1 ns; end process;"),
+        0,
+    );
+    by_whole_copy(
+        &lower(
+            SIGS,
+            "process (i) begin m(i) <= transport d after 1 ns; end process;",
+        ),
+        0,
+    );
+    by_whole_copy(
+        &lower(
+            SIGS,
+            "p : process (i) begin m(1) <= d; end process; q : process (i) begin m(2) <= d; end process;",
+        ),
         0,
     );
 }
@@ -95,7 +109,9 @@ fn delays_and_several_drivers_keep_the_whole_copy() {
 fn a_forced_memory_keeps_the_whole_copy() {
     let sv = lower(
         SIGS,
-        &format!("{WRITE} process begin m <= force (others => (others => '0')); wait; end process;"),
+        &format!(
+            "{WRITE} process begin m <= force (others => (others => '0')); wait; end process;"
+        ),
     );
     by_whole_copy(&sv, 0);
 }
