@@ -167,6 +167,9 @@ fn the_actual_is_the_one_before_the_call() {
                 .any(|w| w.starts_with("vh_o") && w.ends_with(changed))
         };
         let moved: Vec<_> = stores.iter().filter(name).collect();
-        assert!(moved.is_empty(), "{stmt} reads {changed} after the call: {moved:?}");
+        assert!(
+            moved.is_empty(),
+            "{stmt} reads {changed} after the call: {moved:?}"
+        );
     }
 }
