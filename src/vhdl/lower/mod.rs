@@ -214,6 +214,9 @@ struct Lw<'a> {
     /// Index and bound expressions of a name (by address) evaluated before
     /// the statement that uses it (`freeze`).
     frozen: HashMap<*const HExpr, String>,
+    /// Likewise the range of each slice type in that target's name, which
+    /// an aggregate assigned to the slice takes (§9.3.3.3).
+    frozen_ranges: HashMap<TypeId, (String, String, String)>,
     /// Procedures lowered per calling process and signal actuals.
     specs: Vec<elab::Spec>,
     spec_keys: HashMap<String, usize>,
@@ -388,6 +391,7 @@ impl<'a> Lw<'a> {
             record_pack_ok: BTreeSet::new(),
             record_pack_split: BTreeSet::new(),
             frozen: HashMap::new(),
+            frozen_ranges: HashMap::new(),
             specs: Vec::new(),
             spec_keys: HashMap::new(),
             spec_todo: Vec::new(),
@@ -672,6 +676,11 @@ impl<'a> Lw<'a> {
     /// subtype as SV expressions: static, or computed where the subtype is
     /// elaborated (§14.4.2.1).
     fn dim_bounds(&mut self, t: TypeId, k: usize) -> Option<(String, String, String)> {
+        if k == 0
+            && let Some(r) = self.frozen_ranges.get(&t)
+        {
+            return Some(r.clone());
+        }
         let cons = self.d.array_constraint(t)?;
         let hr = cons.get(k)?.clone()?;
         if let Some(sr) = &hr.static_val {
@@ -3651,6 +3660,7 @@ impl<'a> Lw<'a> {
                 let v = self.store_value(target, value);
                 let out = self.assign_to(target, v, ind);
                 self.frozen.clear();
+                self.frozen_ranges.clear();
                 out
             }
             HStmtKind::Force { target, value } => self.force(target, value.as_ref(), ind),
@@ -3798,6 +3808,7 @@ impl<'a> Lw<'a> {
                 self.freeze_calls(target);
                 let out = self.signal_assign(target, delay.as_ref(), waves, ind);
                 self.frozen.clear();
+                self.frozen_ranges.clear();
                 out
             }
             HStmtKind::Call(sub, args) => self.proc_call(*sub, args, ind, &s.loc),
@@ -4128,6 +4139,7 @@ impl<'a> Lw<'a> {
     /// cleared.
     fn freeze(&mut self, x: &HExpr) {
         let mut parts: Vec<&HExpr> = Vec::new();
+        let mut slices: Vec<(TypeId, &HRange)> = Vec::new();
         let mut cur = x;
         loop {
             match &cur.kind {
@@ -4138,6 +4150,7 @@ impl<'a> Lw<'a> {
                 HExprKind::Slice(b, r) => {
                     if r.of_obj.is_none() {
                         parts.extend([&*r.left, &*r.right]);
+                        slices.push((cur.ty, r));
                     }
                     cur = b;
                 }
@@ -4159,6 +4172,15 @@ impl<'a> Lw<'a> {
             let ty = self.erepr(e).sv();
             let t = self.as_tmp(v, &ty);
             self.frozen.insert(std::ptr::from_ref(e), t);
+        }
+        for (t, r) in slices {
+            if [&r.left, &r.right]
+                .iter()
+                .any(|e| self.frozen.contains_key(&std::ptr::from_ref(&***e)))
+            {
+                let b = self.range_parts(r);
+                self.frozen_ranges.insert(t, b);
+            }
         }
     }
 
