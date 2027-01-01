@@ -128,7 +128,7 @@ pub(super) fn expand_generates(
                         gen_scope_name(gf.name.as_ref(), &gf.implicit_name),
                         i
                     );
-                    let subst = rename_decls_in_iter(&subst, &scope);
+                    let subst = rename_decls_in_for_iter(&subst, &scope);
                     let mut inner = expand_generates(&subst, &local_params, strict)?;
                     prefix_gen_scope(&mut inner, &scope, Some(i));
                     result.extend(inner);
@@ -1503,7 +1503,7 @@ pub(super) fn ai_expand_instances(
     out
 }
 
-/// silimate: §28.3.5, §28.8: the switch pass joins whole nets and drops bit
+/// §28.3.5, §28.8: the switch pass joins whole nets and drops bit
 /// selects, so an array of `tran` switches between vectors stays one switch.
 pub(super) fn ai_expand_gate_array(
     gi: &GateInstantiation,
@@ -2091,7 +2091,7 @@ mod generated_instance_tests {
             ));
             assert!(result.errors.is_empty(), "{:?}", result.errors);
             let mut descs = result.source.descriptions;
-            crate::scope_tree::build_design(&mut descs);
+            crate::scope_tree::build_design(&mut descs, None);
             let crate::ast::Description::Module(module) = &descs[0] else {
                 panic!("missing top");
             };

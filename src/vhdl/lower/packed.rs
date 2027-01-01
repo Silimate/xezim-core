@@ -10,7 +10,10 @@
 //! representation where it flows between the two (`coerce`): the
 //! representation of an expression is `erepr` and its static bounds
 //! `shape`. A packed value carries no bounds: they are those of its subtype
-//! (object, slice, aggregate), known where it is used.
+//! (object, slice, aggregate), known where it is used. The one packed value
+//! without static bounds is a slice whose length does not depend on its
+//! offset (`v(8*i + 7 downto 8*i)`, `is_moving`): where bounds matter it is
+//! made as a struct.
 
 use std::fmt::Write as _;
 
@@ -274,13 +277,16 @@ impl<'a> Lw<'a> {
     /// A variable or signal part that is one part-select of a packed
     /// record array.
     pub(super) fn packed_record_lvalue(&mut self, target: &HExpr) -> Option<String> {
-        match &target.kind {
+        self.place = true;
+        let t = match &target.kind {
             HExprKind::Field(b, i) => self.packed_field_expr(b, *i),
             HExprKind::Index(b, idx) if idx.len() == 1 => {
                 self.packed_field_elem_expr(b, &idx[0])
             }
             _ => None,
-        }
+        };
+        self.place = false;
+        t
     }
 
     /// Packed when `n` elements of `w` bits fit.
@@ -557,32 +563,106 @@ impl<'a> Lw<'a> {
                 let pt: Vec<TypeId> = params.iter().map(|p| self.d.objects[*p].ty).collect();
                 let (il, idn) = self.index_left_dir(h.ty);
                 let idir = if idn { Dir::Downto } else { Dir::To };
-                let n = |lw: &mut Self, x: &HExpr| lw.shape(x).map(bounds_len);
                 match (self.ndims(pt[0]) == 1, self.ndims(pt[1]) == 1) {
                     (true, true) => {
                         let sa = self.shape(&args[0])?;
-                        let sb = self.shape(&args[1])?;
-                        let (na, nb) = (bounds_len(sa), bounds_len(sb));
-                        if na + nb == 0 {
+                        let (na, nb) = (bounds_len(sa), self.arr_len(&args[1])?);
+                        if na + nb == 0 || self.is_moving(&args[0]) {
                             return None;
                         }
-                        let (l, d) = if na == 0 { (sb.0, sb.1) } else { (sa.0, sa.1) };
-                        Some(bounds_from(l, d, na + nb))
+                        if na == 0 {
+                            return self.shape(&args[1]).filter(|_| !self.is_moving(&args[1]));
+                        }
+                        Some(bounds_from(sa.0, sa.1, na + nb))
                     }
                     (true, false) => {
                         let sa = self.shape(&args[0])?;
+                        if self.is_moving(&args[0]) {
+                            return None;
+                        }
                         let na = bounds_len(sa);
                         let (l, d) = if na == 0 { (il, idir) } else { (sa.0, sa.1) };
                         Some(bounds_from(l, d, na + 1))
                     }
                     (false, true) => {
-                        let nb = n(self, &args[1])?;
+                        let nb = self.arr_len(&args[1])?;
                         Some(bounds_from(il, idir, nb + 1))
                     }
                     (false, false) => Some(bounds_from(il, idir, 2)),
                 }
             }
             _ => self.type_bounds(h.ty),
+        }
+    }
+
+    // ---- slices at a run-time offset -------------------------------------------------
+
+    /// The element bits and length of `h` when it is packed but its bounds
+    /// are only known at run time: a slice of constant length
+    /// (`moving_slice`), converted or not, or a concatenation starting with
+    /// one (§9.2.5: the result has the left operand's bounds).
+    fn moving_repr(&mut self, h: &HExpr) -> Option<(u32, i64)> {
+        let (w, n) = match &h.kind {
+            HExprKind::Qualified(x) => return self.moving_repr(x),
+            HExprKind::Convert(x) if self.ndims(h.ty) == 1 && !self.constrained_dim0(h.ty) => {
+                return self.moving_repr(x);
+            }
+            HExprKind::Slice(..) => self.moving_slice(h)?,
+            HExprKind::Call(s, args)
+                if matches!(&self.d.subprograms[*s].builtin, Some(Builtin::Op(op)) if op == "&")
+                    && self.ndims(args[0].ty) == 1 =>
+            {
+                let (w, na) = self.moving_repr(&args[0])?;
+                let nb = if self.ndims(args[1].ty) == 1 {
+                    self.arr_len(&args[1])?
+                } else {
+                    1
+                };
+                (w, na + nb)
+            }
+            _ => return None,
+        };
+        Self::pk_fits(w, n).then_some((w, n))
+    }
+
+    pub(super) fn is_moving(&mut self, h: &HExpr) -> bool {
+        self.moving_repr(h).is_some()
+    }
+
+    /// The struct of an `is_moving` value, with its bounds.
+    fn moving_fat(&mut self, h: &HExpr) -> String {
+        match &h.kind {
+            HExprKind::Qualified(x) | HExprKind::Convert(x) => self.moving_fat(x),
+            HExprKind::Slice(b, r) => self.slice_fat(b, r, h),
+            HExprKind::Call(_, args) => self.cat_fat(args, h),
+            _ => unreachable!("not a moving slice"),
+        }
+    }
+
+    /// The SV bounds (left, right, downto) of an array value: the static
+    /// ones, or those of a slice of constant length.
+    pub(super) fn bounds_of(&mut self, h: &HExpr) -> Option<(String, String, String)> {
+        if self.is_moving(h) {
+            let mut x = h;
+            while let HExprKind::Qualified(y) | HExprKind::Convert(y) = &x.kind {
+                x = y;
+            }
+            return match &x.kind {
+                HExprKind::Slice(_, r) => Some(self.range_parts(r)),
+                _ => None,
+            };
+        }
+        self.shape(h).map(|b| self.bounds_sv(b))
+    }
+
+    /// The number of elements of an array value, when it is static.
+    pub(super) fn arr_len(&mut self, h: &HExpr) -> Option<i64> {
+        if let Some(b) = self.shape(h) {
+            return Some(bounds_len(b));
+        }
+        match self.erepr(h) {
+            Repr::Pk(_, n) => Some(n),
+            _ => None,
         }
     }
 
@@ -610,11 +690,20 @@ impl<'a> Lw<'a> {
                     self.erepr(x)
                 }
             }
-            HExprKind::Slice(b, _) => match self.erepr(b) {
-                Repr::Pk(w, _) => match self.shape(h) {
-                    Some(sb) if Self::pk_fits(w, bounds_len(sb)) => Repr::Pk(w, bounds_len(sb)),
-                    _ => self.fat_repr(h.ty, &h.loc),
-                },
+            HExprKind::Slice(b, r) => match self.erepr(b) {
+                Repr::Pk(w, _) => {
+                    let n = if self.is_moving(b) {
+                        None
+                    } else {
+                        self.range_bounds(r)
+                            .map(bounds_len)
+                            .or_else(|| self.moving_slice(h).map(|m| m.1))
+                    };
+                    match n {
+                        Some(n) if Self::pk_fits(w, n) => Repr::Pk(w, n),
+                        _ => self.fat_repr(h.ty, &h.loc),
+                    }
+                }
                 r => r,
             },
             HExprKind::Call(s, args) => self.call_repr(*s, args, h),
@@ -703,7 +792,17 @@ impl<'a> Lw<'a> {
                     // Native on packed operands of one length; else the
                     // struct helpers.
                     if op == "&" {
-                        return self.shape_repr(h);
+                        return match self.moving_repr(h) {
+                            Some((w, n)) => Repr::Pk(w, n),
+                            None => self.shape_repr(h),
+                        };
+                    }
+                    // The result has the left operand's bounds.
+                    if args
+                        .iter()
+                        .any(|a| self.ndims(a.ty) == 1 && self.is_moving(a))
+                    {
+                        return self.fat_repr(h.ty, &h.loc);
                     }
                     let arrs: Vec<Repr> = args
                         .iter()
@@ -743,9 +842,13 @@ impl<'a> Lw<'a> {
         };
         let r0 = self.erepr(last);
         let s0 = self.shape(last);
+        let moving = self.is_moving(last);
         for (_, v) in arms {
             let r = self.erepr(v);
-            if r != r0 || matches!(r0, Repr::Pk(..)) && self.shape(v) != s0 {
+            if r != r0
+                || matches!(r0, Repr::Pk(..))
+                    && (moving || self.is_moving(v) || self.shape(v) != s0)
+            {
                 return if self.ndims(h.ty) == 0 {
                     self.repr(h.ty, &h.loc)
                 } else {
@@ -760,6 +863,14 @@ impl<'a> Lw<'a> {
 
     /// The expression as representation `to`.
     pub(super) fn ex_as(&mut self, h: &HExpr, to: &Repr) -> String {
+        if matches!(to, Repr::Arr(..)) && self.is_moving(h) {
+            return self.moving_fat(h);
+        }
+        if let Repr::Pk(w, n) = to
+            && let Some(v) = self.moving_ex(h, *w, *n)
+        {
+            return v;
+        }
         let v = self.ex(h);
         let from = self.erepr(h);
         if from == *to {
@@ -850,6 +961,23 @@ impl<'a> Lw<'a> {
                 elem = elem,
                 n = n,
                 w = w,
+                m = n - 1
+            );
+        }
+        fname
+    }
+
+    /// The function making struct `name` from the elements `left` to `right`
+    /// of a packed vector whose left bound is `vh_l` (§8.5), with the checks
+    /// of `ARR_slice`. It reads only the slice, however long the vector is.
+    pub(super) fn pk_slice_fn(&mut self, name: &str, w: u32, n: i64) -> String {
+        let fname = format!("{}_spk{}_{}", name, w, n);
+        if self.pk_fns.insert(fname.clone()) {
+            let elem = self.arr_elem_sv(name);
+            let _ = write!(
+                self.type_defs,
+                "  function automatic {name} {fname}(bit [{hi}:0] vh_v, longint vh_l, bit vh_dn, longint left, longint right, bit dn, string file, int line);\n    {elem} vh_t[];\n    longint vh_n, vh_r;\n    int vh_off;\n    vh_n = dn ? left - right + 1 : right - left + 1;\n    if (vh_n <= 0) return {name}_mk(left, right, dn, vh_t);\n    if (dn != vh_dn) vh_fatal($sformatf(\"slice direction mismatch at %s:%0d\", file, line));\n    vh_r = vh_dn ? vh_l - {m} : vh_l + {m};\n    vh_off = vh_ixs(left, right, vh_l, vh_r, vh_dn, file, line);\n    vh_t = new[vh_n];\n    for (int vh_i = 0; vh_i < vh_n; vh_i++) vh_t[vh_i] = vh_v[{w} * ({m} - vh_off - vh_i) +: {w}];\n    return {name}_from(left, dn, vh_t);\n  endfunction\n",
+                hi = w as i64 * n - 1,
                 m = n - 1
             );
         }
@@ -1036,6 +1164,17 @@ impl<'a> Lw<'a> {
                     Dir::Downto => l - iv,
                 }
                 .to_string();
+            }
+        }
+        // The iteration variable is immutable. Omit the dynamic check only
+        // if every iteration selects a valid element (including direction).
+        if let Some((_, _, low, high)) = self.loop_ranges.iter().rev()
+            .find(|(_, name, _, _)| name == i)
+        {
+            match dir {
+                Dir::To if l <= *low && *high <= r => return format!("({i} - ({l}))"),
+                Dir::Downto if r <= *low && *high <= l => return format!("(({l}) - {i})"),
+                _ => {}
             }
         }
         let (ls, rs, dn) = self.bounds_sv(b);

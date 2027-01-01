@@ -1663,6 +1663,8 @@ const VERSIONED_OPTIONS: &[VersionedOption] = &[
         "-use_functional_equivalence in IEEE 1801-2018 (UPF 3.1)"),
     VersionedOption::new("set_repeater", "use_functional_equivalence", V3_1, None, OptionStatus::Current,
         "-use_equivalence in IEEE 1801-2015 (UPF 3.0)"),
+    VersionedOption::new("use_interface_cell", "update_any", V2_1, Some(V3_1), OptionStatus::Current,
+        "present in IEEE 1801-2013 (UPF 2.1) through IEEE 1801-2018 (UPF 3.1) and removed in IEEE 1801-2024 (UPF 4.0)"),
 ];
 
 /// The options each modelled command has in IEEE 1801-2015, with the clause
@@ -1804,6 +1806,34 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
         &[],
     ),
     (
+        "set_port_attributes",
+        "6.47",
+        &[
+            "model",
+            "elements",
+            "exclude_elements",
+            "ports",
+            "exclude_ports",
+            "applies_to",
+            "attribute",
+            "clamp_value",
+            "async_clamp_value",
+            "driver_supply",
+            "receiver_supply",
+            "literal_supply",
+            "pg_type",
+            "related_power_port",
+            "related_ground_port",
+            "related_bias_ports",
+            "feedthrough",
+            "unconnected",
+            "is_analog",
+            "is_isolated",
+            "sink_off_clamp",
+            "source_off_clamp",
+        ],
+    ),
+    (
         "set_scope",
         "6.51",
         &[],
@@ -1941,7 +1971,7 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
     ("map_retention_cell", "6.36", &["domain", "elements", "exclude_elements", "lib_cells", "lib_cell_type", "lib_model_name", "port_map"]),
     ("map_isolation_cell", "6.30", &["domain", "lib_cells", "port_map"]),
     ("map_level_shifter_cell", "6.31", &["domain", "lib_cells", "port_map"]),
-    ("use_interface_cell", "6.59", &["strategy", "domain", "lib_cells", "port_map", "elements", "exclude_elements", "applies_to_clamp", "force_function", "inverter_supply_set"]),
+    ("use_interface_cell", "6.59", &["strategy", "domain", "lib_cells", "port_map", "elements", "exclude_elements", "applies_to_clamp", "update_any", "force_function", "inverter_supply_set"]),
     ("define_always_on_cell", "7.2", &["cells", "power", "ground", "power_switchable", "ground_switchable", "isolated_pins", "enable"]),
     ("define_diode_clamp", "7.3", &["cells", "data_pins", "type", "power", "ground"]),
     ("define_isolation_cell", "7.4", &["cells", "power", "ground", "enable", "clamp_cell", "pin_groups", "no_enable", "always_on_pins", "aux_enables", "power_switchable", "ground_switchable", "valid_location", "non_dedicated"]),
@@ -2065,10 +2095,12 @@ fn option_warnings(
         && args.flags.iter().any(|flag| flag == "update")
     {
         let allowed: Option<&[&str]> = match command {
+            // IEEE 1801-2024 §4.9.1: `set_isolation -update` is limited to
+            // -elements, -location, -isolation_supply, -instance and
+            // -force_isolation (plus the mandatory -domain selector).
             "set_isolation" => Some(&[
                 "domain",
                 "elements",
-                "exclude_elements",
                 "location",
                 "isolation_supply",
                 "instance",
@@ -2220,7 +2252,7 @@ const UNMODELLED_OPTIONS: &[(&str, &[&str])] = &[
     ),
     (
         "use_interface_cell",
-        &["elements", "exclude_elements", "applies_to_clamp", "force_function", "inverter_supply_set"],
+        &["elements", "exclude_elements", "applies_to_clamp", "update_any", "force_function", "inverter_supply_set"],
     ),
     (
         "set_retention",
@@ -2276,7 +2308,6 @@ struct Model {
     supply_sets: HashMap<String, SupplySet>,
     nets: Vec<String>,
     ports: Vec<(String, String)>,
-    // silimate: ordered, so the report lists them the same way in every run
     low_supply_connections: std::collections::BTreeMap<String, String>,
     high_supply_connections: std::collections::BTreeMap<String, String>,
     logic_connections: std::collections::BTreeMap<String, String>,
@@ -3732,7 +3763,7 @@ fn parse_upf_file(
                     }
                 }
                 if group.len() >= 2 {
-                    // silimate: IEEE 1801 §6.10: a function missing from one set comes from
+                    // IEEE 1801 §6.10: a function missing from one set comes from
                     // another; sets on two nets keep them, since joining nets is not modelled
                     let mut nets: Vec<(String, String)> = Vec::new();
                     for set in group.iter().filter_map(|key| model.supply_sets.get(key)) {
@@ -3768,7 +3799,7 @@ fn parse_upf_file(
                     if let Some((dom_name, slot)) = handle.rsplit_once('.') {
                         if let Some(first) = members.first() {
                             let ss_key = first.clone();
-                            // silimate: IEEE 1801 §6.10: `handle` is scoped already
+                            // IEEE 1801 §6.10: `handle` is scoped already
                             let dom_key = dom_name.to_string();
                             if let Some(existing) = model
                                 .associations
@@ -3942,24 +3973,38 @@ fn parse_upf_file(
                         .chain(lst("ports"))
                         .map(|e| model.scoped(&e))
                         .collect();
-                    let clamp = a.opts.get("clamp_value").cloned().or_else(|| {
-                        a.opts.get("attribute").and_then(|raw| {
-                            list(raw).windows(2).find_map(|pair| {
-                                (pair[0].eq_ignore_ascii_case("UPF_clamp_value")
-                                    || pair[0].eq_ignore_ascii_case("UPF_CLAMP_VALUE"))
-                                .then(|| pair[1].clone())
-                            })
+                    // IEEE 1801 §6.51: `[-attribute {name value}]*` is
+                    // repeatable. `parse_args` keeps only the last value per
+                    // option key, so rescan the raw words for every
+                    // `-attribute` group instead of dropping earlier pairs.
+                    let mut attribute_words: Vec<String> = Vec::new();
+                    let mut i = 1;
+                    while i < words.len() {
+                        if words[i] == "-attribute" {
+                            i += 1;
+                            while i < words.len() && !is_option_word(&words[i]) {
+                                attribute_words.extend(list(&words[i]));
+                                i += 1;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    let attribute_pair = |name: &str| -> Option<String> {
+                        attribute_words.windows(2).find_map(|pair| {
+                            pair[0].eq_ignore_ascii_case(name).then(|| pair[1].clone())
                         })
-                    });
-                    let async_clamp = a.opts.get("async_clamp_value").cloned().or_else(|| {
-                        a.opts.get("attribute").and_then(|raw| {
-                            list(raw).windows(2).find_map(|pair| {
-                                pair[0]
-                                    .eq_ignore_ascii_case("UPF_async_clamp_value")
-                                    .then(|| pair[1].clone())
-                            })
-                        })
-                    });
+                    };
+                    let clamp = a
+                        .opts
+                        .get("clamp_value")
+                        .cloned()
+                        .or_else(|| attribute_pair("UPF_clamp_value"));
+                    let async_clamp = a
+                        .opts
+                        .get("async_clamp_value")
+                        .cloned()
+                        .or_else(|| attribute_pair("UPF_async_clamp_value"));
                     for element in elements {
                         if let Some(existing) = model
                             .port_clamp_attributes
@@ -4363,7 +4408,10 @@ fn parse_upf_file(
                                 s.requirements.push(IsoRequirement {
                                     signal: sig.clone(),
                                     sense: sense.unwrap_or("high").to_string(),
-                                    clamp: "0".to_string(),
+                                    // IEEE 1801 §6.41/§6.48: an omitted
+                                    // -clamp_value leaves the clamp to the
+                                    // port's UPF_clamp_value attribute.
+                                    clamp: String::new(),
                                     supply_set: None,
                                     supply_empty: false,
                                 });
@@ -4480,7 +4528,7 @@ fn parse_upf_file(
                         strategy.name
                     ));
                 }
-                // silimate: IEEE 1801 §6.53: the element's own reset is not known here, and
+                // IEEE 1801 §6.53: the element's own reset is not known here, and
                 // the generic UPF_GENERIC_ASYNC_SET_RESET is a signal that no design declares
                 if let Some(effect @ ("retained_value" | "output_value")) = strategy.async_set_reset_effect.as_deref() {
                     model.warnings.push(format!(
@@ -4529,6 +4577,9 @@ fn parse_upf_file(
                     }
                     if strategy.restore_period_condition.is_some() {
                         existing.restore_period_condition = strategy.restore_period_condition;
+                    }
+                    if strategy.async_set_reset_effect.is_some() {
+                        existing.async_set_reset_effect = strategy.async_set_reset_effect;
                     }
                 } else if control {
                     model.warnings.push(format!(
@@ -6701,12 +6752,11 @@ impl<'a> Design<'a> {
                     name,
                     expr,
                     implicit,
-                } if name.name == port => {
-                    if *implicit {
-                        return Some((port.to_owned(), String::new()));
-                    }
-                    expr.as_deref()?
-                }
+                } if name.name == port => match expr {
+                    Some(e) => e,
+                    None if *implicit => return Some((port.to_owned(), String::new())),
+                    None => return None,
+                },
                 PortConnection::NamedIdent { name, actual, .. } if name.name == port => {
                     return Some((actual.name.clone(), String::new()));
                 }
@@ -8040,6 +8090,9 @@ fn generate(
     struct IsoPort {
         strategy: String,
         port_path: String,
+        /// Port path relative to the current UPF scope (`u_b/q`), as written
+        /// in `-elements` and in `set_port_attributes`.
+        port_key: String,
         targets: Vec<(CorruptSignal, Option<String>)>,
         rules: Vec<IsoRule>,
         async_ctrl: Option<(String, &'static str, String)>,
@@ -8082,24 +8135,63 @@ fn generate(
             }
         }
     };
-    let resolve_clamp = |specified: Option<&Clamp>, target: &CorruptSignal| -> Clamp {
-        if let Some(clamp) = specified {
-            return clamp.clone();
+    let clamp_equal = |left: &Clamp, right: &Clamp| match (left, right) {
+        (Clamp::Latch, Clamp::Latch) => true,
+        (Clamp::Const(a), Clamp::Const(b)) => {
+            let normalize = |s: &str| s.trim().trim_start_matches('\'').to_ascii_lowercase();
+            normalize(a) == normalize(b)
         }
+        _ => false,
+    };
+    let resolve_clamp = |specified: Option<&Clamp>,
+                         target: &CorruptSignal,
+                         port_key: &str,
+                         port_path: &str|
+     -> (Clamp, Option<String>) {
         let path = &target.path;
         let base = path.rsplit_once('.').map(|(_, b)| b).unwrap_or(path);
+        // `set_port_attributes` attributes are keyed by the UPF port that
+        // received them (for example `u_b/q`), while the isolation target is
+        // the connected parent net (`out_sig`). Match both the port key and
+        // the connected net path, normalising slash/dot hierarchy spellings.
+        let normalize = |value: &str| value.trim_matches('/').replace('.', "/");
+        let port_norm = normalize(port_key);
+        let absolute_port_norm = normalize(port_path);
         for (key, (clamp_attr, _)) in &model.port_clamp_attributes {
+            let key_norm = normalize(key);
+            let key_matches_port = !key_norm.is_empty()
+                && (key_norm == port_norm
+                    || key_norm == absolute_port_norm
+                    || port_norm
+                        .strip_prefix(&key_norm)
+                        .is_some_and(|tail| tail.starts_with('/'))
+                    || absolute_port_norm
+                        .strip_prefix(&key_norm)
+                        .is_some_and(|tail| tail.starts_with('/')));
             if (key == path
                 || key == base
                 || path.starts_with(&format!("{key}/"))
-                || path.starts_with(&format!("{key}.")))
+                || path.starts_with(&format!("{key}."))
+                || key_matches_port)
                 && let Some(raw) = clamp_attr
                 && let Some(clamp) = parse_clamp(raw)
             {
-                return clamp;
+                // IEEE 1801-2024 §6.48: an explicit -clamp_value shall be an
+                // error if it conflicts with the UPF_clamp_value attribute.
+                let conflict = if model.std_version.is_some_and(|v| v >= V4_0)
+                    && let Some(specified) = specified
+                    && !clamp_equal(&clamp, specified)
+                {
+                    Some(format!(
+                        "error: isolation on '{port_path}': -clamp_value conflicts with the UPF_clamp_value attribute '{raw}' (IEEE 1801-2024 §6.48)"
+                    ))
+                } else {
+                    None
+                };
+                return (specified.cloned().unwrap_or(clamp), conflict);
             }
         }
-        Clamp::Const("'0".into())
+        (specified.cloned().unwrap_or(Clamp::Const("'0".into())), None)
     };
     let mut iso_sorted: Vec<&Isolation> = model.isolations.iter().collect();
     // IEEE 1801 §5.7.4: granularity-based precedence first, then option-based
@@ -8183,16 +8275,42 @@ fn generate(
                     iso.name
                 ));
             }
-            let async_value = iso.async_clamp_value.clone().or_else(|| {
+            // IEEE 1801 §6.48/§6.51: UPF_async_clamp_value is attached to
+            // a port by `set_port_attributes`, which may name the port
+            // relative to its instance (for example `q` for `u_b/q`).
+            let find_async_attr = || -> Option<String> {
+                let normalize = |value: &str| value.trim_matches('/').replace('.', "/");
                 iso.elements.iter().find_map(|element| {
                     let key = model.scoped(element);
-                    model
-                        .port_clamp_attributes
-                        .iter()
-                        .find(|(k, _)| *k == key)
-                        .and_then(|(_, (_, v))| v.clone())
+                    let elem_norm = normalize(&key);
+                    let elem_base = key.rsplit(['/', '.']).next().unwrap_or(&key);
+                    model.port_clamp_attributes.iter().find_map(|(k, (_, v))| {
+                        let k_norm = normalize(k);
+                        let k_base = k.rsplit(['/', '.']).next().unwrap_or(k);
+                        let matches = *k == key
+                            || k == elem_base
+                            || k_base == elem_base
+                            || (!k_norm.is_empty()
+                                && elem_norm
+                                    .strip_prefix(&k_norm)
+                                    .is_some_and(|tail| tail.starts_with('/')));
+                        matches.then(|| v.clone()).flatten()
+                    })
                 })
-            });
+            };
+            // IEEE 1801-2024 §6.48: an explicit -async_clamp_value shall be
+            // an error if it conflicts with the UPF_async_clamp_value attribute.
+            if let Some(specified) = &iso.async_clamp_value
+                && model.std_version.is_some_and(|v| v >= V4_0)
+                && let Some(attr) = find_async_attr()
+                && attr.trim_start_matches('\'') != specified.trim_start_matches('\'')
+            {
+                warnings.push(format!(
+                    "error: isolation strategy '{}': -async_clamp_value conflicts with the UPF_async_clamp_value attribute '{attr}' (IEEE 1801-2024 §6.48)",
+                    iso.name
+                ));
+            }
+            let async_value = iso.async_clamp_value.clone().or_else(find_async_attr);
             match async_value.as_deref() {
                 Some("0" | "1") => {
                     let active = if sense == "high" { "1'b1" } else { "1'b0" };
@@ -8462,11 +8580,32 @@ fn generate(
                     rule.powered = gates.join(" && ");
                 }
             }
+            // IEEE 1801 §6.48: it is erroneous if an isolation strategy
+            // isolates its own isolation control signal.
+            let normalize = |s: &str| s.trim_start_matches('/').replace(['/', '.'], ".");
+            let self_control = targets.iter().any(|(target, _)| {
+                let path = normalize(&target.path);
+                let port_key = normalize(&key);
+                rules.iter().any(|r| {
+                    let sig = normalize(&r.signal);
+                    sig == path || sig == port_key
+                })
+            });
+            if self_control {
+                let msg = format!(
+                    "error: isolation strategy '{}': isolates its own isolation control signal (IEEE 1801 §6.48)",
+                    iso.name
+                );
+                if !warnings.contains(&msg) {
+                    warnings.push(msg);
+                }
+            }
             isolated_ports.insert(formal);
             covered.push((key.clone(), iso_gran, iso.option_rank, iso.name.clone()));
             iso_ports.push(IsoPort {
                 strategy: iso.name.clone(),
                 port_path: slash_path(&key),
+                port_key: key.clone(),
                 targets,
                 rules,
                 async_ctrl: async_ctrl.clone(),
@@ -8523,17 +8662,33 @@ fn generate(
                 let display_clamp = p
                     .targets
                     .first()
-                    .map(|(target, _)| match resolve_clamp(specified, target) {
-                        Clamp::Const(value) => value.trim_start_matches('\'').to_string(),
-                        Clamp::Latch => "latch".to_string(),
+                    .map(|(target, _)| {
+                        match resolve_clamp(specified, target, &p.port_key, &p.port_path) {
+                            (Clamp::Const(value), conflict) => {
+                                if let Some(msg) = conflict
+                                    && !warnings.contains(&msg)
+                                {
+                                    warnings.push(msg);
+                                }
+                                value.trim_start_matches('\'').to_string()
+                            }
+                            (Clamp::Latch, conflict) => {
+                                if let Some(msg) = conflict
+                                    && !warnings.contains(&msg)
+                                {
+                                    warnings.push(msg);
+                                }
+                                "latch".to_string()
+                            }
+                        }
                     })
                     .unwrap_or_else(|| "0".to_string());
                 for (target, guard) in &p.targets {
-                    match resolve_clamp(specified, target) {
-                        Clamp::Const(value) => body.push_str(
+                    match resolve_clamp(specified, target, &p.port_key, &p.port_path) {
+                        (Clamp::Const(value), _) => body.push_str(
                             &target.isolation_statement(Some(&value), guard.as_deref()),
                         ),
-                        Clamp::Latch => {
+                        (Clamp::Latch, _) => {
                             // Capture before forcing: the first entry samples the
                             // live driver value, later entries re-read the keeper.
                             let async_arg = async_ctrl
@@ -10348,13 +10503,19 @@ fn generate(
         if let Some(lib) = &rule.lib {
             selectors.push(format!("lib {lib}"));
         }
+        let effect = match rule.behavior.as_str() {
+            "DISABLE" => "disables simstate and internal corruption",
+            "PORT_CORR_ONLY" => "hard-macro port corruption only; internal corruption disabled",
+            _ => "applied to internal corruption",
+        };
         report.push(format!(
-            "simstate behavior {}{}: applied to internal corruption{}",
+            "simstate behavior {}{}: {}{}",
             rule.behavior,
             selectors
                 .is_empty()
                 .then(String::new)
                 .unwrap_or_else(|| format!(" on {}", selectors.join(", "))),
+            effect,
             if rule.behavior == "PORT_CORR_ONLY" {
                 "; hard-macro pin attributes remain report-only"
             } else {
@@ -10381,7 +10542,7 @@ fn generate(
     // IEEE 1801 §9.1 b): an unresolved supply subnet may have only one root
     // supply source. Distinct top-level supply ports aliased onto the same net
     // are separate sources, even though they share the net's state.
-    // silimate: ordered by net, so the report is the same in every run
+    // Ordered by net, so that the report is the same in every run.
     let mut port_sources = std::collections::BTreeMap::<&str, Vec<&str>>::new();
     for (port, _) in &model.ports {
         if let Some(net) = supply_aliases.get(port)
@@ -10449,7 +10610,11 @@ fn generate(
             for power in [true, false] {
                 if let Some(source) = model.supply_set_rail(&repeater.supply_set, power) {
                     let net = net_of(&source).unwrap_or(source);
-                    rails.push(sup(&net));
+                    let g = sup(&net);
+                    // §9.10: a PARTIAL_ON rail has a non-NORMAL simstate, and
+                    // `supply_partial_on` changes only `_partial` while the
+                    // rail state stays 1'b1.
+                    rails.extend([g.clone(), format!("{g}_partial")]);
                     on.push(fully_on(&net));
                 }
             }
@@ -10993,7 +11158,16 @@ mod tests {
     fn glue_for(design_src: &str, top: &str, upf: &str, top_override: Option<&str>) -> Glue {
         let parsed = crate::sv_parser::parse(design_src);
         assert!(parsed.errors.is_empty(), "design failed to parse");
-        let design = Design::new(&parsed.source.descriptions);
+        glue_of(&parsed.source.descriptions, top, upf, top_override)
+    }
+
+    fn glue_of(
+        descriptions: &[Description],
+        top: &str,
+        upf: &str,
+        top_override: Option<&str>,
+    ) -> Glue {
+        let design = Design::new(descriptions);
         // A file per call: the tests run in parallel and may share a top.
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -12309,6 +12483,49 @@ set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_sign
         assert!(glue.items.contains("force other_q = '0;"), "{}", glue.items);
         assert!(!glue.items.contains("force g.other_q"), "{}", glue.items);
         assert!(!glue.items.contains("force q = '0;"), "{}", glue.items);
+    }
+
+    /// IEEE 1800-2023 §23.3.2.2: `.Data_Out` for a VHDL port `data_out` keeps
+    /// the net it names, which is the one to clamp.
+    #[test]
+    fn isolation_clamps_the_net_that_an_implicit_connection_names() {
+        let sv = "module leaf(output logic data_out); endmodule
+            module top; logic Data_Out; leaf u (.data_out(Data_Out)); endmodule";
+        let mut parsed = crate::sv_parser::parse(sv);
+        let actual = |c: &mut PortConnection| {
+            let PortConnection::NamedIdent { name, actual, .. } = c else {
+                panic!("not a connection to a name");
+            };
+            let net = PortConnection::ident_expr(actual, crate::ast::binding::Bound::UNSET);
+            *c = PortConnection::Named {
+                name: name.clone(),
+                expr: Some(Box::new(net)),
+                implicit: true,
+            };
+        };
+        for d in &mut parsed.source.descriptions {
+            let Description::Module(m) = d else { continue };
+            for item in &mut m.items {
+                if let ModuleItem::ModuleInstantiation(i) = item {
+                    actual(&mut i.instances[0].connections[0]);
+                }
+            }
+        }
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_signal iso -isolation_sense high
+";
+        let glue = glue_of(&parsed.source.descriptions, "top", upf, None);
+        assert!(
+            glue.items.contains("force Data_Out = '0;"),
+            "{}",
+            glue.items
+        );
+        assert!(!glue.items.contains("force data_out"), "{}", glue.items);
     }
 
     /// IEEE 1801 Annex G (core#326): unknown supply paths must report `$error`
@@ -15607,7 +15824,7 @@ set_simstate_behavior DISABLE -models {top}
         let glue = glue_for(DESIGN, "top", upf, None);
         let report = glue.report.join("\n");
         assert!(report.contains("power domain PD:") && report.contains("1 corruptible signals"), "{report}");
-        assert!(report.contains("simstate behavior DISABLE on models [top]: applied"));
+        assert!(report.contains("simstate behavior DISABLE on models [top]: disables simstate and internal corruption"));
         assert!(!glue.items.contains("force q") && !glue.items.contains("force clk"));
         assert!(glue.items.contains("force u_b.q"), "a child model needs its own DISABLE rule:\n{}", glue.items);
     }
@@ -15692,7 +15909,7 @@ create_supply_set B -function {power VDD2} -function {ground VSS}
 create_supply_set C -function {ground VSS}
 ";
 
-    /// silimate: IEEE 1801 §6.10: associated sets share a function that one of
+    /// IEEE 1801 §6.10: associated sets share a function that one of
     /// them lacks, whatever their order; sets on two nets keep them.
     #[test]
     fn associated_supply_sets_keep_their_own_nets() {
@@ -15710,7 +15927,7 @@ create_supply_set C -function {ground VSS}
         }
     }
 
-    /// silimate: IEEE 1801 §6.10, §6.51: a `-handle` in a scope names a domain
+    /// IEEE 1801 §6.10, §6.51: a `-handle` in a scope names a domain
     /// of that scope.
     #[test]
     fn a_scoped_supply_handle_names_the_domain_of_its_scope() {
@@ -15722,23 +15939,8 @@ create_supply_set C -function {ground VSS}
         assert!(report.iter().any(|r| r.starts_with("power domain u_b/PD:") && r.contains("VDD1")), "{report:#?}");
     }
 
-    /// silimate: IEEE 1801 §6.53: an effect of an asynchronous reset is reported
-    /// and not simulated; its glue read a signal that the design does not have.
-    #[test]
-    fn retention_reset_effects_are_reported() {
-        for effect in ["retained_value", "output_value"] {
-            let upf = format!(
-                "{ROOT_UPF}set_retention RET -domain PD_TOP -save_signal {{clk posedge}} \
-                 -restore_signal {{clk negedge}} -async_set_reset_effect {effect}\n"
-            );
-            let glue = glue_for(DESIGN, "top", &upf, None);
-            assert!(!glue.items.contains("UPF_GENERIC_ASYNC_SET_RESET"), "{}", glue.items);
-            assert!(glue.report.iter().any(|r| r.contains(effect) && r.contains("no effect")), "{:#?}", glue.report);
-        }
-    }
-
-    /// silimate: IEEE 1801 §6.14, §9.1 b): the messages about supply nets come
-    /// in the same order in every run.
+    /// The messages about supply nets come in the order of the names in every
+    /// run (IEEE 1801 §6.14, §9.1 b)).
     #[test]
     fn supply_net_messages_keep_their_order() {
         let mut upf = "set_design_top top\n".to_string();
@@ -15749,7 +15951,7 @@ create_supply_set C -function {ground VSS}
                  create_supply_port P{i}\nconnect_supply_net NONE{i} -ports {{P{i}}}\n"
             );
         }
-        // each run hashes the names with new keys
+        // Each `HashMap` hashes the names with new keys.
         for _ in 0..8 {
             let report = glue_for("module top; endmodule", "top", &upf, None).report;
             for message in ["has multiple sources", "has not been created"] {
@@ -17037,6 +17239,54 @@ set_isolation ISO -domain PD -elements {u_b/q} -isolation_signal clk -clamp_valu
         );
     }
 
+    /// IEEE 1801 §6.48 / §6.51: the UPF_clamp_value attribute is attached to
+    /// the isolated port itself (`u_b/q`), even when isolation is inserted on
+    /// the parent net connected to that port. `-elements` and `-ports` both
+    /// name the child port here.
+    #[test]
+    fn isolation_clamp_uses_child_port_attribute() {
+        let design = "
+module blk(output logic q);
+  assign q = 1'b1;
+endmodule
+module top;
+  logic out_sig;
+  blk u_b(.q(out_sig));
+endmodule
+";
+        for (option, selector) in [
+            ("-elements", "u_b/q"),
+            ("-ports", "u_b/q"),
+            ("-elements", "u_b"),
+        ] {
+            let upf = format!("
+set_design_top top
+upf_version 4.0
+create_power_domain PB -elements {{u_b}}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PB -primary_power_net VDD -primary_ground_net VSS
+set_port_attributes {option} {{{selector}}} -clamp_value 1
+set_isolation I -domain PB -applies_to outputs -isolation_power_net VDD -isolation_ground_net VSS -isolation_signal iso -isolation_sense high -location parent
+");
+            let glue = glue_for(design, "top", &upf, None);
+            let relevant = glue
+                .items
+                .lines()
+                .filter(|line| line.contains("Isolation") || line.contains("out_sig"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                glue.items.contains("force out_sig = '1"),
+                "IEEE 1801 §6.48: the child port's UPF_clamp_value must clamp its parent net to 1 ({option} {{{selector}}}):\n{relevant}"
+            );
+            assert!(
+                glue.items.contains("clamp 1"),
+                "IEEE 1801 §6.48: the clamp display must report 1 ({option} {{{selector}}}):\n{relevant}"
+            );
+        }
+    }
+
     /// IEEE 1801-2024 §6.48 / §6.51: when `set_isolation` omits `-clamp_value`,
     /// the UPF_clamp_value attribute from `set_port_attributes` shall be used,
     /// and it is an error if no attribute was defined or it is `any`.
@@ -17084,6 +17334,21 @@ set_retention RET -domain PD -save_signal {clk posedge} -restore_signal {clk neg
             "IEEE 1801 §6.53: -async_set_reset_effect must affect restore semantics:\n{:?}",
             glue.report
         );
+    }
+
+    /// IEEE 1801 §6.53: an effect of an asynchronous reset is reported
+    /// and not simulated; its glue read a signal that the design does not have.
+    #[test]
+    fn retention_reset_effects_are_reported() {
+        for effect in ["retained_value", "output_value"] {
+            let upf = format!(
+                "{ROOT_UPF}set_retention RET -domain PD_TOP -save_signal {{clk posedge}} \
+                 -restore_signal {{clk negedge}} -async_set_reset_effect {effect}\n"
+            );
+            let glue = glue_for(DESIGN, "top", &upf, None);
+            assert!(!glue.items.contains("UPF_GENERIC_ASYNC_SET_RESET"), "{}", glue.items);
+            assert!(glue.report.iter().any(|r| r.contains(effect) && r.contains("no effect")), "{:#?}", glue.report);
+        }
     }
 
     /// IEEE 1801-2024 §6.48 / §6.49: `-exclude_elements` and `-location` are
@@ -17150,6 +17415,304 @@ set_isolation ISO -domain PD -elements {u_b/q} -isolation_signal clk -clamp_valu
             glue.items.contains("SAFE"),
             "IEEE 1801 §9.8: the isolated output must clamp to the user value:\n{}",
             glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.44/§6.48/§6.49: `-update` is a published option of
+    /// `set_isolation` in every revision and of `set_repeater` since 2018.
+    /// A legal refinement must not be diagnosed as an unknown option.
+    #[test]
+    fn refinement_update_options_are_accepted() {
+        let iso = format!(
+            "{ROOT_UPF}
+upf_version 3.0
+set_isolation ISO -domain PD_TOP -elements {{u_b/q}} -isolation_signal clk -clamp_value 0
+set_isolation ISO -domain PD_TOP -update -elements {{u_b/d}}
+"
+        );
+        let glue = glue_for(DESIGN, "top", &iso, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("-update is not an option")
+                && !report.contains("-update is parsed but has no effect"),
+            "IEEE 1801 §6.44: set_isolation -update must refine the strategy:\n{report}"
+        );
+
+        let rep = format!(
+            "{ROOT_UPF}
+upf_version 3.1
+set_repeater REP -domain PD_TOP -repeater_supply PD_TOP.primary
+set_repeater REP -domain PD_TOP -update -elements {{u_b/q}}
+"
+        );
+        let glue = glue_for(DESIGN, "top", &rep, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("-update is not an option")
+                && !report.contains("option -update is not part of"),
+            "IEEE 1801-2018 §6.49: set_repeater -update must be accepted:\n{report}"
+        );
+
+        for version in ["2.1", "3.0"] {
+            let rep_earlier = format!(
+                "{ROOT_UPF}
+upf_version {version}
+set_repeater REP -domain PD_TOP -repeater_supply_set PD_TOP.primary
+set_repeater REP -domain PD_TOP -update -elements {{u_b/q}}
+"
+            );
+            let glue = glue_for(DESIGN, "top", &rep_earlier, None);
+            assert!(
+                !glue
+                    .report
+                    .join("\n")
+                    .contains("-update is not an option"),
+                "IEEE 1801 §6.48: set_repeater -update is published in UPF {version}:\n{:?}",
+                glue.report
+            );
+        }
+    }
+
+    /// IEEE 1801 §6.51: `[-attribute {name value}]*` is repeatable; every
+    /// `-attribute` option must be recorded, not only the last one.
+    #[test]
+    fn set_port_attributes_collects_repeated_attribute_options() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 4.0
+set_port_attributes -ports {{q}} -attribute {{UPF_clamp_value latch}} -attribute {{UPF_async_clamp_value 0}}
+set_isolation ISO -domain PD_TOP -elements {{u_b/q}} -isolation_signal clk -clamp_value latch -async_set_reset {{rst high}}
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("-async_set_reset requires"),
+            "IEEE 1801 §6.48: UPF_async_clamp_value from the second -attribute must be kept:\n{report}"
+        );
+        assert!(
+            glue.items.contains("upf_iso__"),
+            "IEEE 1801 §6.48: UPF_clamp_value latch from the first -attribute must be kept:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.41/§6.48: when `set_isolation_control` supplies the
+    /// control signal for a strategy without `-clamp_value`, the port's
+    /// UPF_clamp_value attribute still determines the clamp value.
+    #[test]
+    fn isolation_control_keeps_the_port_clamp_attribute() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 4.0
+set_port_attributes -ports {{q}} -clamp_value 1
+set_isolation ISO -domain PD_TOP -elements {{u_b/q}}
+set_isolation_control ISO -domain PD_TOP -isolation_signal clk -isolation_sense high
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        assert!(
+            glue.items.contains("clamp 1") && !glue.items.contains("clamp 0"),
+            "IEEE 1801 §6.48: set_isolation_control must not override UPF_clamp_value:\n{}",
+            glue.items
+                .lines()
+                .filter(|l| l.contains("clamp") || l.contains("force"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    /// IEEE 1801-2024 §4.9.1: in implementation UPF, `set_isolation -update`
+    /// permits only -elements, -location, -isolation_supply, -instance and
+    /// -force_isolation; -exclude_elements was allowed in earlier revisions.
+    #[test]
+    fn upf_4_isolation_update_rejects_exclude_elements() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 4.0
+set_isolation ISO -domain PD_TOP -elements {{u_b/q}} -isolation_signal clk -clamp_value 0
+set_isolation ISO -domain PD_TOP -update -exclude_elements {{u_b/d}}
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        assert!(
+            glue.report.join("\n").contains(
+                "option -exclude_elements cannot be combined with -update in IEEE 1801-2024"
+            ),
+            "IEEE 1801-2024 §4.9.1: -exclude_elements is not in the -update allow-list:\n{:?}",
+            glue.report
+        );
+        let earlier = upf.replace("upf_version 4.0", "upf_version 3.1");
+        let glue = glue_for(DESIGN, "top", &earlier, None);
+        assert!(
+            !glue
+                .report
+                .join("\n")
+                .contains("cannot be combined with -update"),
+            "IEEE 1801-2018 §6.45: -exclude_elements may refine an isolation strategy:\n{:?}",
+            glue.report
+        );
+    }
+
+    /// IEEE 1801 §6.51: `set_port_attributes` is a modelled command; a
+    /// misspelled option must not be silently ignored, since its clamp
+    /// attribute would then be missing from isolation simulation.
+    #[test]
+    fn set_port_attributes_reports_unknown_option() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 4.0
+set_port_attributes -ports {{q}} -clamp_valu 1
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        assert!(
+            glue.report
+                .join("\n")
+                .contains("-clamp_valu is not an option"),
+            "IEEE 1801 §6.51: a misspelled set_port_attributes option must be reported:\n{:?}",
+            glue.report
+        );
+    }
+
+    /// IEEE 1801-2024 §6.48: if `-clamp_value` is specified it shall be an
+    /// error when it conflicts with the port's UPF_clamp_value attribute.
+    #[test]
+    fn upf_4_reports_clamp_value_conflicting_with_port_attribute() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 4.0
+set_port_attributes -ports {{q}} -clamp_value 1
+set_isolation ISO -domain PD_TOP -elements {{u_b/q}} -isolation_signal clk -clamp_value 0
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        assert!(
+            glue.report
+                .join("\n")
+                .contains("conflicts with the UPF_clamp_value attribute"),
+            "IEEE 1801-2024 §6.48: a conflicting -clamp_value must be reported:\n{:?}",
+            glue.report
+        );
+    }
+
+    /// IEEE 1801 §9.10: a repeater corrupts its output when its supply set
+    /// has a non-NORMAL simstate. Partial-on changes only `_partial`, so a
+    /// process sensitive to the rail state alone never fires.
+    #[test]
+    fn repeater_watches_partial_on_rail_state() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 3.0
+set_repeater REP -domain PD_TOP -elements {{u_b/q}} -repeater_supply PD_TOP.primary
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        let line = glue
+            .items
+            .lines()
+            .find(|l| l.contains("upf_repeater__REP_"))
+            .unwrap_or_else(|| panic!("no repeater process:\n{}", glue.items));
+        assert!(
+            line.contains("upf__VDD_partial") && line.contains("upf__VSS_partial"),
+            "IEEE 1801 §9.10: partial-on must trigger the repeater process:\n{line}"
+        );
+    }
+
+    /// IEEE 1801 §6.55/§6.59 (2013-2018): `-update_any` is a published
+    /// `use_interface_cell` option in UPF 2.1/3.0/3.1.
+    #[test]
+    fn use_interface_cell_update_any_is_a_published_option() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 3.0
+create_power_switch SW -domain PD_TOP -input_supply_port {{in VDD}} -output_supply_port {{out VDD}} -control_port {{ctrl clk}} -on_state {{on in {{clk}}}}
+set_isolation ISO -domain PD_TOP -elements {{u_b/q}} -isolation_signal clk -clamp_value 0
+use_interface_cell IC -strategy ISO -domain PD_TOP -lib_cells {{ISO1}} -update_any 1
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        assert!(
+            !glue
+                .report
+                .iter()
+                .any(|r| r.contains("-update_any is not an option")),
+            "IEEE 1801-2015 §6.55: -update_any is published:\n{:?}",
+            glue.report
+        );
+        assert!(
+            glue.report
+                .iter()
+                .any(|r| r.contains("-update_any is parsed but has no effect")),
+            "a published unmodelled option must report that it has no effect:\n{:?}",
+            glue.report
+        );
+    }
+
+    /// IEEE 1801-2015 §6.49: `-update` adds information to the base command,
+    /// including `-async_set_reset_effect`.
+    #[test]
+    fn set_retention_update_merges_async_set_reset_effect() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 3.0
+set_retention RET -domain PD_TOP -retention_supply PD_TOP.primary -save_signal {{clk posedge}} -restore_signal {{clk negedge}} -async_set_reset_effect ignored
+set_retention RET -domain PD_TOP -update -async_set_reset_effect retained_value
+"
+        );
+        let path = std::env::temp_dir().join(format!(
+            "xezim_core_upf_ret_update_{}.upf",
+            std::process::id()
+        ));
+        std::fs::write(&path, upf).unwrap();
+        let mut model = Model::default();
+        parse_upf_file(path.to_str().unwrap(), &mut model, &mut HashMap::new(), 0).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(
+            model.retentions[0].async_set_reset_effect.as_deref(),
+            Some("retained_value"),
+            "IEEE 1801 §6.53: -update must modify the existing effect"
+        );
+    }
+
+    /// IEEE 1801 §6.48: it is erroneous if an isolation strategy isolates its
+    /// own control signal.
+    #[test]
+    fn isolation_strategy_isolating_its_own_control_is_reported() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 4.0
+set_isolation ISO -domain PD_TOP -elements {{u_b/q}} -isolation_signal u_b/q -clamp_value 0
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        assert!(
+            glue.report
+                .join("\n")
+                .contains("isolates its own isolation control signal"),
+            "IEEE 1801 §6.48: isolating the control signal is erroneous:\n{:?}",
+            glue.report
+        );
+    }
+
+    /// IEEE 1801 §6.48: an explicit `-async_clamp_value` shall be an error if
+    /// it conflicts with the port's `UPF_async_clamp_value` attribute.
+    #[test]
+    fn upf_4_reports_async_clamp_value_conflicting_with_port_attribute() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 4.0
+set_port_attributes -ports {{u_b/q}} -async_clamp_value 0
+set_isolation ISO -domain PD_TOP -elements {{u_b/q}} -isolation_signal clk -clamp_value latch -async_set_reset {{rst high}} -async_clamp_value 1
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        assert!(
+            glue.report
+                .join("\n")
+                .contains("conflicts with the UPF_async_clamp_value attribute"),
+            "IEEE 1801-2024 §6.48: conflicting -async_clamp_value must be reported:\n{:?}",
+            glue.report
         );
     }
 

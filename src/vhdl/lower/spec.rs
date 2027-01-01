@@ -206,6 +206,27 @@ impl<'a> Lw<'a> {
         set
     }
 
+    /// Whether the result of `s` depends only on the lengths and elements
+    /// of its array operands, not on their bounds. So do the functions of
+    /// STD_LOGIC_1164 and NUMERIC_STD, but FIND_LEFTMOST and FIND_RIGHTMOST
+    /// (an index of the operand) and the arithmetic right shift (the operand
+    /// itself for a count of 0).
+    fn bounds_free(&self, s: SubId) -> bool {
+        let info = &self.d.subprograms[s];
+        let path = info.path.to_ascii_lowercase();
+        match path.rsplit_once('.') {
+            Some(("ieee.std_logic_1164", _)) => info.is_function,
+            Some(("ieee.numeric_std", name)) => {
+                info.is_function
+                    && !matches!(
+                        name.trim_matches('"'),
+                        "find_leftmost" | "find_rightmost" | "xsra" | "sra" | "shift_right"
+                    )
+            }
+            _ => false,
+        }
+    }
+
     /// A copy of `s` for the shapes of `args` (`None`: nothing to
     /// specialise on, or not possible).
     pub(super) fn try_specialise(&mut self, s: SubId, args: &[HExpr]) -> Option<usize> {
@@ -226,11 +247,18 @@ impl<'a> Lw<'a> {
             let pt = self.d.objects[*p].ty;
             let loc = a.loc.clone();
             if self.ndims(pt) == 1 && self.static_bounds(pt).is_none() {
-                if let Repr::Pk(..) = self.erepr(a)
-                    && let Some(b) = self.shape(a)
-                {
-                    env.bounds.insert(*p, b);
-                    useful = true;
+                if let Repr::Pk(_, n) = self.erepr(a) {
+                    let b = if !self.is_moving(a) {
+                        self.shape(a)
+                    } else if self.bounds_free(s) {
+                        Some((n - 1, Dir::Downto, 0))
+                    } else {
+                        None
+                    };
+                    if let Some(b) = b {
+                        env.bounds.insert(*p, b);
+                        useful = true;
+                    }
                 }
                 let _ = loc;
             } else if shaping.contains(p)
@@ -509,16 +537,8 @@ impl<'a> Lw<'a> {
                 ObjKind::Param(ObjClass::Variable, Mode::Out | Mode::InOut)
             );
             let ar = self.erepr(x);
-            if writes && (matches!(x.kind, HExprKind::Slice(..)) || *pr != ar) {
-                self.tmp += 1;
-                let t = format!("vh_sa{}", self.tmp);
-                self.temps.push((t.clone(), pr.sv()));
-                let v = self.ex_as(x, pr);
-                let _ = std::fmt::Write::write_fmt(&mut before, format_args!("{}{} = {};\n", pad, t, v));
-                let bsv = self.shape(x).map(|b| self.bounds_sv(b));
-                let back = self.coerce(t.clone(), pr, &ar, bsv, loc);
-                after.push_str(&self.assign_to(x, back, ind));
-                a.push(t);
+            if writes && (self.stored_after_call(x) || *pr != ar) {
+                a.push(self.var_actual(x, pr, &mut before, &mut after, ind, loc));
             } else {
                 let declared = self.repr(self.d.objects[*p].ty, &x.loc);
                 if *pr != declared {

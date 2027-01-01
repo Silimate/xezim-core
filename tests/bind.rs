@@ -443,7 +443,7 @@ fn same_named_nested_modules_in_two_parents_keep_their_own_trees() {
 
     let parsed = xezim_core::parse(src);
     let mut descs = parsed.source.descriptions;
-    build_design(&mut descs);
+    build_design(&mut descs, None);
     let of = |d: &str| tree_of(d).unwrap_or_else(|| panic!("no tree of {d}"));
     assert!(of("a.inner").decls.iter().any(|d| d.name == "x"));
     assert!(of("b.inner").decls.iter().any(|d| d.name == "y"));
@@ -1068,7 +1068,7 @@ fn a_disable_of_a_block_by_path_keeps_its_path() {
       initial begin disable b; disable g.c; disable u.t; end endmodule";
     let parsed = xezim_core::parse(src);
     let mut descs = parsed.source.descriptions;
-    build_design(&mut descs);
+    build_design(&mut descs, None);
     let Description::Module(m) = &descs[0] else {
         panic!("a module")
     };
@@ -1107,7 +1107,7 @@ fn the_binding_is_written_on_the_identifier_of_the_ast() {
     );
     let parsed = xezim_core::parse(&src);
     let mut descs = parsed.source.descriptions;
-    build_design(&mut descs);
+    build_design(&mut descs, None);
     let Description::Module(m) = &descs[0] else {
         panic!("a module")
     };
@@ -1151,7 +1151,7 @@ fn a_hidden_name_is_analysed_and_has_no_target() {
     let src = "module top; int x; initial begin int x; x = 1; end endmodule";
     let parsed = xezim_core::parse(src);
     let mut descs = parsed.source.descriptions;
-    build_design(&mut descs);
+    build_design(&mut descs, None);
     let Description::Module(m) = &descs[0] else {
         panic!("a module")
     };
@@ -1358,7 +1358,7 @@ fn a_subroutine_declaration_carries_the_id_its_references_bind_to() {
     );
     assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
     let mut descs = parsed.source.descriptions;
-    build_design(&mut descs);
+    build_design(&mut descs, None);
     let Description::Module(m) = &descs[0] else {
         panic!("a module")
     };
@@ -1863,7 +1863,7 @@ fn block_typedefs_properties_sequences_type_names_bases_and_clocks_are_stamped()
     let parsed = xezim_core::parse(src);
     assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
     let mut descs = parsed.source.descriptions;
-    build_design(&mut descs);
+    build_design(&mut descs, None);
     let Description::Module(m) = &descs[0] else {
         panic!("a module")
     };

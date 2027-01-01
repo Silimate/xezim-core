@@ -17,9 +17,12 @@ mod cst;
 mod foreign;
 pub mod libraries;
 mod lower;
+mod paths;
 pub mod sema;
 
+pub(crate) use foreign::lowered_name;
 pub use lower::real_image;
+pub(crate) use paths::Paths;
 
 use std::sync::Mutex;
 
@@ -246,6 +249,9 @@ pub fn cache_digest() -> Option<u64> {
     // Immediate composite driver writes use the shared delta request.
     "pending-slot-delta-v1".hash(&mut h);
     "disjoint-record-copy-events-v1".hash(&mut h);
+    // Grouped delta updates, shared array drivers and bounded loop arithmetic.
+    "sparse-delta-groups-v2".hash(&mut h);
+    "boundary-wake-v1".hash(&mut h);
     for f in &cfg.files {
         f.hash(&mut h);
         std::fs::read(&f.path).ok().hash(&mut h);

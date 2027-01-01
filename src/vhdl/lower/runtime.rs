@@ -289,6 +289,14 @@ pub const COMMON: &str = r#"
     end
     return dn ? l - i : i - l;
   endfunction
+  // A non-null slice left..right of an array l..r: the storage offset of
+  // its left element, both ends checked (§8.5).
+  function automatic longint vh_ixs(longint left, longint right, longint l, longint r, bit dn, string file, int line);
+    longint off;
+    off = vh_ix(left, l, r, dn, file, line);
+    void'(vh_ix(right, l, r, dn, file, line));
+    return off;
+  endfunction
 "#;
 
 /// The matching operators (§9.2.3) on STD_ULOGIC codes (`U X 0 1 Z W L H -`
@@ -494,7 +502,7 @@ pub const ARRAY_TEMPLATE: &str = r#"
     ELEM t[];
     longint n, off;
     n = dn ? left - right + 1 : right - left + 1;
-    if (n <= 0) return ARR_from(left, dn, t);
+    if (n <= 0) return ARR_mk(left, right, dn, t);
     if (dn != x.dn) vh_fatal($sformatf("slice direction mismatch at %s:%0d", file, line));
     off = vh_ix(left, x.l, x.r, x.dn, file, line);
     void'(vh_ix(right, x.l, x.r, x.dn, file, line));
@@ -515,11 +523,12 @@ pub const ARRAY_TEMPLATE: &str = r#"
     t = v.d;
     return ARR_from(tgt.l, tgt.dn, t);
   endfunction
-  // Write v into elements of x from offset `off` (slice assignment).
-  function automatic ARR ARR_put(ARR x, longint off, ARR v, string file, int line);
+  // x with v in the slice of n elements from offset off on: v has to have
+  // that length (§10.6.2.1).
+  function automatic ARR ARR_put(ARR x, longint off, ARR v, longint n, string file, int line);
     ELEM t[];
     t = x.d;
-    if (off < 0 || off + v.d.size() > t.size()) begin
+    if (off < 0 || v.d.size() != n || off + n > t.size()) begin
       vh_fatal($sformatf("bound check failure at %s:%0d", file, line));
       return x;
     end

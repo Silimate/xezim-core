@@ -331,6 +331,7 @@ pub fn elaborate_module_with_defs(
             }
         }
         elab.unit_member_slots = contested_unit_member_slots(defs, &elab);
+        sync_interface_class_inherited_typedefs(&mut elab);
     }
 
     crate::oom_trace::checkpoint("elaborate.global_definitions.ready", &[("functions", elab.functions.len())]);
@@ -353,6 +354,14 @@ pub fn elaborate_module_with_defs(
         // order instead of rebuilding them from a randomly seeded set.
         elab.wildcard_shadowed = compute_wildcard_shadowed(module.items(), module.params(), defs);
         elab.foreign_package_names = compute_foreign_package_names(module.items(), defs);
+        // §3.12.1: a local declaration can hide a compilation-unit literal.
+        for td in ordered_typedefs(defs) {
+            if let DataType::Enum(et) = &td.data_type {
+                for member in &et.members {
+                    elab.foreign_package_names.extend(enum_member_names(member, &elab.parameters));
+                }
+            }
+        }
     }
     // §26.3: an explicit import conflicts with a header declaration;
     // unlike a wildcard import, it cannot be displaced by that declaration.
@@ -930,6 +939,26 @@ pub fn elaborate_module_with_defs(
                         assignments,
                     } = &pd.kind
                     {
+                        // #2852: a dimension-less typedef alias (`typedef t_t
+                        // arr_t [1:0]; parameter arr_t TP`) resolves to the
+                        // ELEMENT width here, so this re-evaluation would
+                        // clobber the full-width value the hoist settled with
+                        // a one-element value. Re-attach the alias's range so
+                        // the value is sized like the inline spelling
+                        // (`t_t [1:0]`); the step declines before the typedef
+                        // tables exist and the raw declarator flows on.
+                        let stepped;
+                        let data_type = match typedef_step_with_dims(
+                            data_type,
+                            &elab.typedef_types,
+                            &elab.typedef_unpacked_dims,
+                        ) {
+                            Some(resolved) => {
+                                stepped = resolved;
+                                &stepped
+                            }
+                            None => data_type,
+                        };
                         let mut width = resolve_type_width(
                             data_type,
                             Some(&elab.parameters),
@@ -1735,6 +1764,7 @@ pub fn elaborate_module_with_defs(
         }
     }
     if has_local_class {
+        sync_interface_class_inherited_typedefs(&mut elab);
         for item in module.items() {
             if let ModuleItem::TypedefDeclaration(td) = item
                 && !td.forward
@@ -4061,7 +4091,15 @@ pub fn elaborate_module_with_defs(
                                     .map(|f| f.iter().map(|(_, o, w)| o + w).max().unwrap_or(0))
                                     .unwrap_or(0);
                                 if let Some(fdims) =
-                                    packed_typedef_array_dims(&dd.data_type, sw, &elab.parameters)
+                                    packed_struct_array_info(&dd.data_type, &elab.parameters, &elab.typedef_types)
+                                        .filter(|_| sw > 0 && !has_scoped_owner)
+                                        .map(|(mut dims, _)| {
+                                            // §6.18: dimensions on intermediate aliases
+                                            // remain outside the packed element.
+                                            dims.push((i64::from(sw) - 1, 0));
+                                            dims
+                                        })
+                                        .or_else(|| packed_typedef_array_dims(&dd.data_type, sw, &elab.parameters))
                                 {
                                     let total: i64 =
                                         fdims.iter().map(|(l, r)| (l - r).abs() + 1).product();
@@ -5040,6 +5078,7 @@ pub fn elaborate_module_with_defs(
                 // (and/or/xor/nand/nor/xnor/buf/not). The top items loop
                 // dropped these on the floor previously, which left every
                 // gate output stuck at its X default.
+                validate_tran_switch_terminals(&elab, gi)?;
                 gate_inst_to_assigns(gi, &mut elab);
             }
             ModuleItem::AlwaysConstruct(ac) => {
@@ -5223,6 +5262,9 @@ pub fn elaborate_module_with_defs(
                 let cls = std::sync::Arc::new(ec);
                 elab.classes.insert(cd.name.name.clone(), cls);
                 register_nested_classes(cd, &cd.name.name, &mut elab)?;
+                if cd.is_interface {
+                    sync_interface_class_inherited_typedefs(&mut elab);
+                }
             }
             ModuleItem::LetDeclaration(ld) => {
                 elab.lets.insert(ld.name.name.clone(), ld.as_ref().clone());
@@ -5237,7 +5279,7 @@ pub fn elaborate_module_with_defs(
                         let names: Vec<String> = sd.ports.iter().map(|p| p.name.clone()).collect();
                         elab.property_params.insert(sd.name.name.clone(), names);
                     }
-                    register_sva_port_defaults(&mut elab, &sd.name.name, &sd.port_defaults);
+                    register_sva_port_defaults(&mut elab, &sd.name.name, &sd.port_defaults, &sd.port_types);
                 } else {
                     elab.sequences.insert(sd.name.name.clone());
                 }
@@ -5250,7 +5292,7 @@ pub fn elaborate_module_with_defs(
                         let names: Vec<String> = pd.ports.iter().map(|p| p.name.clone()).collect();
                         elab.property_params.insert(pd.name.name.clone(), names);
                     }
-                    register_sva_port_defaults(&mut elab, &pd.name.name, &pd.port_defaults);
+                    register_sva_port_defaults(&mut elab, &pd.name.name, &pd.port_defaults, &pd.port_types);
                 } else {
                     elab.sequences.insert(pd.name.name.clone());
                 }
@@ -5271,7 +5313,8 @@ pub fn elaborate_module_with_defs(
                     collect_port_constraint_names(&cd.ports, &mut names);
                     names.extend(direct_item_constraint_names(&cd.items));
                     elab.constraint_scope_stack.push(names);
-                    let body = cd.items.clone();
+                    let mut body = cd.items.clone();
+                    checker_apply_clock_context(&mut body);
                     let r = elaborate_items(&body, &mut elab, all_defs);
                     elab.constraint_scope_stack.pop();
                     r?;

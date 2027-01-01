@@ -18,6 +18,7 @@ mod foreign;
 mod intrinsics;
 mod leaves;
 mod mixed;
+mod moving;
 mod nested;
 mod packed;
 mod reflect;
@@ -152,15 +153,23 @@ struct Lw<'a> {
     /// Frozen after driver discovery: whole scalar drivers whose every
     /// assignment is one implicit-zero, non-null inertial transaction.
     pending_drivers: BTreeSet<(usize, usize)>,
+    /// Whole zero-delay signals grouped by activity for the next delta.
+    delta_groups: BTreeMap<usize, usize>,
     /// The same zero-delay proof for per-leaf drivers: keep their pending
     /// masks, lists and words, but no future transaction queues.
     pending_slot_drivers: BTreeSet<(usize, usize)>,
+    /// Activity groups indexed by the owner of each pending leaf list.
+    slot_groups: BTreeMap<(usize, usize), usize>,
     /// Pending drivers whose independent record fields are copied only on activity.
     record_update_drivers: BTreeSet<(usize, usize)>,
     /// Part drivers with any target not proved to be one valid static scalar.
     non_singleton_slots: BTreeSet<(usize, usize)>,
     /// Frozen subset of pending slots: every write selects the same scalar.
     singleton_slot_drivers: BTreeMap<(usize, usize), leaves::PendingLeaf>,
+    /// Signals driven only by pending-only part drivers of disjoint leaves,
+    /// and the process that names their one pending list. Due values are
+    /// written to the signal itself, so no driver keeps a copy of it.
+    shared_slots: BTreeMap<usize, usize>,
     /// Port associations through conversions or partial formals.
     links: Vec<elab::Link>,
     /// Per process: its wait sites.
@@ -218,6 +227,15 @@ struct Lw<'a> {
     /// driven by field (`leaves::Step::PRec`), one leaf per element and
     /// field, so several processes may drive different elements.
     record_pack_split: BTreeSet<TypeId>,
+    /// Index, bound and access expressions of a name (by address) evaluated
+    /// before the statement that uses it (`freeze`).
+    frozen: HashMap<*const HExpr, String>,
+    /// Likewise the range of each slice type in that target's name, which
+    /// an aggregate assigned to the slice takes (§9.3.3.3).
+    frozen_ranges: HashMap<TypeId, (String, String, String)>,
+    /// Set for the next `ex`: give the name of the object itself, to store
+    /// into, never a copy or the result of a function.
+    place: bool,
     /// Procedures lowered per calling process and signal actuals.
     specs: Vec<elab::Spec>,
     spec_keys: HashMap<String, usize>,
@@ -226,6 +244,8 @@ struct Lw<'a> {
     /// Enclosing loops: (label id, exit flag, next flag) for exits of outer
     /// loops.
     loops: Vec<usize>,
+    /// Static integer iteration ranges in the enclosing sequential loops.
+    loop_ranges: Vec<(ObjId, String, i64, i64)>,
     loop_flags: BTreeSet<usize>,
     /// Statements to run before the statement being lowered (aggregate
     /// temporaries): (name, type, statement).
@@ -365,10 +385,13 @@ impl<'a> Lw<'a> {
             queued_drivers: BTreeSet::new(),
             signal_procs: BTreeSet::new(),
             pending_drivers: BTreeSet::new(),
+            delta_groups: BTreeMap::new(),
             pending_slot_drivers: BTreeSet::new(),
+            slot_groups: BTreeMap::new(),
             record_update_drivers: BTreeSet::new(),
             non_singleton_slots: BTreeSet::new(),
             singleton_slot_drivers: BTreeMap::new(),
+            shared_slots: BTreeMap::new(),
             links: Vec::new(),
             sites: Vec::new(),
             pkg_objs: BTreeSet::new(),
@@ -394,11 +417,15 @@ impl<'a> Lw<'a> {
             forced: BTreeSet::new(),
             record_pack_ok: BTreeSet::new(),
             record_pack_split: BTreeSet::new(),
+            frozen: HashMap::new(),
+            frozen_ranges: HashMap::new(),
+            place: false,
             specs: Vec::new(),
             spec_keys: HashMap::new(),
             spec_todo: Vec::new(),
             tmp: 0,
             loops: Vec::new(),
+            loop_ranges: Vec::new(),
             loop_flags: BTreeSet::new(),
             pre_stmts: Vec::new(),
             temps: Vec::new(),
@@ -461,6 +488,33 @@ pub(super) fn sv_string(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// A part of a message (`ex_text`): literal text or an SV string.
+enum Text {
+    Lit(String),
+    Sv(String),
+}
+
+/// Whether every parenthesis of SV text `s` closes in it.
+fn balanced(s: &str) -> bool {
+    let (mut depth, mut quoted, mut esc) = (0i32, false, false);
+    for c in s.chars() {
+        match c {
+            _ if esc => esc = false,
+            '\\' if quoted => esc = true,
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
 }
 
 impl<'a> Lw<'a> {
@@ -651,6 +705,11 @@ impl<'a> Lw<'a> {
     /// subtype as SV expressions: static, or computed where the subtype is
     /// elaborated (§14.4.2.1).
     fn dim_bounds(&mut self, t: TypeId, k: usize) -> Option<(String, String, String)> {
+        if k == 0
+            && let Some(r) = self.frozen_ranges.get(&t)
+        {
+            return Some(r.clone());
+        }
         let cons = self.d.array_constraint(t)?;
         let hr = cons.get(k)?.clone()?;
         if let Some(sr) = &hr.static_val {
@@ -1051,6 +1110,12 @@ impl<'a> Lw<'a> {
     // ---- expressions -----------------------------------------------------------------
 
     fn ex(&mut self, h: &HExpr) -> String {
+        let place = std::mem::take(&mut self.place);
+        if !self.frozen.is_empty()
+            && let Some(t) = self.frozen.get(&std::ptr::from_ref(h))
+        {
+            return t.clone();
+        }
         match &h.kind {
             HExprKind::Lit(v) => {
                 if let (Value::Array(av), Repr::Pk(w, _)) = (v, self.erepr(h)) {
@@ -1097,6 +1162,7 @@ impl<'a> Lw<'a> {
             HExprKind::Convert(x) => self.convert(x, h.ty, &h.loc),
             HExprKind::Call(s, args) => self.call(*s, args, h),
             HExprKind::Index(b, idx) => {
+                self.place = place;
                 if idx.len() == 1
                     && let Some(s) = self.packed_field_elem_expr(b, &idx[0])
                 {
@@ -1105,15 +1171,22 @@ impl<'a> Lw<'a> {
                 // An element of a slice of a packed value: one select of
                 // the slice's base (a select of a select is not SV).
                 let (b, extra) = self.pk_slice_base(b);
-                let mut cur = self.ex(b);
-                let mut cr = self.erepr(b);
+                let moving = self.is_moving(b);
+                self.place = place && !moving;
+                let mut cur = if moving { self.ex_fat(b) } else { self.ex(b) };
+                let mut cr = if moving {
+                    self.fat_repr(b.ty, &b.loc)
+                } else {
+                    self.erepr(b)
+                };
                 let shape0 = match &extra {
                     Some((_, sb)) => Some(*sb),
+                    None if moving => None,
                     None => self.shape(b),
                 };
                 let (f, l, _) = self.file_line(&h.loc);
                 // A call result is evaluated once, through `_at`.
-                let mut call = !Self::selectable(&cur);
+                let mut call = !place && !Self::selectable(&cur);
                 for (k, ix) in idx.iter().enumerate() {
                     let i = self.ex(ix);
                     match cr.clone() {
@@ -1122,7 +1195,10 @@ impl<'a> Lw<'a> {
                                 .unwrap_or((n - 1, Dir::Downto, 0));
                             let off = self.pk_off(&i, bnd, &h.loc);
                             let off = Self::add_off(extra.as_ref().map(|e| e.0).unwrap_or(0), &off);
-                            let base = self.as_selectable(cur, &Repr::Pk(w, n));
+                            let base = match place {
+                                true => cur,
+                                false => self.as_selectable(cur, &Repr::Pk(w, n)),
+                            };
                             cur = Self::pk_sel(&base, w, n, &off);
                             cr = Repr::U8;
                         }
@@ -1142,7 +1218,7 @@ impl<'a> Lw<'a> {
                             // far: inline, that prefix would be written out
                             // for the element and for each bound, four times
                             // per dimension. It is evaluated once instead.
-                            if k > 0 && sb.is_none() {
+                            if k > 0 && sb.is_none() && !place {
                                 call = true;
                             }
                             cur = if call {
@@ -1167,12 +1243,19 @@ impl<'a> Lw<'a> {
                 cur
             }
             HExprKind::Slice(b, r) => {
-                let base = self.ex(b);
                 let br = self.erepr(b);
                 let (f, l, _) = self.file_line(&h.loc);
-                if let Repr::Pk(w, n) = br {
+                if let Repr::Pk(w, n) = br
+                    && !self.is_moving(b)
+                {
                     let bb = self.shape(b).unwrap_or((n - 1, Dir::Downto, 0));
+                    if let Some((w, len)) = self.moving_slice(h)
+                        && let Some(v) = self.moving_ex(h, w, len)
+                    {
+                        return v;
+                    }
                     if let Some(sb) = self.range_bounds(r) {
+                        let base = self.ex(b);
                         let len = bounds_len(sb);
                         if len == 0 {
                             // A null slice: an empty struct.
@@ -1198,29 +1281,14 @@ impl<'a> Lw<'a> {
                         return format!("{}({}, {})", fail, sv_string(&f), l);
                     }
                 }
-                // Bounds known at run time: a slice of the struct.
-                let fat = self.fat_repr(b.ty, &h.loc);
-                let Repr::Arr(name, _) = fat.clone() else {
-                    return "0".into();
-                };
-                let bsv = self.shape(b).map(|x| self.bounds_sv(x));
-                let base = self.coerce(base, &br, &fat, bsv, &h.loc);
-                let (left, right, dn) = self.range_parts(r);
-                format!(
-                    "{}_slice({}, {}, {}, {}, {}, {})",
-                    name,
-                    base,
-                    left,
-                    right,
-                    dn,
-                    sv_string(&f),
-                    l
-                )
+                self.slice_fat(b, r, h)
             }
             HExprKind::Field(b, i) => {
+                self.place = place;
                 if let Some(s) = self.packed_field_expr(b, *i) {
                     return s;
                 }
+                self.place = place;
                 format!("{}.f{}", self.ex(b), i)
             }
             HExprKind::ArrayAgg(items) => self.array_agg(items, h),
@@ -1277,6 +1345,49 @@ impl<'a> Lw<'a> {
                 format!("vh_new_{}({})", key, x)
             }
         }
+    }
+
+    /// Slice `h` = `b(r)` with bounds known at run time: a slice of the
+    /// struct.
+    fn slice_fat(&mut self, b: &HExpr, r: &HRange, h: &HExpr) -> String {
+        let fat = self.fat_repr(b.ty, &h.loc);
+        let Repr::Arr(name, _) = fat.clone() else {
+            return "0".into();
+        };
+        let (f, l, _) = self.file_line(&h.loc);
+        let base = if self.is_moving(b) {
+            self.ex_fat(b)
+        } else {
+            let base = self.ex(b);
+            let br = self.erepr(b);
+            if let Repr::Pk(w, n) = br
+                && let Some(bb) = self.shape(b)
+                && let TypeKind::Array { elem, .. } = &self.d.types[self.base(b.ty)].kind
+                && self.pack_elem(*elem).is_some()
+            {
+                // Only the elements of the slice leave the vector.
+                let func = self.pk_slice_fn(&name, w, n);
+                let (bl, _, bdn) = self.bounds_sv(bb);
+                let (left, right, dn) = self.range_parts(r);
+                return format!(
+                    "{func}({base}, {bl}, {bdn}, {left}, {right}, {dn}, {}, {l})",
+                    sv_string(&f)
+                );
+            }
+            let bsv = self.shape(b).map(|x| self.bounds_sv(x));
+            self.coerce(base, &br, &fat, bsv, &h.loc)
+        };
+        let (left, right, dn) = self.range_parts(r);
+        format!(
+            "{}_slice({}, {}, {}, {}, {}, {})",
+            name,
+            base,
+            left,
+            right,
+            dn,
+            sv_string(&f),
+            l
+        )
     }
 
     fn range_parts(&mut self, r: &HRange) -> (String, String, String) {
@@ -1843,7 +1954,7 @@ impl<'a> Lw<'a> {
             "&" => {
                 let arrs = (is_arr(self, pt[0]), is_arr(self, pt[1]));
                 if let Repr::Pk(w, n) = self.erepr(h) {
-                    let len = |lw: &mut Self, x: &HExpr| lw.shape(x).map(bounds_len).unwrap_or(0);
+                    let len = |lw: &mut Self, x: &HExpr| lw.arr_len(x).unwrap_or(0);
                     return match arrs {
                         (true, true) => {
                             let (na, nb) = (len(self, &args[0]), len(self, &args[1]));
@@ -1886,22 +1997,15 @@ impl<'a> Lw<'a> {
                         }
                     };
                 }
-                let n = self.arr_name(ty, &loc);
-                let (il, idn) = self.index_left_dir(ty);
-                let il = self.scalar_lit(&Value::Int(il), &Repr::I64);
-                let x = if arrs.0 { self.ex_fat(&args[0]) } else { self.ex(&args[0]) };
-                let y = if arrs.1 { self.ex_fat(&args[1]) } else { self.ex(&args[1]) };
-                match arrs {
-                    (true, true) => format!("{}_cat({}, {})", n, x, y),
-                    (true, false) => format!("{}_cat_ae({}, {}, {}, {})", n, x, y, il, idn as u8),
-                    (false, true) => format!("{}_cat_ea({}, {}, {}, {})", n, x, y, il, idn as u8),
-                    (false, false) => format!("{}_cat_ee({}, {}, {}, {})", n, x, y, il, idn as u8),
-                }
+                self.cat_fat(args, h)
             }
             _ => {
                 let (x, y) = (self.ex(&args[0]), self.ex(&args[1]));
                 let (x, y) = (&x, &y);
                 match op {
+                    "+" | "-" | "*" if !real && self.integer_interval(h).is_some() => {
+                        format!("(longint'({x}) {op} longint'({y}))")
+                    }
                     "+" | "-" if real => format!("(({}) {} ({}))", x, op, y),
                     "+" | "-" => self.arith(
                         format!("(longint'({}) {} longint'({}))", x, op, y),
@@ -1933,6 +2037,37 @@ impl<'a> Lw<'a> {
                     }
                 }
             }
+        }
+    }
+
+    /// `a & b` (§9.2.5) as a struct.
+    fn cat_fat(&mut self, args: &[HExpr], h: &HExpr) -> String {
+        let n = self.arr_name(h.ty, &h.loc);
+        let (il, idn) = self.index_left_dir(h.ty);
+        let il = self.scalar_lit(&Value::Int(il), &Repr::I64);
+        let HExprKind::Call(s, _) = &h.kind else {
+            unreachable!("not a concatenation");
+        };
+        let params = self.d.subprograms[*s].params.clone();
+        let arr: Vec<bool> = params
+            .iter()
+            .map(|p| self.ndims(self.d.objects[*p].ty) >= 1)
+            .collect();
+        let x = if arr[0] {
+            self.ex_fat(&args[0])
+        } else {
+            self.ex(&args[0])
+        };
+        let y = if arr[1] {
+            self.ex_fat(&args[1])
+        } else {
+            self.ex(&args[1])
+        };
+        match (arr[0], arr[1]) {
+            (true, true) => format!("{}_cat({}, {})", n, x, y),
+            (true, false) => format!("{}_cat_ae({}, {}, {}, {})", n, x, y, il, idn as u8),
+            (false, true) => format!("{}_cat_ea({}, {}, {}, {})", n, x, y, il, idn as u8),
+            (false, false) => format!("{}_cat_ee({}, {}, {}, {})", n, x, y, il, idn as u8),
         }
     }
 
@@ -2005,6 +2140,41 @@ impl<'a> Lw<'a> {
             _ => ">=",
         };
         format!("(({}) {} ({}))", x, cmp, y)
+    }
+
+    /// Bound built-in integer expressions in a wider type. Stop at an
+    /// unknown operand or at any intermediate overflow: the normal lowering
+    /// must still diagnose it even if a later operation cancels it.
+    fn integer_interval(&self, expr: &HExpr) -> Option<(i64, i64)> {
+        match &expr.kind {
+            HExprKind::Lit(Value::Int(v)) => Some((*v, *v)),
+            HExprKind::Obj(o) => self.loop_ranges.iter().rev()
+                .find(|(id, _, _, _)| id == o).map(|(_, _, l, h)| (*l, *h)),
+            HExprKind::Call(id, args) => {
+                let Some(Builtin::Op(op)) = &self.d.subprograms[*id].builtin else { return None };
+                let [x, y] = args.as_slice() else { return None };
+                let base = self.base(expr.ty);
+                if !matches!(self.d.types[base].kind, TypeKind::Integer)
+                    || !matches!(op.as_str(), "+" | "-" | "*")
+                {
+                    return None;
+                }
+                let (a, b) = self.integer_interval(x)?;
+                let (c, d) = self.integer_interval(y)?;
+                let (lo, hi) = match op.as_str() {
+                    "+" => (a.checked_add(c)?, b.checked_add(d)?),
+                    "-" => (a.checked_sub(d)?, b.checked_sub(c)?),
+                    _ => {
+                        let ends = [a.checked_mul(c)?, a.checked_mul(d)?, b.checked_mul(c)?, b.checked_mul(d)?];
+                        (*ends.iter().min()?, *ends.iter().max()?)
+                    }
+                };
+                let r = self.d.scalar_range(base)?;
+                let (l, h) = (r.left.as_i64()?, r.right.as_i64()?);
+                (lo >= l.min(h) && hi <= l.max(h)).then_some((lo, hi))
+            }
+            _ => None,
+        }
     }
 
     /// Integer arithmetic checked against the result type's base range
@@ -3191,6 +3361,7 @@ impl<'a> Lw<'a> {
     /// bounds), so an element of the slice selects the base once.
     fn pk_slice_base<'h>(&mut self, b: &'h HExpr) -> (&'h HExpr, Option<(i64, Bounds)>) {
         if let HExprKind::Slice(bb, r) = &b.kind
+            && !self.frozen.contains_key(&std::ptr::from_ref(b))
             && matches!(self.erepr(bb), Repr::Pk(..))
             && let Some(sb) = self.range_bounds(r)
             && let Some(bbnd) = self.shape(bb)
@@ -3235,10 +3406,130 @@ impl<'a> Lw<'a> {
         }
     }
 
+    /// The slice that `target` is a part of, when it is stored through it:
+    /// SV has no select of a select, so `ex` gives a copy of the slice.
+    fn slice_of_target<'h>(&mut self, target: &'h HExpr) -> Option<&'h HExpr> {
+        let mut cur = match &target.kind {
+            HExprKind::Index(b, _) => self.pk_slice_base(b).0,
+            HExprKind::Slice(b, _) | HExprKind::Field(b, _) => b,
+            _ => return None,
+        };
+        loop {
+            match &cur.kind {
+                HExprKind::Slice(..) => {
+                    return (!self.frozen.contains_key(&std::ptr::from_ref(cur))).then_some(cur);
+                }
+                HExprKind::Index(b, _) | HExprKind::Field(b, _) | HExprKind::Qualified(b) => {
+                    cur = b
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Store `value` in `target`, a part of slice `s` (§8.5): in a copy of
+    /// the slice, which is then stored. The copy is read here and not
+    /// before the statement, because after a call the actual has changed.
+    fn store_in_slice(&mut self, s: &HExpr, target: &HExpr, value: String, ind: usize) -> String {
+        let pad = " ".repeat(ind);
+        let mut out = String::new();
+        // A call in the value may change the slice: it comes first.
+        let value = if value.contains('(') {
+            let ty = self.erepr(target).sv();
+            let t = self.slice_temp(ty);
+            let _ = writeln!(out, "{pad}{t} = {value};");
+            t
+        } else {
+            value
+        };
+        let mark = self.pre_stmts.len();
+        let read = self.ex(s);
+        for (name, ty, st) in self.pre_stmts.split_off(mark) {
+            self.temps.push((name, ty));
+            for line in st.lines() {
+                let _ = writeln!(out, "{pad}{line}");
+            }
+        }
+        let ty = self.erepr(s).sv();
+        let copy = self.slice_temp(ty);
+        let _ = writeln!(out, "{pad}{copy} = {read};");
+        let key = std::ptr::from_ref(s);
+        self.frozen.insert(key, copy.clone());
+        out.push_str(&self.assign_to(target, value, ind));
+        self.frozen.remove(&key);
+        out.push_str(&self.assign_to(s, copy, ind));
+        out
+    }
+
+    fn slice_temp(&mut self, ty: String) -> String {
+        self.tmp += 1;
+        let t = format!("vh_sp{}", self.tmp);
+        self.temps.push((t.clone(), ty));
+        t
+    }
+
+    /// The name `h` as a place to store into. A store into the temporary or
+    /// the call that `ex` gives for a value would be lost: an error.
+    fn place(&mut self, h: &HExpr) -> String {
+        self.place = true;
+        let t = self.ex(h);
+        self.place = false;
+        let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let root = t.split(|c| !name(c)).next().unwrap_or("");
+        let temp = root
+            .strip_prefix("vh_e")
+            .is_some_and(|n| n.parse::<u64>().is_ok());
+        if temp || t[root.len()..].starts_with('(') {
+            self.err(
+                &h.loc,
+                "assigning to this part of a variable is not supported yet",
+            );
+        }
+        t
+    }
+
+    /// Whether `out` actual `x` goes through a temporary that is stored after
+    /// the call: a slice or a part of one, an element of a vector that is
+    /// itself a part, and an element of an array that `ex` reads through a
+    /// function (behind an access value, or past the first dimension).
+    pub(super) fn stored_after_call(&mut self, x: &HExpr) -> bool {
+        let (mut cur, mut indexed) = (x, false);
+        loop {
+            match &cur.kind {
+                HExprKind::Slice(..) => return true,
+                HExprKind::Index(_, idx) if idx.len() > 1 => return true,
+                HExprKind::Index(b, _)
+                    if !matches!(b.kind, HExprKind::Obj(_))
+                        && matches!(self.erepr(b), Repr::Pk(..)) =>
+                {
+                    return true;
+                }
+                HExprKind::Deref(_) => return indexed,
+                HExprKind::Index(b, _) => (cur, indexed) = (b, true),
+                HExprKind::Field(b, _) | HExprKind::Qualified(b) => cur = b,
+                HExprKind::Convert(b) => return self.stored_after_call(b),
+                _ => return false,
+            }
+        }
+    }
+
     /// An lvalue: the target of a variable assignment.
     fn assign_to(&mut self, target: &HExpr, value: String, ind: usize) -> String {
+        if let Some(s) = self.slice_of_target(target) {
+            return self.store_in_slice(s, target, value, ind);
+        }
         let pad = " ".repeat(ind);
         let loc = target.loc.clone();
+        if let HExprKind::Convert(b) = &target.kind
+            && matches!(self.d.types[self.base(b.ty)].kind, TypeKind::Array { .. })
+        {
+            // The actual `t(b)` of an `out` or `inout` parameter: `b` takes
+            // the value, converted to its type (§4.2.2.2, §9.3.6).
+            let (from, to) = (self.erepr(target), self.erepr(b));
+            let bounds = self.bounds_of(b);
+            let value = self.coerce(value, &from, &to, bounds, &loc);
+            return self.assign_to(b, value, ind);
+        }
         let (f, l, _) = self.file_line(&loc);
         if let Some(sel) = self.packed_record_lvalue(target) {
             return format!("{}{} = {};\n", pad, sel, value);
@@ -3246,12 +3537,24 @@ impl<'a> Lw<'a> {
         match &target.kind {
             HExprKind::Index(b, idx) => {
                 let (b, extra) = self.pk_slice_base(b);
-                let mut cur = self.ex(b);
+                let mut cur = self.place(b);
                 let mut cr = self.erepr(b);
                 let shape0 = match &extra {
                     Some((_, sb)) => Some(*sb),
                     None => self.shape(b),
                 };
+                if let Repr::Pk(w, n) = cr
+                    && let [ix] = idx.as_slice()
+                    && self.is_moving(b)
+                    && let Some((bl, br, bdn)) = self.bounds_of(b)
+                {
+                    let i = self.ex(ix);
+                    let set = self.pk_set_fn(w, n);
+                    return format!(
+                        "{pad}{cur} = {set}({cur}, vh_ix({i}, {bl}, {br}, {bdn}, {f}, {l}), {value});\n",
+                        f = sv_string(&f),
+                    );
+                }
                 for (k, ix) in idx.iter().enumerate() {
                     let i = self.ex(ix);
                     match cr.clone() {
@@ -3287,11 +3590,14 @@ impl<'a> Lw<'a> {
                 format!("{}{} = {};\n", pad, cur, value)
             }
             HExprKind::Slice(b, r) => {
-                let base = self.ex(b);
+                let base = self.place(b);
                 let br = self.erepr(b);
                 if let Repr::Pk(w, n) = br {
+                    let moving = self.is_moving(b);
                     let bb = self.shape(b).unwrap_or((n - 1, Dir::Downto, 0));
-                    if let Some(sb) = self.range_bounds(r) {
+                    if let Some(sb) = self.range_bounds(r)
+                        && !moving
+                    {
                         let len = bounds_len(sb);
                         if len == 0 {
                             return String::new();
@@ -3318,17 +3624,27 @@ impl<'a> Lw<'a> {
                             l
                         );
                     }
+                    let bsv = match moving {
+                        true => self.bounds_of(b).unwrap_or_else(|| self.bounds_sv(bb)),
+                        false => self.bounds_sv(bb),
+                    };
+                    if let Some((w, len)) = self.moving_slice(target)
+                        && let Some(off) = self.moving_offset(target)
+                    {
+                        // A constant length at a run-time offset (§8.5).
+                        let put = self.pk_put_fn(w, n, len);
+                        return format!("{pad}{base} = {put}({base}, {off}, {value});\n");
+                    }
                     // A slice with run-time bounds of a packed variable:
                     // through the struct (the value is a struct too).
                     let fat = self.fat_repr(b.ty, &loc);
                     let Repr::Arr(name, _) = fat.clone() else {
                         return String::new();
                     };
-                    let bsv = self.bounds_sv(bb);
                     let bf = self.coerce(base.clone(), &br, &fat, Some(bsv.clone()), &loc);
-                    let (left, _, _) = self.range_parts(r);
+                    let (left, right, dn) = self.range_parts(r);
                     let put = format!(
-                        "{name}_put({bf}, vh_ix({left}, {bl}, {brr}, {bdn}, {f}, {l}), {value}, {f}, {l})",
+                        "{name}_put({bf}, vh_ix({left}, {bl}, {brr}, {bdn}, {f}, {l}), {value}, vh_len({left}, {right}, {dn}), {f}, {l})",
                         name = name,
                         bf = bf,
                         left = left,
@@ -3343,9 +3659,9 @@ impl<'a> Lw<'a> {
                     return format!("{}{} = {};\n", pad, base, back);
                 }
                 let name = self.arr_name(b.ty, &loc);
-                let (left, _right, _dn) = self.range_parts(r);
+                let (left, right, dn) = self.range_parts(r);
                 format!(
-                    "{pad}{base} = {name}_put({base}, vh_ix({left}, {base}.l, {base}.r, {base}.dn, {f}, {l}), {value}, {f}, {l});\n",
+                    "{pad}{base} = {name}_put({base}, vh_ix({left}, {base}.l, {base}.r, {base}.dn, {f}, {l}), {value}, vh_len({left}, {right}, {dn}), {f}, {l});\n",
                     pad = pad,
                     base = base,
                     name = name,
@@ -3356,10 +3672,75 @@ impl<'a> Lw<'a> {
                 )
             }
             _ => {
-                let t = self.ex(target);
+                let t = self.place(target);
                 format!("{}{} = {};\n", pad, t, value)
             }
         }
+    }
+
+    /// STRING `h` as an SV string. The parts of a concatenation are joined
+    /// as strings: as an array, each would be copied element by element.
+    fn ex_text(&mut self, h: &HExpr) -> String {
+        let mut parts = Vec::new();
+        self.text_parts(h, &mut parts);
+        let sv: Vec<String> = parts
+            .into_iter()
+            .map(|p| match p {
+                Text::Lit(s) => sv_string(&s),
+                Text::Sv(s) => s,
+            })
+            .collect();
+        match sv.as_slice() {
+            [] => "\"\"".into(),
+            [one] => one.clone(),
+            _ => format!("{{{}}}", sv.join(", ")),
+        }
+    }
+
+    fn text_parts(&mut self, h: &HExpr, out: &mut Vec<Text>) {
+        let is_char = self.base(h.ty) == self.d.std.character;
+        match &h.kind {
+            HExprKind::Qualified(x) => return self.text_parts(x, out),
+            HExprKind::Lit(v) => {
+                let elems = match v {
+                    Value::Array(av) => av.elems.as_slice(),
+                    v => std::slice::from_ref(v),
+                };
+                // Printable ASCII; other characters go by code, below.
+                let text: Option<String> = elems
+                    .iter()
+                    .map(|e| match e {
+                        Value::Enum(c @ 32..=126) => char::from_u32(*c),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(text) = text {
+                    if let Some(Text::Lit(last)) = out.last_mut() {
+                        last.push_str(&text);
+                    } else if !text.is_empty() {
+                        out.push(Text::Lit(text));
+                    }
+                    return;
+                }
+            }
+            HExprKind::Call(s, args) if matches!(&self.d.subprograms[*s].builtin, Some(Builtin::Op(op)) if op == "&") =>
+            {
+                for a in args {
+                    self.text_parts(a, out);
+                }
+                return;
+            }
+            _ => {}
+        }
+        let v = self.ex(h);
+        out.push(Text::Sv(if is_char {
+            format!("vh_sc({})", v)
+        } else {
+            match v.strip_prefix("vh_str(").and_then(|x| x.strip_suffix(')')) {
+                Some(s) if balanced(s) => s.to_string(),
+                _ => format!("vh_sv({})", v),
+            }
+        }));
     }
 
     /// The value to store in an object of type `t` (array: length check
@@ -3465,8 +3846,15 @@ impl<'a> Lw<'a> {
                 if self.struct_root(target) {
                     self.proc_slow = true;
                 }
-                let v = self.store_value(target, value);
-                self.assign_to(target, v, ind)
+                self.freeze_calls(target);
+                let v = match self.moving_slice(target) {
+                    Some((w, n)) => self.moving_value(value, w, n),
+                    None => self.store_value(target, value),
+                };
+                let out = self.assign_to(target, v, ind);
+                self.frozen.clear();
+                self.frozen_ranges.clear();
+                out
             }
             HStmtKind::Force { target, value } => self.force(target, value.as_ref(), ind),
             HStmtKind::Assert {
@@ -3488,7 +3876,7 @@ impl<'a> Lw<'a> {
                     }
                 };
                 let msg = match report {
-                    Some(m) => format!("vh_sv({})", self.ex(m)),
+                    Some(m) => self.ex_text(m),
                     None => "\"Assertion violation.\"".into(),
                 };
                 let call = format!(
@@ -3609,7 +3997,13 @@ impl<'a> Lw<'a> {
                 target,
                 delay,
                 waves,
-            } => self.signal_assign(target, delay.as_ref(), waves, ind),
+            } => {
+                self.freeze_calls(target);
+                let out = self.signal_assign(target, delay.as_ref(), waves, ind);
+                self.frozen.clear();
+                self.frozen_ranges.clear();
+                out
+            }
             HStmtKind::Call(sub, args) => self.proc_call(*sub, args, ind, &s.loc),
         }
     }
@@ -3704,8 +4098,17 @@ impl<'a> Lw<'a> {
         _loc: &Loc,
     ) -> String {
         let pad = " ".repeat(ind);
+        let outer_ranges = self.loop_ranges.len();
+        if let HLoop::For(o, r) = scheme
+            && let Some(range) = &r.static_val
+            && let (Value::Int(l), Value::Int(r)) = (&range.left, &range.right)
+        {
+            let name = self.obj_name(*o);
+            self.loop_ranges.push((*o, name, *l.min(r), *l.max(r)));
+        }
         self.loops.push(label);
         let inner = self.stmts(body, ind + 2);
+        self.loop_ranges.truncate(outer_ranges);
         self.loops.pop();
         let mut out = String::new();
         // Flags of exit/next statements of this loop from inner loops.
@@ -3739,26 +4142,40 @@ impl<'a> Lw<'a> {
             HLoop::For(o, r) => {
                 let (a, b, dn) = self.range_parts(r);
                 let v = self.obj_name(*o);
-                // The parameter is a temporary of the scope, not declared by
-                // the loop: a loop declaring its variable is interpreted.
-                for (n, t) in [
-                    (v.clone(), "longint"),
-                    (format!("{}_dn", v), "bit"),
-                    (format!("{}_end", v), "longint"),
-                ] {
-                    if !self.temps.iter().any(|(m, _)| *m == n) {
-                        self.temps.push((n, t.into()));
+                // Literal bounds have no evaluation side effects. Keep the
+                // general form when either bound is determined at run time.
+                if let Some(range) = &r.static_val {
+                    if !self.temps.iter().any(|(m, _)| m == &v) {
+                        self.temps.push((v.clone(), "longint".into()));
                     }
+                    let (cmp, step) = if range.dir == Dir::Downto {
+                        (">=", "-")
+                    } else {
+                        ("<=", "+")
+                    };
+                    let _ = writeln!(out, "{pad}for ({v} = {a}; {v} {cmp} {b}; {v} = {v} {step} 1) begin");
+                } else {
+                    // The parameter is a temporary of the scope, not declared by
+                    // the loop: a loop declaring its variable is interpreted.
+                    for (n, t) in [
+                        (v.clone(), "longint"),
+                        (format!("{}_dn", v), "bit"),
+                        (format!("{}_end", v), "longint"),
+                    ] {
+                        if !self.temps.iter().any(|(m, _)| *m == n) {
+                            self.temps.push((n, t.into()));
+                        }
+                    }
+                    let _ = writeln!(out, "{}{}_dn = {};", pad, v, dn);
+                    let _ = writeln!(out, "{}{}_end = {};", pad, v, b);
+                    let _ = writeln!(
+                        out,
+                        "{pad}for ({v} = {a}; {v}_dn ? {v} >= {v}_end : {v} <= {v}_end; {v} = {v}_dn ? {v} - 1 : {v} + 1) begin",
+                        pad = pad,
+                        v = v,
+                        a = a
+                    );
                 }
-                let _ = writeln!(out, "{}{}_dn = {};", pad, v, dn);
-                let _ = writeln!(out, "{}{}_end = {};", pad, v, b);
-                let _ = writeln!(
-                    out,
-                    "{pad}for ({v} = {a}; {v}_dn ? {v} >= {v}_end : {v} <= {v}_end; {v} = {v}_dn ? {v} - 1 : {v} + 1) begin",
-                    pad = pad,
-                    v = v,
-                    a = a
-                );
             }
         }
         if flagged {
@@ -3848,12 +4265,8 @@ impl<'a> Lw<'a> {
             Some(Builtin::Deallocate) => {
                 let key = self.heap(args[0].ty, loc);
                 let p = self.ex(&args[0]);
-                format!(
-                    "{pad}begin if ({p} != 0) vh_heap_{k}.delete({p}); {p} = 0; end\n",
-                    pad = pad,
-                    p = p,
-                    k = key
-                )
+                let null = self.assign_to(&args[0], "0".into(), ind);
+                format!("{pad}if ({p} != 0) vh_heap_{key}.delete({p});\n{null}")
             }
             Some(_) => {
                 self.err(
@@ -3889,19 +4302,12 @@ impl<'a> Lw<'a> {
                     );
                     let pr = self.repr(self.d.objects[*p].ty, loc);
                     let ar = self.erepr(x);
-                    if writes && (matches!(x.kind, HExprKind::Slice(..)) || pr != ar) {
-                        // A slice actual of an out/inout parameter, or one of
-                        // another representation: through a temporary stored
+                    if writes && (self.stored_after_call(x) || pr != ar) {
+                        // An actual of an out/inout parameter that is no
+                        // variable of its own in SV, or is one of another
+                        // representation: through a temporary stored
                         // back into the actual after the call (§4.2.2.2).
-                        self.tmp += 1;
-                        let t = format!("vh_sa{}", self.tmp);
-                        self.temps.push((t.clone(), pr.sv()));
-                        let v = self.ex_as(x, &pr);
-                        let _ = writeln!(before, "{}{} = {};", pad, t, v);
-                        let bsv = self.shape(x).map(|b| self.bounds_sv(b));
-                        let back = self.coerce(t.clone(), &pr, &ar, bsv, loc);
-                        after.push_str(&self.assign_to(x, back, ind));
-                        a.push(t);
+                        a.push(self.var_actual(x, &pr, &mut before, &mut after, ind, loc));
                     } else {
                         a.extend(self.arg_values(*p, x));
                     }
@@ -3915,6 +4321,106 @@ impl<'a> Lw<'a> {
                     a.join(", "),
                     after
                 )
+            }
+        }
+    }
+
+    /// Variable actual `x` of an `out` or `inout` parameter of
+    /// representation `pr` through a temporary: its name, set in `before`
+    /// the call and stored back in `after` it. The object is the one `x`
+    /// names before the call (§9.3.4, `p(a(i), i)`): its indexes and
+    /// access values are evaluated there, once.
+    fn var_actual(
+        &mut self,
+        x: &HExpr,
+        pr: &Repr,
+        before: &mut String,
+        after: &mut String,
+        ind: usize,
+        loc: &Loc,
+    ) -> String {
+        let pad = " ".repeat(ind);
+        self.freeze(x, true);
+        self.tmp += 1;
+        let t = format!("vh_sa{}", self.tmp);
+        self.temps.push((t.clone(), pr.sv()));
+        let v = self.ex_as(x, pr);
+        let _ = writeln!(before, "{}{} = {};", pad, t, v);
+        let ar = self.erepr(x);
+        let bsv = self.bounds_of(x);
+        let back = self.coerce(t.clone(), pr, &ar, bsv, loc);
+        after.push_str(&self.assign_to(x, back, ind));
+        self.frozen.clear();
+        self.frozen_ranges.clear();
+        t
+    }
+
+    /// `freeze` for an assignment's target, when evaluating one of its
+    /// indexes or bounds calls a function, which can report: the store may
+    /// name an index once per element that it writes, and one bound only.
+    /// An element of a whole object is stored by its one index.
+    fn freeze_calls(&mut self, target: &HExpr) {
+        if let HExprKind::Index(b, idx) = &target.kind
+            && matches!((&b.kind, idx.len()), (HExprKind::Obj(_), 1))
+            && self.d.is_scalar(target.ty)
+        {
+            return;
+        }
+        self.freeze(target, false);
+    }
+
+    /// Evaluate the indexes, slice bounds and access values of name `x` (with
+    /// `all` unset, those that call a function) into temporaries, which `ex`
+    /// gives until `frozen` is cleared.
+    fn freeze(&mut self, x: &HExpr, all: bool) {
+        let mut parts: Vec<&HExpr> = Vec::new();
+        let mut slices: Vec<(TypeId, &HRange)> = Vec::new();
+        let mut cur = x;
+        loop {
+            match &cur.kind {
+                HExprKind::Index(b, idx) => {
+                    parts.extend(idx);
+                    cur = b;
+                }
+                HExprKind::Slice(b, r) => {
+                    if r.of_obj.is_none() {
+                        parts.extend([&*r.left, &*r.right]);
+                        slices.push((cur.ty, r));
+                    }
+                    cur = b;
+                }
+                HExprKind::Field(b, _) | HExprKind::Qualified(b) | HExprKind::Convert(b) => cur = b,
+                HExprKind::Deref(b) => {
+                    parts.push(b);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        for e in parts {
+            let fixed = if all {
+                matches!(&e.kind, HExprKind::Obj(o)
+                    if matches!(self.d.objects[*o].kind, ObjKind::Constant | ObjKind::Generic | ObjKind::LoopParam))
+            } else {
+                let mut called = Vec::new();
+                crate::vhdl::sema::calls_in_expr(e, &mut called);
+                called.iter().all(|s| self.d.subprograms[*s].builtin.is_some())
+            };
+            if fixed || self.eval_env(e).is_some() {
+                continue;
+            }
+            let v = self.ex(e);
+            let ty = self.erepr(e).sv();
+            let t = self.as_tmp(v, &ty);
+            self.frozen.insert(std::ptr::from_ref(e), t);
+        }
+        for (t, r) in slices {
+            if [&r.left, &r.right]
+                .iter()
+                .any(|e| self.frozen.contains_key(&std::ptr::from_ref(&***e)))
+            {
+                let b = self.range_parts(r);
+                self.frozen_ranges.insert(t, b);
             }
         }
     }
@@ -4059,6 +4565,9 @@ impl<'a> Lw<'a> {
                 let open = self.file_decl_open(*l, 4);
                 inits.push_str(&open);
             }
+        }
+        if let Some(fast) = self.std_logic_read(&info) {
+            inits.push_str(&fast);
         }
         let stmts = self.stmts(&body.stmts, 4);
         let mut temps = String::new();
