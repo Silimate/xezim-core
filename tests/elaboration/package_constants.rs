@@ -247,3 +247,105 @@ endmodule
         assert_eq!(m.signals.get(name).unwrap().width, 8);
     }
 }
+
+/// §20.6.2, §26.3: `$bits` of a package's constant is its width, by its scope
+/// name, imported, and in the package itself, whose names are read as `p::D`.
+/// It was 0, so a range sized by it was one bit wide.
+#[test]
+fn bits_of_a_package_constant() {
+    let m = elaborate(
+        "package q; parameter logic [20:0] Q = 0; endpackage
+        package p; import q::*; parameter logic [159:0] D = 1; parameter int W4 = 4;
+          typedef logic [7:0] byte_t; typedef logic [4095:0] stream_t;
+          localparam int L = $bits(D);
+          function automatic int n(logic [$bits(D)-1:0] d); return $bits(d); endfunction
+          function automatic logic [$bits(D)/8-1:0][7:0] r(logic [$bits(D)/$bits(byte_t)-1:0] a,
+              logic [$bits(Q)-1:0] b, stream_t c, int e = $bits(stream_t));
+            return D;
+          endfunction
+          task t(input logic [$bits(stream_t)-1:0] a, logic [$bits(D)-1:0] b); endtask
+        endpackage
+        module leaf #(int W = 1) (); logic [W-1:0] w; endmodule
+        module a; import p::*; logic [$bits(D)-1:0] v; localparam int B = $bits(D); endmodule
+        module b; import p::W4; leaf #(.W($bits(W4))) i (); endmodule
+        module top; logic [$bits(p::D)-1:0] v; localparam int B = $bits(p::D), N = p::n(0), L = p::L;
+          leaf #(.W($bits(p::W4))) i (); a j (); b k ();
+          if ($bits(p::W4) == 32) begin : g logic x; end
+        endmodule"
+            .into(),
+    );
+    for (name, width) in [
+        ("v", 160),
+        ("i.w", 32),
+        ("j.v", 160),
+        ("k.i.w", 32),
+        ("g.x", 1),
+    ] {
+        assert_eq!(m.signals.get(name).map(|s| s.width), Some(width), "{name}");
+    }
+    for name in ["B", "N", "L", "j.B"] {
+        assert_eq!(m.parameters[name].to_u64(), Some(160), "{name}");
+    }
+    let width = |dt| resolve_type_width(dt, Some(&m.parameters), Some(&m.typedefs));
+    let (r, t) = (&m.functions["p::r"], &m.tasks["p::t"]);
+    let ports: Vec<_> = r
+        .ports
+        .iter()
+        .chain(&t.ports)
+        .map(|p| width(&p.data_type))
+        .collect();
+    assert_eq!(width(&r.return_type), 160);
+    assert_eq!(ports, [20, 21, 4096, 32, 4096, 160]);
+}
+
+/// §26.3: a bare name is the constant of the package that the module itself
+/// imports, whatever its parent imports; an import by name wins over a
+/// wildcard, and the module's own declaration over both. Verilator 5.046
+/// differs for `name_first`: it takes the wildcard's constant (160 bits).
+#[test]
+fn bits_of_an_imported_constant_follow_the_import() {
+    let body = "logic [$bits(D)-1:0] v; localparam int B = $bits(D);
+          function automatic int f(logic [$bits(D)-1:0] x); logic [$bits(D)-1:0] l; return $bits(l); endfunction
+          for (genvar i = 0; i < 2; i++) begin : g logic [$bits(D)-1:0] w; logic [$bits(p::D):0] s; end
+          if ($bits(D) == 160) begin : c logic wide; end";
+    let m = elaborate(format!(
+        "package p; parameter logic [159:0] D = 1; endpackage
+        package q; parameter logic [7:0] D = 1; endpackage
+        package u; parameter logic [32:0] U = 0; endpackage
+        import u::*;
+        module by_name; import p::D; {body} endmodule
+        module by_star; import q::*; {body} endmodule
+        module header import p::*; (); {body} endmodule
+        module name_first; import p::*; import q::D; {body} endmodule
+        module own_local; import p::*; localparam logic [23:0] D = 0; {body} endmodule
+        module own_parameter #(logic [39:0] D = 0); import p::*; {body} endmodule
+        module own_variable; import p::*; logic [5:0] D; logic [$bits(D)-1:0] v; endmodule
+        module of_unit; logic [$bits(U)-1:0] v; endmodule
+        module parent; import q::*; {body} by_name i (); endmodule
+        module top; by_name a (); by_star b (); header c (); name_first d (); own_local e ();
+          own_parameter f (); own_variable g (); of_unit h (); parent i (); endmodule"
+    ));
+    let width = |name: &str| m.signals.get(name).map(|s| s.width);
+    let scopes = [
+        ("a", 160),
+        ("b", 8),
+        ("c", 160),
+        ("d", 8),
+        ("e", 24),
+        ("f", 40),
+        ("i", 8),
+        ("i.i", 160),
+    ];
+    for (scope, bits) in scopes {
+        assert_eq!(width(&format!("{scope}.v")), Some(bits), "{scope}");
+        assert_eq!(width(&format!("{scope}.g[1].w")), Some(bits), "{scope}");
+        assert_eq!(width(&format!("{scope}.g[1].s")), Some(161), "{scope}");
+        let wide = (bits == 160).then_some(1);
+        assert_eq!(width(&format!("{scope}.c.wide")), wide, "{scope}");
+        let constant = &m.parameters[&format!("{scope}.B")];
+        assert_eq!(constant.to_u64(), Some(u64::from(bits)), "{scope}");
+        let argument = &m.functions[&format!("{scope}.f")].ports[0].data_type;
+        assert_eq!(resolve_type_width(argument, None, None), bits, "{scope}");
+    }
+    assert_eq!((width("g.v"), width("h.v")), (Some(6), Some(33)));
+}
