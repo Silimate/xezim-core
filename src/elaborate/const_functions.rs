@@ -45,12 +45,19 @@ fn const_fn_array_pattern_actual<P: ParamLookup>(
         e: &Expression,
         dims: &[Vec<i64>],
         elem: &Value,
+        dt: &DataType,
+        elab: &ElaboratedModule,
         env: &P,
         out: &mut Vec<Value>,
     ) -> Option<()> {
         let mut types = const_context::Types::default();
         let Some((dim, rest)) = dims.split_first() else {
-            let v = eval_const_expr_val_inner(e, env, &mut types);
+            // silimate: a packed structure element is packed by its members (§10.9.2)
+            let v = if matches!(e.kind, ExprKind::AssignmentPattern(_) | ExprKind::TypedPattern { .. }) {
+                pack_struct_const_value(dt, e, env, &elab.typedefs, &elab.typedef_types)?
+            } else {
+                eval_const_expr_val_inner(e, env, &mut types)
+            };
             let mut v = if v.is_real {
                 real_to_integral(v.to_f64(), elem.width)
             } else {
@@ -74,26 +81,47 @@ fn const_fn_array_pattern_actual<P: ParamLookup>(
         if items.len() > dim.len() + usize::from(default.is_some()) {
             return None;
         }
-        // §10.9.1: a key names the declared index, not the storage offset.
+        // silimate: an element given by its index goes there, and the value of a
+        // matching type key goes before the default (§10.9.1)
+        let ends = (*dim.first()?, *dim.last()?);
         let mut keyed = HashMap::default();
-        for item in items {
-            if let AssignmentPatternItem::Keyed(key, value) = item {
-                let index = eval_const_expr_val_inner(key, env, &mut types).to_i64()?;
-                if !dim.contains(&index) || keyed.insert(index, value).is_some() {
-                    return None;
+        let mut typed = None;
+        for it in items {
+            let param = |name: &str| env.contains_key(name);
+            if let Some((key, v)) = pattern_item_type_key(it, &elab.typedef_types, env, "", &param) {
+                if pattern_type_signature(&key, &elab.typedef_types, env)?
+                    == pattern_type_signature(dt, &elab.typedef_types, env)?
+                {
+                    typed = Some(v);
+                } else if !rest.is_empty() {
+                    return None; // the key may name the type of a row
                 }
+                continue;
+            }
+            let (index, v) = match it {
+                AssignmentPatternItem::Keyed(k, v) => {
+                    (const_eval_pattern_index_env(k, Some(env), ends)?, v)
+                }
+                // `'{K: v}`, with a constant K, parses as a member name
+                AssignmentPatternItem::Named(k, v) => {
+                    (const_eval_i64_with_params_env(&make_ident_expr(&k.name), Some(env))?, v)
+                }
+                _ => continue,
+            };
+            if !dim.contains(&index) || keyed.insert(index, v).is_some() {
+                return None;
             }
         }
         for index in dim {
             match keyed.get(index).copied().or_else(|| ordered.next()) {
-                Some(item) => leaves(item, rest, elem, env, out)?,
+                Some(item) => leaves(item, rest, elem, dt, elab, env, out)?,
                 None => {
-                    let item = default?;
+                    let item = typed.or(default)?;
                     if matches!(item.kind, ExprKind::AssignmentPattern(_)) {
-                        leaves(item, rest, elem, env, out)?;
+                        leaves(item, rest, elem, dt, elab, env, out)?;
                     } else {
                         for _ in 0..rest.iter().map(Vec::len).product::<usize>() {
-                            leaves(item, &[], elem, env, out)?;
+                            leaves(item, &[], elem, dt, elab, env, out)?;
                         }
                     }
                 }
@@ -112,7 +140,9 @@ fn const_fn_array_pattern_actual<P: ParamLookup>(
     let mut elem = Value::zero(width);
     elem.is_signed = signed;
     let mut out = Vec::new();
-    leaves(expr, &dims, &elem, &geom, &mut out)?;
+    let inlined = inline_instance_typedefs(&port.data_type);
+    let dt = inlined.as_ref().unwrap_or(&port.data_type);
+    leaves(expr, &dims, &elem, dt, elab, &geom, &mut out)?;
     Some(Value::concat_refs(out.iter()))
 }
 
