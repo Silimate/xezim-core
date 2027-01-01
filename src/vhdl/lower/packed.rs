@@ -278,13 +278,16 @@ impl<'a> Lw<'a> {
     /// A variable or signal part that is one part-select of a packed
     /// record array.
     pub(super) fn packed_record_lvalue(&mut self, target: &HExpr) -> Option<String> {
-        match &target.kind {
+        self.place = true;
+        let t = match &target.kind {
             HExprKind::Field(b, i) => self.packed_field_expr(b, *i),
             HExprKind::Index(b, idx) if idx.len() == 1 => {
                 self.packed_field_elem_expr(b, &idx[0])
             }
             _ => None,
-        }
+        };
+        self.place = false;
+        t
     }
 
     /// Packed when `n` elements of `w` bits fit.

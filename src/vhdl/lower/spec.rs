@@ -537,7 +537,7 @@ impl<'a> Lw<'a> {
                 ObjKind::Param(ObjClass::Variable, Mode::Out | Mode::InOut)
             );
             let ar = self.erepr(x);
-            if writes && (matches!(x.kind, HExprKind::Slice(..)) || *pr != ar) {
+            if writes && (self.stored_after_call(x) || *pr != ar) {
                 self.tmp += 1;
                 let t = format!("vh_sa{}", self.tmp);
                 self.temps.push((t.clone(), pr.sv()));

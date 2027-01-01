@@ -217,6 +217,9 @@ struct Lw<'a> {
     /// Likewise the range of each slice type in that target's name, which
     /// an aggregate assigned to the slice takes (§9.3.3.3).
     frozen_ranges: HashMap<TypeId, (String, String, String)>,
+    /// Set for the next `ex`: give the name of the object itself, to store
+    /// into, never a copy or the result of a function.
+    place: bool,
     /// Procedures lowered per calling process and signal actuals.
     specs: Vec<elab::Spec>,
     spec_keys: HashMap<String, usize>,
@@ -392,6 +395,7 @@ impl<'a> Lw<'a> {
             record_pack_split: BTreeSet::new(),
             frozen: HashMap::new(),
             frozen_ranges: HashMap::new(),
+            place: false,
             specs: Vec::new(),
             spec_keys: HashMap::new(),
             spec_todo: Vec::new(),
@@ -1081,6 +1085,7 @@ impl<'a> Lw<'a> {
     // ---- expressions -----------------------------------------------------------------
 
     fn ex(&mut self, h: &HExpr) -> String {
+        let place = std::mem::take(&mut self.place);
         if !self.frozen.is_empty()
             && let Some(t) = self.frozen.get(&std::ptr::from_ref(h))
         {
@@ -1132,6 +1137,7 @@ impl<'a> Lw<'a> {
             HExprKind::Convert(x) => self.convert(x, h.ty, &h.loc),
             HExprKind::Call(s, args) => self.call(*s, args, h),
             HExprKind::Index(b, idx) => {
+                self.place = place;
                 if idx.len() == 1
                     && let Some(s) = self.packed_field_elem_expr(b, &idx[0])
                 {
@@ -1141,6 +1147,7 @@ impl<'a> Lw<'a> {
                 // the slice's base (a select of a select is not SV).
                 let (b, extra) = self.pk_slice_base(b);
                 let moving = self.is_moving(b);
+                self.place = place && !moving;
                 let mut cur = if moving { self.ex_fat(b) } else { self.ex(b) };
                 let mut cr = if moving {
                     self.fat_repr(b.ty, &b.loc)
@@ -1154,7 +1161,7 @@ impl<'a> Lw<'a> {
                 };
                 let (f, l, _) = self.file_line(&h.loc);
                 // A call result is evaluated once, through `_at`.
-                let mut call = !Self::selectable(&cur);
+                let mut call = !place && !Self::selectable(&cur);
                 for (k, ix) in idx.iter().enumerate() {
                     let i = self.ex(ix);
                     match cr.clone() {
@@ -1163,7 +1170,10 @@ impl<'a> Lw<'a> {
                                 .unwrap_or((n - 1, Dir::Downto, 0));
                             let off = self.pk_off(&i, bnd, &h.loc);
                             let off = Self::add_off(extra.as_ref().map(|e| e.0).unwrap_or(0), &off);
-                            let base = self.as_selectable(cur, &Repr::Pk(w, n));
+                            let base = match place {
+                                true => cur,
+                                false => self.as_selectable(cur, &Repr::Pk(w, n)),
+                            };
                             cur = Self::pk_sel(&base, w, n, &off);
                             cr = Repr::U8;
                         }
@@ -1183,7 +1193,7 @@ impl<'a> Lw<'a> {
                             // far: inline, that prefix would be written out
                             // for the element and for each bound, four times
                             // per dimension. It is evaluated once instead.
-                            if k > 0 && sb.is_none() {
+                            if k > 0 && sb.is_none() && !place {
                                 call = true;
                             }
                             cur = if call {
@@ -1264,9 +1274,11 @@ impl<'a> Lw<'a> {
                 self.slice_fat(b, r, h)
             }
             HExprKind::Field(b, i) => {
+                self.place = place;
                 if let Some(s) = self.packed_field_expr(b, *i) {
                     return s;
                 }
+                self.place = place;
                 format!("{}.f{}", self.ex(b), i)
             }
             HExprKind::ArrayAgg(items) => self.array_agg(items, h),
@@ -3287,6 +3299,7 @@ impl<'a> Lw<'a> {
     /// bounds), so an element of the slice selects the base once.
     fn pk_slice_base<'h>(&mut self, b: &'h HExpr) -> (&'h HExpr, Option<(i64, Bounds)>) {
         if let HExprKind::Slice(bb, r) = &b.kind
+            && !self.frozen.contains_key(&std::ptr::from_ref(b))
             && matches!(self.erepr(bb), Repr::Pk(..))
             && let Some(sb) = self.range_bounds(r)
             && let Some(bbnd) = self.shape(bb)
@@ -3331,8 +3344,117 @@ impl<'a> Lw<'a> {
         }
     }
 
+    /// The slice that `target` is a part of, when it is stored through it:
+    /// SV has no select of a select, so `ex` gives a copy of the slice.
+    fn slice_of_target<'h>(&mut self, target: &'h HExpr) -> Option<&'h HExpr> {
+        let mut cur = match &target.kind {
+            HExprKind::Index(b, _) => self.pk_slice_base(b).0,
+            HExprKind::Slice(b, _) | HExprKind::Field(b, _) => b,
+            _ => return None,
+        };
+        loop {
+            match &cur.kind {
+                HExprKind::Slice(..) => {
+                    return (!self.frozen.contains_key(&std::ptr::from_ref(cur))).then_some(cur);
+                }
+                HExprKind::Index(b, _) | HExprKind::Field(b, _) | HExprKind::Qualified(b) => {
+                    cur = b
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Store `value` in `target`, a part of slice `s` (§8.5): in a copy of
+    /// the slice, which is then stored. The copy is read here and not
+    /// before the statement, because after a call the actual has changed.
+    fn store_in_slice(&mut self, s: &HExpr, target: &HExpr, value: String, ind: usize) -> String {
+        let pad = " ".repeat(ind);
+        let mut out = String::new();
+        // A call in the value may change the slice: it comes first.
+        let value = if value.contains('(') {
+            let ty = self.erepr(target).sv();
+            let t = self.slice_temp(ty);
+            let _ = writeln!(out, "{pad}{t} = {value};");
+            t
+        } else {
+            value
+        };
+        let mark = self.pre_stmts.len();
+        let read = self.ex(s);
+        for (name, ty, st) in self.pre_stmts.split_off(mark) {
+            self.temps.push((name, ty));
+            for line in st.lines() {
+                let _ = writeln!(out, "{pad}{line}");
+            }
+        }
+        let ty = self.erepr(s).sv();
+        let copy = self.slice_temp(ty);
+        let _ = writeln!(out, "{pad}{copy} = {read};");
+        let key = std::ptr::from_ref(s);
+        self.frozen.insert(key, copy.clone());
+        out.push_str(&self.assign_to(target, value, ind));
+        self.frozen.remove(&key);
+        out.push_str(&self.assign_to(s, copy, ind));
+        out
+    }
+
+    fn slice_temp(&mut self, ty: String) -> String {
+        self.tmp += 1;
+        let t = format!("vh_sp{}", self.tmp);
+        self.temps.push((t.clone(), ty));
+        t
+    }
+
+    /// The name `h` as a place to store into. A store into the temporary or
+    /// the call that `ex` gives for a value would be lost: an error.
+    fn place(&mut self, h: &HExpr) -> String {
+        self.place = true;
+        let t = self.ex(h);
+        self.place = false;
+        let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let root = t.split(|c| !name(c)).next().unwrap_or("");
+        let temp = root
+            .strip_prefix("vh_e")
+            .is_some_and(|n| n.parse::<u64>().is_ok());
+        if temp || t[root.len()..].starts_with('(') {
+            self.err(
+                &h.loc,
+                "assigning to this part of a variable is not supported yet",
+            );
+        }
+        t
+    }
+
+    /// Whether `out` actual `x` goes through a temporary that is stored after
+    /// the call: a slice or a part of one, an element of a vector that is
+    /// itself a part, and an element of an array that `ex` reads through a
+    /// function (behind an access value, or past the first dimension).
+    pub(super) fn stored_after_call(&mut self, x: &HExpr) -> bool {
+        let (mut cur, mut indexed) = (x, false);
+        loop {
+            match &cur.kind {
+                HExprKind::Slice(..) => return true,
+                HExprKind::Index(_, idx) if idx.len() > 1 => return true,
+                HExprKind::Index(b, _)
+                    if !matches!(b.kind, HExprKind::Obj(_))
+                        && matches!(self.erepr(b), Repr::Pk(..)) =>
+                {
+                    return true;
+                }
+                HExprKind::Deref(_) => return indexed,
+                HExprKind::Index(b, _) => (cur, indexed) = (b, true),
+                HExprKind::Field(b, _) | HExprKind::Qualified(b) => cur = b,
+                _ => return false,
+            }
+        }
+    }
+
     /// An lvalue: the target of a variable assignment.
     fn assign_to(&mut self, target: &HExpr, value: String, ind: usize) -> String {
+        if let Some(s) = self.slice_of_target(target) {
+            return self.store_in_slice(s, target, value, ind);
+        }
         let pad = " ".repeat(ind);
         let loc = target.loc.clone();
         let (f, l, _) = self.file_line(&loc);
@@ -3342,7 +3464,7 @@ impl<'a> Lw<'a> {
         match &target.kind {
             HExprKind::Index(b, idx) => {
                 let (b, extra) = self.pk_slice_base(b);
-                let mut cur = self.ex(b);
+                let mut cur = self.place(b);
                 let mut cr = self.erepr(b);
                 let shape0 = match &extra {
                     Some((_, sb)) => Some(*sb),
@@ -3395,7 +3517,7 @@ impl<'a> Lw<'a> {
                 format!("{}{} = {};\n", pad, cur, value)
             }
             HExprKind::Slice(b, r) => {
-                let base = self.ex(b);
+                let base = self.place(b);
                 let br = self.erepr(b);
                 if let Repr::Pk(w, n) = br {
                     let moving = self.is_moving(b);
@@ -3482,7 +3604,7 @@ impl<'a> Lw<'a> {
                 )
             }
             _ => {
-                let t = self.ex(target);
+                let t = self.place(target);
                 format!("{}{} = {};\n", pad, t, value)
             }
         }
@@ -4049,12 +4171,8 @@ impl<'a> Lw<'a> {
             Some(Builtin::Deallocate) => {
                 let key = self.heap(args[0].ty, loc);
                 let p = self.ex(&args[0]);
-                format!(
-                    "{pad}begin if ({p} != 0) vh_heap_{k}.delete({p}); {p} = 0; end\n",
-                    pad = pad,
-                    p = p,
-                    k = key
-                )
+                let null = self.assign_to(&args[0], "0".into(), ind);
+                format!("{pad}if ({p} != 0) vh_heap_{key}.delete({p});\n{null}")
             }
             Some(_) => {
                 self.err(
@@ -4090,9 +4208,10 @@ impl<'a> Lw<'a> {
                     );
                     let pr = self.repr(self.d.objects[*p].ty, loc);
                     let ar = self.erepr(x);
-                    if writes && (matches!(x.kind, HExprKind::Slice(..)) || pr != ar) {
-                        // A slice actual of an out/inout parameter, or one of
-                        // another representation: through a temporary stored
+                    if writes && (self.stored_after_call(x) || pr != ar) {
+                        // An actual of an out/inout parameter that is no
+                        // variable of its own in SV, or is one of another
+                        // representation: through a temporary stored
                         // back into the actual after the call (§4.2.2.2).
                         self.tmp += 1;
                         let t = format!("vh_sa{}", self.tmp);
