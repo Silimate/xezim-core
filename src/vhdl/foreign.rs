@@ -12,6 +12,7 @@ use crate::ast::expr::{BinaryOp, ExprKind, Expression, NumberBase, NumberLiteral
 use crate::ast::module::PortList;
 use crate::ast::types::DataType;
 
+use super::cst::fold;
 use super::sema::{RootReq, SvConst, SvModule};
 
 /// The SV modules (also interfaces and programs), by lower-case name.
@@ -123,7 +124,7 @@ fn request(
     for pc in mi.params.iter().flatten() {
         let (name, v) = match pc {
             ParamConnection::Ordered(v) => (None, v),
-            ParamConnection::Named { name, value } => (Some(name.name.to_ascii_lowercase()), value),
+            ParamConnection::Named { name, value } => (Some(fold(&name.name)), value),
         };
         let Some(ParamValue::Expr(e)) = v else {
             continue;
@@ -148,9 +149,20 @@ fn request(
     })
 }
 
+/// The lowered module's name for what SV calls `name`: VHDL's basic
+/// identifiers do not distinguish case (IEEE 1076-2008 §15.4.2), its extended
+/// ones do (§15.4.3). No basic identifier starts with an underscore: such a
+/// name is an extended one as the lowered module has it.
+pub(crate) fn lowered_name(name: &str) -> String {
+    if name.starts_with('_') {
+        return name.to_string();
+    }
+    super::lower::sv_ident(&fold(name))
+}
+
 /// Point the SV instances of VHDL entities at the lowered modules
 /// (`names`, by request), without parameter overrides (the module is
-/// lowered for them) and with the port names VHDL gives (lower case).
+/// lowered for them) and with the port names it has.
 pub fn rewrite(descs: &mut [Description], reqs: &[RootReq], names: &[String]) {
     let defined: BTreeSet<String> = sv_modules(descs).into_values().map(|m| m.name).collect();
     let entities: BTreeSet<String> = reqs.iter().map(|r| r.entity.clone()).collect();
@@ -175,8 +187,27 @@ pub fn rewrite(descs: &mut [Description], reqs: &[RootReq], names: &[String]) {
             mi.params = None;
             for inst in &mut mi.instances {
                 for c in &mut inst.connections {
-                    if let PortConnection::Named { name, .. } = c {
-                        name.name = super::lower_ident(&name.name);
+                    match c {
+                        PortConnection::Named {
+                            name,
+                            expr: expr @ None,
+                            implicit: true,
+                        } => {
+                            // §23.3.2.2: `.name` also names the net, which
+                            // keeps its own spelling and has to exist.
+                            let port = lowered_name(&name.name);
+                            if port != name.name {
+                                let unset = crate::ast::binding::Bound::UNSET;
+                                let net = PortConnection::ident_expr(name, unset);
+                                *expr = Some(Box::new(net));
+                                name.name = port;
+                            }
+                        }
+                        PortConnection::Named { name, .. }
+                        | PortConnection::NamedIdent { name, .. } => {
+                            name.name = lowered_name(&name.name);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -524,5 +555,81 @@ fn sv_const(e: &Expression, scope: &Scope, depth: u32) -> Option<SvConst> {
             operand,
         } => sv_const(operand, scope, depth + 1),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// IEEE 1076-2008 §15.4.2, §15.4.3; IEEE 1800-2023 §23.3.2: every form of
+    /// a named connection finds a VHDL port or generic whatever its case, and
+    /// an extended identifier only as it is written, also by its lowered name
+    /// (`_Mixed_`), which was put into lower case. A connection to a plain
+    /// name kept the case SV gave it and named no port. `.OUT_q` needs a net
+    /// of that name (§23.3.2.2) and declares none.
+    #[test]
+    fn instance_names_follow_vhdl_case_rules() {
+        let sv = r"module tb; wire a, b;
+            Leaf #(.WIDTH(4), .\\Depth\ (2)) u
+              (.Bus_Live(a), .IN_Data(a & b), .OUT_q, .b, .Open(), .\\Mixed\ (b),
+               ._Mixed_(a), ._Low_(a & b));
+            endmodule";
+        let mut parser = crate::sv_parser::parse::Parser::new(
+            crate::sv_parser::lexer::Lexer::new(sv).tokenize(),
+        );
+        let mut descs = parser.parse_source_text().descriptions;
+        let entities = BTreeSet::from(["leaf".to_string()]);
+        let reqs = root_requests(&descs, &entities).unwrap();
+        let generics: Vec<_> = reqs[0].generics.iter().map(|g| g.0.as_deref()).collect();
+        assert_eq!(generics, [Some("width"), Some(r"\Depth\")]);
+
+        rewrite(&mut descs, &reqs, &["leaf".to_string()]);
+        let Description::Module(m) = &descs[0] else {
+            panic!("not a module");
+        };
+        let mut got = Vec::new();
+        visit(&m.items, &mut |mi| {
+            for c in &mi.instances[0].connections {
+                got.push(match c {
+                    PortConnection::Named {
+                        name,
+                        expr,
+                        implicit,
+                    } => {
+                        let net = expr.as_ref().filter(|_| *implicit).map(|e| match &e.kind {
+                            ExprKind::Ident(h) => format!(" {}", h.path[0].name.name),
+                            _ => panic!("not a name"),
+                        });
+                        (
+                            name.name.clone(),
+                            format!("{implicit}{}", net.unwrap_or_default()),
+                        )
+                    }
+                    PortConnection::NamedIdent { name, actual, .. } => {
+                        (name.name.clone(), actual.name.clone())
+                    }
+                    _ => panic!("not a named connection"),
+                });
+            }
+        });
+        crate::scope_tree::build_design(&mut descs, None);
+        let tree = crate::scope_tree::tree_of("tb").unwrap();
+        assert!(tree.lookup(tree.root, "a").is_some());
+        assert!(tree.lookup(tree.root, "OUT_q").is_none());
+        let got: Vec<_> = got.iter().map(|(p, a)| (p.as_str(), a.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("bus_live", "a"),
+                ("in_data", "false"),
+                ("out_q", "true OUT_q"),
+                ("b", "true"),
+                ("open", "false"),
+                ("_Mixed_", "b"),
+                ("_Mixed_", "a"),
+                ("_Low_", "false"),
+            ]
+        );
     }
 }

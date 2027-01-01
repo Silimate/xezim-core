@@ -88,6 +88,11 @@ pub(super) fn port_elision_setup() {
         (!blocked).then(|| {
             let mut names = census.dotted;
             names.extend(census.unit_idents);
+            // A path names a VHDL port in any case (`vhdl::Paths`).
+            if crate::vhdl::enabled() {
+                let lowered: Vec<_> = names.iter().map(|n| crate::vhdl::lowered_name(n)).collect();
+                names.extend(lowered);
+            }
             Rc::new(names)
         })
     } else {
