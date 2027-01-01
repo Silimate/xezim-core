@@ -1111,14 +1111,16 @@ impl<'a> Lw<'a> {
                 && let Some(pre) = Self::packed_word_sv(&classes[c], "vh_lk")
             {
                 let activity = self.part_activity_mark(s, Some((&format!("{base} + vh_lk * {n}"), &format!("{base} + (vh_lk + 1) * {n} - 1"))));
+                let note = self.note_word(s, &classes[c], n);
                 let _ = writeln!(
                     out,
-                    "{ind}if (vh_pwwn{s}_{p}_c{c} > 0) begin for (vh_pi = 0; vh_pi < vh_pwwn{s}_{p}_c{c}; vh_pi = vh_pi + 1) begin vh_lk = vh_pwwi{s}_{p}_c{c}[vh_pi]; if (vh_pwwm{s}_{p}_c{c}[vh_lk]) begin vh_dv{s}_{p}{pre} = vh_pww{s}_{p}_c{c}[vh_lk]; vh_pwwm{s}_{p}_c{c}[vh_lk] = 0;{activity} end end vh_pwwn{s}_{p}_c{c} = 0; vh_s{s}_act = 1;{driver_activity} end"
+                    "{ind}if (vh_pwwn{s}_{p}_c{c} > 0) begin for (vh_pi = 0; vh_pi < vh_pwwn{s}_{p}_c{c}; vh_pi = vh_pi + 1) begin vh_lk = vh_pwwi{s}_{p}_c{c}[vh_pi]; if (vh_pwwm{s}_{p}_c{c}[vh_lk]) begin vh_dv{s}_{p}{pre} = vh_pww{s}_{p}_c{c}[vh_lk]; vh_pwwm{s}_{p}_c{c}[vh_lk] = 0;{note}{activity} end end vh_pwwn{s}_{p}_c{c} = 0; vh_s{s}_act = 1;{driver_activity} end"
                 );
             }
+            let note = self.note_word(s, &classes[c], 1);
             let _ = writeln!(
                 out,
-                "{ind}if (vh_pn{s}_{p}_c{c} > 0) begin for (vh_pi = 0; vh_pi < vh_pn{s}_{p}_c{c}; vh_pi = vh_pi + 1) begin vh_lk = vh_pl{s}_{p}_c{c}[vh_pi]; if (vh_pm{s}_{p}_c{c}[vh_lk]) begin vh_dv{s}_{p}{leaf} = vh_pf{s}_{p}_c{c}[vh_lk]; vh_pm{s}_{p}_c{c}[vh_lk] = 0;{leaf_activity} end end vh_pn{s}_{p}_c{c} = 0; vh_s{s}_act = 1;{driver_activity} end",
+                "{ind}if (vh_pn{s}_{p}_c{c} > 0) begin for (vh_pi = 0; vh_pi < vh_pn{s}_{p}_c{c}; vh_pi = vh_pi + 1) begin vh_lk = vh_pl{s}_{p}_c{c}[vh_pi]; if (vh_pm{s}_{p}_c{c}[vh_lk]) begin vh_dv{s}_{p}{leaf} = vh_pf{s}_{p}_c{c}[vh_lk]; vh_pm{s}_{p}_c{c}[vh_lk] = 0;{note}{leaf_activity} end end vh_pn{s}_{p}_c{c} = 0; vh_s{s}_act = 1;{driver_activity} end",
                 ind = ind,
                 s = s,
                 p = p,
@@ -1130,6 +1132,93 @@ impl<'a> Lw<'a> {
             }
         }
         out
+    }
+
+    /// The number of words of signal `s` when it is a memory whose update
+    /// copies and compares only the words written: an array with one
+    /// zero-delay driver, whose value the signal takes as it is
+    /// (§14.7.3.2), and nothing else writes the signal. Under `MIN_WORDS`
+    /// the list of words costs more than it saves.
+    pub(super) fn memory_words(&self, s: usize, ds: &[(usize, Driver)]) -> Option<i64> {
+        const MIN_WORDS: i64 = 16;
+        let [(p, _)] = ds else { return None };
+        let ty = self.sigs[s].ty;
+        if !self.pending_slot_drivers.contains(&(s, *p))
+            || self.singleton_slot_drivers.contains_key(&(s, *p))
+            || self.ndims(ty) != 1
+            || self.pk_of(ty).is_some()
+            || self.inout_driver(s).is_some()
+            || self.links.iter().any(|l| l.target.sig == s)
+        {
+            return None;
+        }
+        let classes = self.leaf_classes(ty)?;
+        let Some(Step::Dim(words)) = classes.first()?.steps.first() else {
+            return None;
+        };
+        let copied = classes.iter().all(|c| {
+            self.resolution(c.scalar).is_none_or(|(f, _)| {
+                self.d.subprograms[f]
+                    .path
+                    .eq_ignore_ascii_case("ieee.std_logic_1164.resolved")
+            })
+        });
+        (copied && *words >= MIN_WORDS).then_some(*words)
+    }
+
+    /// The update of memory signal `s` from driver `p`: of the words
+    /// written in this cycle (`vh_wi`, each once by its mark `vh_wm`) those
+    /// that differ are stored, and one makes an event. The last value
+    /// differs from the value only in the words of the last event (`vh_wl`),
+    /// which it takes up first.
+    pub(super) fn word_update_sv(&self, s: usize, p: usize, words: i64, same: &str) -> String {
+        let top = words - 1;
+        let event_time = self.write_event_time(s, "$time");
+        format!(
+            "  bit vh_wm{s} [0:{top}];
+  longint vh_wi{s} [0:{top}];
+  int vh_wn{s};
+  longint vh_wl{s} [0:{top}];
+  int vh_wln{s};
+  function automatic void vh_updw{s}();
+    int i, j;
+    longint k;
+    bit changed;
+    changed = 0;
+    for (i = 0; i < vh_wn{s}; i = i + 1) begin
+      k = vh_wi{s}[i];
+      vh_wm{s}[k] = 0;
+      if (!{same}) begin
+        if (!changed) begin
+          for (j = 0; j < vh_wln{s}; j = j + 1) vh_s{s}_last.d[vh_wl{s}[j]] = vh_s{s}.d[vh_wl{s}[j]];
+          vh_wln{s} = 0;
+          changed = 1;
+        end
+        vh_wl{s}[vh_wln{s}] = k;
+        vh_wln{s} = vh_wln{s} + 1;
+        vh_s{s}.d[k] = vh_dv{s}_{p}.d[k];
+      end
+    end
+    vh_wn{s} = 0;
+    if (changed) begin vh_s{s}_ev = 1;{event_time} end
+  endfunction
+"
+        )
+    }
+
+    /// Note the word of memory signal `s` that leaf or packed word `vh_lk`
+    /// of class `c` belongs to (`per`: leaves for each `vh_lk`).
+    fn note_word(&self, s: usize, c: &LeafClass, per: i64) -> String {
+        let Some(words) = self.word_updates.get(&s) else {
+            return String::new();
+        };
+        let word = match c.count / per / words {
+            1 => "vh_lk".to_string(),
+            n => format!("vh_lk / {n}"),
+        };
+        format!(
+            " vh_lkk = {word}; if (!vh_wm{s}[vh_lkk]) begin vh_wm{s}[vh_lkk] = 1; vh_wi{s}[vh_wn{s}] = vh_lkk; vh_wn{s} = vh_wn{s} + 1; end"
+        )
     }
 
     /// The next transaction time of driver (s, p) by parts.
