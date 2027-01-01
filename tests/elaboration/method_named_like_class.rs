@@ -83,3 +83,46 @@ fn a_scope_prefix_is_the_class_of_the_own_package() {
     );
     assert_eq!(body_names(&elab, "p::acc"), ["acc", "p::acc/show"]);
 }
+
+#[test]
+fn a_default_names_the_formals_and_members_of_the_class() {
+    // `cfg` and `q` are also instances of the parent (§23.8), `get` a class.
+    let elab = elaborate(
+        "module sub;\n\
+           class cfg_t; int depth; endclass\n\
+           class get;\n\
+             cfg_t cfg;\n\
+             function int get(); return 1; endfunction\n\
+             function void show(cfg_t q, int k = q.depth, int m = cfg.depth, int n = get());\n\
+             endfunction\n\
+           endclass\n\
+         endmodule\n\
+         module other; int depth; endmodule\n\
+         module mid; other cfg(); other q(); sub u(); endmodule\n\
+         module top; mid m(); endmodule",
+    );
+    let ClassMethodKind::Function(f) = &elab.classes["m.u.get"].methods["show"].kind else {
+        panic!("show is not a function");
+    };
+    let defaults: Vec<_> = f.ports[1..]
+        .iter()
+        .map(|p| match &p.default.as_ref().unwrap().kind {
+            ExprKind::Call(c) => name(&c.func),
+            _ => name(p.default.as_ref().unwrap()),
+        })
+        .collect();
+    assert_eq!(defaults, ["q/depth", "cfg/depth", "get"]);
+}
+
+#[test]
+fn a_member_named_like_a_class_of_two_packages_is_no_type() {
+    let elab = elaborate(
+        "package q; class acc; endclass endpackage\n\
+         package p;\n\
+           class acc; task stop(); endtask endclass\n\
+           class box; p::acc acc; task run(); acc.stop(); endtask endclass\n\
+         endpackage\n\
+         module top; p::box o; q::acc r; endmodule",
+    );
+    assert_eq!(body_names(&elab, "p::box"), ["acc/stop"]);
+}
