@@ -414,6 +414,17 @@ fn target<'a>(
     .then_some(segment.name.name.as_str())
 }
 
+/// Whether `e` is the plain name of a class or typedef of the instance `prefix`.
+pub(super) fn names_type(
+    e: &Expression,
+    prefix: &str,
+    bindings: &HashMap<String, Expression>,
+) -> bool {
+    matches!(&e.kind, ExprKind::Ident(h) if h.root.is_none()
+        && matches!(h.path.as_slice(), [s] if s.selects.is_empty()
+            && target(&s.name.name, prefix, bindings).is_some()))
+}
+
 pub(super) fn data_type(
     dt: &DataType,
     prefix: &str,

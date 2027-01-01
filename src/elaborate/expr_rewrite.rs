@@ -1309,7 +1309,13 @@ pub(super) fn rewrite_expr_impl<'a>(
         }
         ExprKind::Call(bx_call) => {
             let (func, args) = (&bx_call.func, &bx_call.args);
-            let func_c = rewrite_expr_impl(func, prefix, port_map, local_names, interface_map);
+            // §8.7, §23.9: a callee is a subroutine, never a type: `mon()` in
+            // class `mon` of an instance calls the method `mon`.
+            let func_c = if module_class_scope::names_type(func, prefix, port_map) {
+                Cow::Borrowed(&**func)
+            } else {
+                rewrite_expr_impl(func, prefix, port_map, local_names, interface_map)
+            };
             let args: Vec<Cow<'_, Expression>> = args
                 .iter()
                 .map(|a| rewrite_expr_impl(a, prefix, port_map, local_names, interface_map))
