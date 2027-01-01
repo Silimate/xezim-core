@@ -16,6 +16,10 @@ architecture a of t is
   signal s : std_logic_vector(3 downto 0) := "0101";
   signal d, q : std_logic_vector(31 downto 0) := x"12345678";
   signal n : integer := 7;
+  function lft(x : std_logic_vector) return integer is
+  begin
+    return x'left;
+  end function;
 begin
   process (clk)
     variable v : std_logic_vector(31 downto 0) := (others => '0');
@@ -89,4 +93,28 @@ fn a_slice_of_varying_length_is_not_packed() {
         let sv = lowered(body);
         assert!(!process(&sv).contains("vh_ixs("), "`{body}`:\n{}", process(&sv));
     }
+}
+
+/// As an operand, too: of the operators of NUMERIC_STD, of a comparison, as
+/// either operand of a concatenation (§9.2.5), and in a part of a part.
+#[test]
+fn a_slice_of_constant_length_is_a_packed_operand() {
+    for body in [
+        "v(7 downto 0) := std_logic_vector(unsigned(d(i*8 + 7 downto i*8)) + 1);",
+        "w := to_integer(unsigned(d(i*8 + 7 downto i*8)));",
+        "if d(i*8 + 7 downto i*8) = x\"5a\" then w := 1; end if;",
+        "v(15 downto 0) := d(i*8 + 7 downto i*8) & x\"00\";",
+        "v(15 downto 0) := x\"00\" & d(i*8 + 7 downto i*8);",
+        "v(31 downto 0)(i*8 + 7 downto i*8) := d(i*8 + 7 downto i*8);",
+    ] {
+        assert_packed(body);
+    }
+}
+
+/// A subprogram that looks at the bounds of its parameter gets those of the
+/// slice (§4.2.2.1, §16.2), which the packed value does not have.
+#[test]
+fn a_function_that_reads_the_bounds_gets_them() {
+    let sv = lowered("w := lft(d(i*8 + 7 downto i*8));");
+    assert!(process(&sv).contains("vh_a_u8"), "the bounds are lost:\n{}", process(&sv));
 }
