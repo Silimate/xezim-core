@@ -605,7 +605,8 @@ fn parse_impl(
         pp.add_include_dir(PathBuf::from(dir));
     }
     for (name, value) in defines {
-        pp.define(
+        // silimate: §22.5.1: these hold over a `` `define `` of the source, as in `with_defines`.
+        pp.define_command_line(
             name.to_string(),
             preprocessor::MacroDef {
                 name: name.to_string(),

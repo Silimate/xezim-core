@@ -348,6 +348,29 @@ fn a_vector_named_like_the_callers_array() {
     ]);
 }
 
+/// A function without such an array keeps the evaluation it had, with all that
+/// it calls. In one, a loop that counts down to 0 is given up only after
+/// 100,000 steps, or at the first call without a value. With a value, each of
+/// these steps made the call.
+#[test]
+fn a_call_in_a_loop_that_counts_down() {
+    let src = format!(
+        "module top;\n{TYPES}
+  function automatic map_t make(int n); map_t m; m = '0; m[1] = '{{1, n}}; return m; endfunction
+  function automatic int f(int n);
+    int s; s = n;
+    for (int i = 2; i >= 0; i--) s += int'(make(i) >> 9);
+    return s;
+  endfunction
+  localparam int A = f(1);
+endmodule
+"
+    );
+    let start = std::time::Instant::now();
+    elaborate(src);
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
 /// §10.9.1, §13.4.3: a call in an item of a pattern for a whole variable or
 /// for the result is evaluated with the types that the function sees. It gave
 /// 0, or a wrong value for a formal that is a structure.
