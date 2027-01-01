@@ -1808,6 +1808,7 @@ impl<'a> Lw<'a> {
         let inst = if self.in_package(sub) { 0 } else { self.inst };
         let mut binds = Vec::new();
         let mut a = Vec::new();
+        let (mut before, mut after) = (String::new(), String::new());
         for (param, x) in info.params.iter().zip(args) {
             if matches!(
                 self.d.objects[*param].kind,
@@ -1824,7 +1825,16 @@ impl<'a> Lw<'a> {
                     }
                 }
             } else {
-                a.extend(self.arg_values(*param, x));
+                let pr = self.repr(self.d.objects[*param].ty, loc);
+                let writes = matches!(
+                    self.d.objects[*param].kind,
+                    ObjKind::Param(ObjClass::Variable, Mode::Out | Mode::InOut)
+                );
+                if writes && (self.stored_after_call(x) || pr != self.erepr(x)) {
+                    a.push(self.var_actual(x, &pr, &mut before, &mut after, ind, loc));
+                } else {
+                    a.extend(self.arg_values(*param, x));
+                }
             }
         }
         let key = format!("{}|{}|{}|{:?}", sub, inst, p, binds);
@@ -1843,7 +1853,14 @@ impl<'a> Lw<'a> {
                 n
             }
         };
-        format!("{}{}({});\n", pad, self.spec_name(n), a.join(", "))
+        format!(
+            "{}{}{}({});\n{}",
+            before,
+            pad,
+            self.spec_name(n),
+            a.join(", "),
+            after
+        )
     }
 
     fn spec_name(&self, n: usize) -> String {
