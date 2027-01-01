@@ -1122,12 +1122,71 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
     // A variable can hide a module parameter as well as a block parameter.
     // Copy the visible environment only when the block changes a binding.
     fn const_value(e: &Expression, locals: &HashMap<String, Value>, elab: &ElaboratedModule) -> Option<i64> {
-        if expr_mentions_bits(e) {
-            let bound = prebind_bits_of_signals(e, &elab.signals, locals, "", &elab.typedefs,
-                &elab.typedef_types, &elab.packed_struct_fields, &elab.arrays);
-            return const_eval_i64_with_params(&bound, Some(locals));
+        const_eval_i64_with_params(&with_sizes(e, locals, elab), Some(locals))
+    }
+    /// `e` with its `$bits` of signals replaced by their sizes (§20.6.2).
+    fn with_sizes<'a>(
+        e: &'a Expression,
+        locals: &HashMap<String, Value>,
+        elab: &ElaboratedModule,
+    ) -> std::borrow::Cow<'a, Expression> {
+        if !expr_mentions_bits(e) {
+            return std::borrow::Cow::Borrowed(e);
         }
-        const_eval_i64_with_params(e, Some(locals))
+        std::borrow::Cow::Owned(prebind_bits_of_signals(e, &elab.signals, locals, "", &elab.typedefs,
+            &elab.typedef_types, &elab.packed_struct_fields, &elab.arrays))
+    }
+    /// §11.2.1, §20.3: a cast can fold an unbound time read to zero.
+    /// Check before folding and skip type queries such as `$bits($time)`.
+    fn reads_time(e: &Expression) -> bool {
+        if let ExprKind::SystemCall(call) = &e.kind {
+            if delays::unevaluated_operand_call(&call.name) {
+                return call.args.iter().skip(1).any(reads_time);
+            }
+            if matches!(call.name.as_str(),
+                "$time" | "$stime" | "$realtime" | "$__xz_time_at" | "$__xz_stime_at" | "$__xz_realtime_at")
+            {
+                return true;
+            }
+        }
+        let mut found = false;
+        for_each_expr_child(e, &mut |child| found = found || reads_time(child));
+        found
+    }
+    /// §11.2.1: is `e` constant although `const_value` has no integer for it,
+    /// as for a real or a string? Each name in it must be a constant, a
+    /// function or a type, and each system function a conversion or a real
+    /// math function (§20.5, §20.8.2).
+    fn is_constant(e: &Expression, locals: &HashMap<String, Value>, elab: &ElaboratedModule) -> bool {
+        let mut constant = true;
+        for_each_sub_expr(&with_sizes(e, locals, elab), &mut |x| {
+            constant &= match &x.kind {
+                ExprKind::Ident(h) => {
+                    let name = &h.path[0].name.name;
+                    locals.contains_key(name)
+                        || elab.functions.contains_key(name)
+                        || elab.typedefs.contains_key(name)
+                }
+                ExprKind::SystemCall(call) => {
+                    is_cast_call(&call.name)
+                        || const_real_math_arity(&call.name).is_some()
+                        || matches!(
+                            call.name.as_str(),
+                            "$clog2"
+                                | "$signed"
+                                | "$unsigned"
+                                | "$rtoi"
+                                | "$itor"
+                                | "$realtobits"
+                                | "$bitstoreal"
+                                | "$shortrealtobits"
+                                | "$bitstoshortreal"
+                        )
+                }
+                _ => true,
+            };
+        });
+        constant
     }
     /// The rule applies to a PACKED vector only. A queue, dynamic, unpacked
     /// or associative array, and a string, take variable slice bounds
@@ -1288,25 +1347,19 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
                 for x in stmts {
                     if let StatementKind::ParamDecl { declarators, .. } = &x.kind {
                         for d in declarators {
+                            if let Some(init) = &d.init
+                                && reads_time(init)
+                            {
+                                return Err(span_error(elab, init.span,
+                                    "a block parameter cannot depend on simulation time (IEEE 1800-2023 §11.2.1, §20.3)"));
+                            }
                             // An unresolved initializer cannot prove that a
                             // select is constant, even when an outer name is.
-                            let init = d.init.as_ref();
-                            let v = init.and_then(|e| const_value(e, &inner, elab));
-                            // silimate: unless it names no variable: then the
-                            // parameter is constant, only not folded here
-                            // (`int'(R)` of a real `R`), and any value will do
-                            // (§6.20.1, §11.5.1)
-                            let v = v.or_else(|| {
-                                let mut variable = false;
-                                for_each_sub_expr(init?, &mut |x| {
-                                    if let ExprKind::Ident(h) = &x.kind {
-                                        let n = &h.path[0].name.name;
-                                        variable |= h.path.len() == 1
-                                            && !inner.contains_key(n)
-                                            && elab.signals.contains_key(n);
-                                    }
-                                });
-                                (!variable).then_some(1)
+                            // For a constant without an integer value any
+                            // value will do: only constancy is checked here.
+                            let v = d.init.as_ref().and_then(|e| {
+                                const_value(e, &inner, elab)
+                                    .or_else(|| is_constant(e, &inner, elab).then_some(0))
                             });
                             if let Some(v) = v {
                                 let mut value = Value::from_u64(v as u64, 64);
@@ -1852,9 +1905,13 @@ pub(super) fn validate_final_method_overrides(elab: &ElaboratedModule) -> Result
         if let Some(parent_name) = &cdef.extends {
             if let Some(parent) = elab.classes.get(parent_name) {
                 if parent.is_final {
-                    return Err(format!(
-                        "Class '{}' extends `final` class '{}' (IEEE 1800-2023 §8.20.5)",
-                        cname, parent_name
+                    return Err(span_error(
+                        elab,
+                        cdef.span,
+                        &format!(
+                            "Class '{}' extends `final` class '{}' (IEEE 1800-2023 §8.20.5)",
+                            cname, parent_name
+                        ),
                     ));
                 }
             }
@@ -1865,23 +1922,76 @@ pub(super) fn validate_final_method_overrides(elab: &ElaboratedModule) -> Result
         let mut cur = cdef.extends.clone();
         while let Some(parent_name) = cur {
             if !visited.insert(parent_name.clone()) {
-                return Err(format!(
-                    "Circular class inheritance involving '{}' (IEEE 1800-2023 §8.13)",
-                    cname
+                return Err(span_error(
+                    elab,
+                    cdef.span,
+                    &format!(
+                        "Circular class inheritance involving '{}' (IEEE 1800-2023 §8.13)",
+                        cname
+                    ),
                 ));
             }
             let Some(parent) = elab.classes.get(&parent_name) else {
                 break;
             };
             for (mname, pmethod) in parent.methods.iter() {
-                if method_is_final(pmethod) && cdef.methods.contains_key(mname) {
-                    return Err(format!(
-                        "Class '{}' overrides `:final` method '{}' from ancestor '{}' (IEEE 1800-2023 §8.20.5)",
-                        cname, mname, parent_name
+                if method_is_final(pmethod)
+                    && let Some(cm) = cdef.methods.get(mname)
+                {
+                    return Err(span_error(
+                        elab,
+                        cm.span,
+                        &format!(
+                            "Class '{}' overrides `:final` method '{}' from ancestor '{}' (IEEE 1800-2023 §8.20.5)",
+                            cname, mname, parent_name
+                        ),
                     ));
                 }
             }
             cur = parent.extends.clone();
+        }
+    }
+    Ok(())
+}
+
+/// IEEE 1800-2017 §28.8: "The bidirectional terminals of the pass switches
+/// shall be connected only to scalar nets or bit-selects of vector nets."
+/// A part-select (constant or indexed) as a `tran`/`tranif` terminal is
+/// therefore illegal and must be diagnosed, not silently dropped by
+/// `resolve_bidirectional_switches`. A whole vector net and a concatenation
+/// of scalar nets/bit-selects stay accepted, as they are today.
+pub(super) fn validate_tran_switch_terminals(elab: &ElaboratedModule, gi: &GateInstantiation) -> Result<(), String> {
+    use crate::ast::expr::{ExprKind, Expression};
+
+    fn check_terminal(elab: &ElaboratedModule, e: &Expression) -> Result<(), String> {
+        match &e.kind {
+            ExprKind::RangeSelect(_) => Err(span_error(
+                elab,
+                e.span,
+                "a part-select is not a legal bidirectional terminal of a pass \
+                 switch; the terminals shall be connected only to scalar nets \
+                 or bit-selects of vector nets (IEEE 1800-2017 §28.8)",
+            )),
+            ExprKind::Paren(inner) => check_terminal(elab, inner),
+            ExprKind::Concatenation(parts) => {
+                for part in parts {
+                    check_terminal(elab, part)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    // Check the written terminal before port substitution or gate expansion.
+    // §28.3.6 distributes a vector connection across an array of primitives.
+    if is_tran_switch(&gi.gate_type) {
+        for inst in &gi.instances {
+            if inst.dimensions.is_empty() {
+                for term in inst.terminals.iter().take(2) {
+                    check_terminal(elab, term)?;
+                }
+            }
         }
     }
     Ok(())

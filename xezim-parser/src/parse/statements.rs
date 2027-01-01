@@ -137,6 +137,7 @@ impl<'a> Parser<'a> {
                                             forward_kind:
                                                 crate::ast::decl::ForwardTypedefKind::None,
                                             iface_selects: Vec::new(),
+                                            visibility: None,
                                             decl: crate::ast::binding::Bound::UNSET,
                                         },
                                     )),
@@ -2455,19 +2456,39 @@ impl<'a> Parser<'a> {
     /// §16.17 `expect (@(clk) b0 ##d1 b1 ...) pass else fail;` BLOCKS the
     /// process: one attempt starts at the next clocking event and the
     /// statement completes when that attempt passes or fails. A property that
-    /// is a fixed-delay chain of boolean expressions is lowered here to the
-    /// equivalent procedural wait-and-check sequence. Any other shape (no
-    /// explicit clock, `disable iff`, ranges, repetition, sampled-value
-    /// functions, implication) returns `None` and keeps the assertion form.
+    /// is a chain of boolean expressions separated by constant cycle delays
+    /// is lowered here to the equivalent procedural wait-and-check sequence.
+    /// A delay RANGE (`##[lo:hi]`, `##[lo:$]`, `##[*]`, `##[+]`) is lowered
+    /// only on the LAST boolean: the check retries each cycle until it holds
+    /// or the range is exhausted. A range earlier in the chain would need
+    /// backtracking (a later boolean failing can be rescued by a later match
+    /// of the ranged one), so that shape returns `None`. Any other shape (no
+    /// explicit clock, `disable iff`, repetition, sampled-value functions,
+    /// implication) also returns `None` and keeps the assertion form.
     fn lower_expect(a: &AssertionStatement, span: crate::ast::Span) -> Option<Statement> {
         let ExprKind::SvaClocked(bx_sva_clocked) = &a.expr.kind else {
             return None;
         };
         let (events, body) = (&bx_sva_clocked.events, &bx_sva_clocked.body);
-        let mut steps: Vec<(u64, Expression)> = Vec::new();
-        let mut pending = 0u64;
-        if !Self::expect_steps(body, &mut steps, &mut pending) || pending != 0 || steps.is_empty() {
+        // (earliest cycles before, latest cycles before or None for `$`, bool)
+        let mut steps: Vec<(u64, Option<u64>, Expression)> = Vec::new();
+        let mut pending = (0u64, Some(0u64));
+        if !Self::expect_steps(body, &mut steps, &mut pending)
+            || pending != (0, Some(0))
+            || steps.is_empty()
+        {
             return None;
+        }
+        // Only the last step may carry a true range, and a bounded range is
+        // unrolled, so cap its width.
+        let last = steps.len() - 1;
+        for (i, (lo, hi, _)) in steps.iter().enumerate() {
+            match hi {
+                Some(hi) if hi < lo => return None,
+                Some(hi) if hi > lo && (i != last || hi - lo > 4096) => return None,
+                None if i != last => return None,
+                _ => {}
+            }
         }
         let stmt = |kind: StatementKind| Statement::new(kind, span);
         let wait = stmt(StatementKind::TimingControl {
@@ -2492,32 +2513,75 @@ impl<'a> Parser<'a> {
                 span,
             )))
         });
+        let repeat_wait = |n: u64| {
+            let count = Expression::new(
+                ExprKind::Number(Box::new(NumberLiteral::Integer {
+                    size: None,
+                    signed: false,
+                    base: NumberBase::Decimal,
+                    value: n.to_string(),
+                    cached_val: crate::ast::cache::LiteralCache::new(None),
+                })),
+                span,
+            );
+            stmt(StatementKind::Repeat {
+                count,
+                body: Box::new(wait.clone()),
+            })
+        };
         let mut inner = pass;
-        for (delay, cond) in steps.into_iter().rev() {
-            inner = stmt(StatementKind::If {
-                unique_priority: None,
-                condition: cond,
-                then_stmt: Box::new(inner),
-                else_stmt: Some(Box::new(fail.clone())),
-            });
-            if delay > 0 {
-                let count = Expression::new(
-                    ExprKind::Number(Box::new(NumberLiteral::Integer {
-                        size: None,
-                        signed: false,
-                        base: NumberBase::Decimal,
-                        value: delay.to_string(),
-                        cached_val: crate::ast::cache::LiteralCache::new(None),
-                    })),
-                    span,
-                );
-                let cycles = stmt(StatementKind::Repeat {
-                    count,
-                    body: Box::new(wait.clone()),
-                });
+        for (lo, hi, cond) in steps.into_iter().rev() {
+            inner = match hi {
+                // Fixed delay: check once.
+                Some(hi) if hi == lo => stmt(StatementKind::If {
+                    unique_priority: None,
+                    condition: cond,
+                    then_stmt: Box::new(inner),
+                    else_stmt: Some(Box::new(fail.clone())),
+                }),
+                // Bounded range on the last boolean: retry each cycle.
+                Some(hi) => {
+                    let mut chain = stmt(StatementKind::If {
+                        unique_priority: None,
+                        condition: cond.clone(),
+                        then_stmt: Box::new(inner.clone()),
+                        else_stmt: Some(Box::new(fail.clone())),
+                    });
+                    for _ in lo..hi {
+                        chain = stmt(StatementKind::If {
+                            unique_priority: None,
+                            condition: cond.clone(),
+                            then_stmt: Box::new(inner.clone()),
+                            else_stmt: Some(Box::new(stmt(StatementKind::SeqBlock {
+                                name: None,
+                                stmts: vec![wait.clone(), chain].into(),
+                            }))),
+                        });
+                    }
+                    chain
+                }
+                // Unbounded range on the last boolean: retry until it holds.
+                // The action belongs to the user's enclosing loop. Run it
+                // outside the synthetic loop so break and continue keep their target.
+                None => {
+                    let retry = stmt(StatementKind::Forever {
+                        body: Box::new(stmt(StatementKind::If {
+                            unique_priority: None,
+                            condition: cond,
+                            then_stmt: Box::new(stmt(StatementKind::Break)),
+                            else_stmt: Some(Box::new(wait.clone())),
+                        })),
+                    });
+                    stmt(StatementKind::SeqBlock {
+                        name: None,
+                        stmts: vec![retry, inner].into(),
+                    })
+                }
+            };
+            if lo > 0 {
                 inner = stmt(StatementKind::SeqBlock {
                     name: None,
-                    stmts: vec![cycles, inner].into(),
+                    stmts: vec![repeat_wait(lo), inner].into(),
                 });
             }
         }
@@ -2527,10 +2591,39 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Flatten `b0 ##d1 b1 ##d2 b2` (as parsed: `SeqAnd` over `HashHash`
-    /// nodes) into `(cycles-before, boolean)` steps. False for anything that
-    /// is not a constant-delay chain of plain boolean expressions.
-    fn expect_steps(e: &Expression, out: &mut Vec<(u64, Expression)>, pending: &mut u64) -> bool {
+    /// Flatten `b0 ##d1 b1 ##[lo:hi] b2` (as parsed: `SeqAnd` over
+    /// `HashHash` nodes) into `(earliest, latest, boolean)` steps, where a
+    /// fixed delay `##d` is `(d, Some(d))` and `##[lo:$]` is `(lo, None)`.
+    /// False for anything that is not a constant-delay chain of plain
+    /// boolean expressions.
+    fn expect_steps(
+        e: &Expression,
+        out: &mut Vec<(u64, Option<u64>, Expression)>,
+        pending: &mut (u64, Option<u64>),
+    ) -> bool {
+        fn const_u64(e: &Expression) -> Option<u64> {
+            use crate::ast::expr::{NumberBase, NumberLiteral};
+            let ExprKind::Number(bx_number) = &e.kind else {
+                return None;
+            };
+            let NumberLiteral::Integer { value, base, size, signed, .. } = &**bx_number else {
+                return None;
+            };
+            let radix = match base {
+                NumberBase::Binary => 2,
+                NumberBase::Octal => 8,
+                NumberBase::Decimal => 10,
+                NumberBase::Hex => 16,
+            };
+            let mut n = u64::from_str_radix(&value.replace('_', ""), radix).ok()?;
+            if let Some(width @ 1..=64) = *size {
+                n &= u64::MAX >> (64 - width);
+                if *signed && n >> (width - 1) != 0 {
+                    return None;
+                }
+            }
+            Some(n)
+        }
         match &e.kind {
             ExprKind::Binary {
                 op: BinaryOp::SeqAnd,
@@ -2542,23 +2635,42 @@ impl<'a> Parser<'a> {
                 left,
                 right,
             } => {
-                let ExprKind::Number(bx_number4) = &left.kind else {
-                    return false;
+                let (lo, hi) = match &left.kind {
+                    ExprKind::Range(range_lo, range_hi) => {
+                        let Some(lo) = const_u64(range_lo) else {
+                            return false;
+                        };
+                        let hi = match &range_hi.kind {
+                            ExprKind::Dollar => None,
+                            _ => match const_u64(range_hi) {
+                                Some(hi) => Some(hi),
+                                None => return false,
+                            },
+                        };
+                        (lo, hi)
+                    }
+                    _ => match const_u64(left) {
+                        Some(n) => (n, Some(n)),
+                        None => return false,
+                    },
                 };
-                let crate::ast::expr::NumberLiteral::Integer { value, .. } = &**bx_number4 else {
-                    return false;
+                let Some(sum) = pending.0.checked_add(lo) else { return false };
+                pending.0 = sum;
+                pending.1 = match (pending.1, hi) {
+                    (Some(a), Some(b)) => {
+                        let Some(sum) = a.checked_add(b) else { return false };
+                        Some(sum)
+                    },
+                    _ => None,
                 };
-                let Ok(n) = value.replace('_', "").parse::<u64>() else {
-                    return false;
-                };
-                *pending += n;
                 Self::expect_steps(right, out, pending)
             }
             ExprKind::Paren(inner) if !Self::expect_bool(inner) => {
                 Self::expect_steps(inner, out, pending)
             }
             _ if Self::expect_bool(e) => {
-                out.push((std::mem::take(pending), e.clone()));
+                let (lo, hi) = std::mem::replace(pending, (0, Some(0)));
+                out.push((lo, hi, e.clone()));
                 true
             }
             _ => false,
@@ -2640,15 +2752,28 @@ impl<'a> Parser<'a> {
         Statement::new(StatementKind::RandCase { items }, span)
     }
 
-    /// `randsequence ( name ) production_list endsequence`.
-    /// Lowered by recursively expanding `name`. Productions are kept in a map.
+    /// `randsequence ( [name] ) production_list endsequence` (§18.17,
+    /// Syntax 18-13: the production identifier is optional; when omitted
+    /// the first production is the entry production).
+    /// Lowered by recursively expanding the entry production.
     fn parse_randsequence(&mut self) -> Statement {
         let start = self.current_span().start;
+        // §18.17.7 implicit value names are scoped to one production of
+        // this randsequence; save any enclosing production's set (a
+        // randsequence inside a code block) and restore it afterwards.
+        let saved_rs_values = std::mem::take(&mut self.rs_values);
         self.expect(TokenKind::KwRandsequence);
         let main_name = if self.eat(TokenKind::LParen).is_some() {
-            let id = self.parse_identifier();
-            self.expect(TokenKind::RParen);
-            id.name
+            if self.at(TokenKind::RParen) {
+                self.bump();
+                // Omitted identifier: resolved to the first production
+                // below (the `first_name` fallback).
+                String::new()
+            } else {
+                let id = self.parse_identifier();
+                self.expect(TokenKind::RParen);
+                id.name
+            }
         } else {
             "main".to_string()
         };
@@ -2710,6 +2835,10 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(TokenKind::RParen);
             }
+            // Value names referenced anywhere in this production — direct
+            // items and items nested in if/case/repeat arms alike — stay
+            // visible to its later code blocks (§18.17.7).
+            self.rs_values.clear();
             let alt = if self.eat(TokenKind::Colon).is_some() {
                 let a = self.parse_rs_alt();
                 a
@@ -2725,6 +2854,7 @@ impl<'a> Parser<'a> {
             prods.insert(pname, RsProduction { return_type, params, alt });
         }
         self.expect(TokenKind::KwEndsequence);
+        self.rs_values = saved_rs_values;
         let span = self.span_from(start);
         let main = if prods.contains_key(&main_name) {
             main_name
@@ -2760,7 +2890,7 @@ impl<'a> Parser<'a> {
     fn parse_rs_alt(&mut self) -> RsAlt {
         let mut alts = Vec::new();
         loop {
-            let seq = self.parse_rs_seq();
+            let mut seq = self.parse_rs_seq();
             let weight = if self.eat(TokenKind::ColonAssign).is_some() {
                 // §18.17.1: `|` separates ALTERNATIVES here, so the weight must
                 // not be parsed as a bitwise-OR expression — bind tighter than
@@ -2770,6 +2900,14 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            // §18.17.1: `rs_rule ::= rs_production_list [:= weight
+            // [rs_code_block]]` — the code block after a weight belongs to
+            // this alternative (`add := 5 {return "+";}`, §18.17.7). It was
+            // left unconsumed, so the return never executed and the
+            // following tokens desynced the production list.
+            if weight.is_some() && self.at(TokenKind::LBrace) {
+                seq.items.push(self.parse_rs_prod());
+            }
             alts.push((seq, weight));
             if self.eat(TokenKind::BitOr).is_none() {
                 break;
@@ -2778,9 +2916,76 @@ impl<'a> Parser<'a> {
         RsAlt { alts }
     }
 
+    /// True when the tokens ahead start the next production definition
+    /// (`[data_type] name [(params)] :`, §18.17) rather than another
+    /// production item of the rule being parsed. A compound item (`case`,
+    /// `if`, `repeat`) is not terminated by `;`, so without this stop
+    /// `S: case (d) 1: D; endcase D: {…};` reads the `D:` definition as a
+    /// further item of `S` and `D` is never defined — the case arm then
+    /// expands to nothing (§18.17.3).
+    fn at_rs_production_def(&self) -> bool {
+        let mut i = 0;
+        if self.is_data_type_keyword() {
+            // Return type: keyword, optional signing and packed dimensions.
+            i = 1;
+            loop {
+                match self.peek_kind_n(i) {
+                    TokenKind::KwSigned | TokenKind::KwUnsigned => i += 1,
+                    TokenKind::LBracket => {
+                        let mut depth = 0usize;
+                        loop {
+                            match self.peek_kind_n(i) {
+                                TokenKind::LBracket => depth += 1,
+                                TokenKind::RBracket => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        i += 1;
+                                        break;
+                                    }
+                                }
+                                TokenKind::Eof => return false,
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        } else if self.at(TokenKind::Identifier)
+            && self.peek_kind() == TokenKind::Identifier
+        {
+            // Typedef return type: `my_t name : …`.
+            i = 1;
+        }
+        if self.peek_kind_n(i) != TokenKind::Identifier {
+            return false;
+        }
+        i += 1;
+        if self.peek_kind_n(i) == TokenKind::LParen {
+            // Parameter list of the definition.
+            let mut depth = 0usize;
+            loop {
+                match self.peek_kind_n(i) {
+                    TokenKind::LParen => depth += 1,
+                    TokenKind::RParen => {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    TokenKind::Eof => return false,
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        self.peek_kind_n(i) == TokenKind::Colon
+    }
+
     fn parse_rs_seq(&mut self) -> RsSeq {
         let mut items = Vec::new();
-        let mark = self.rs_values.len();
         loop {
             match self.current_kind() {
                 TokenKind::BitOr
@@ -2794,14 +2999,32 @@ impl<'a> Parser<'a> {
                 | TokenKind::KwElse => break,
                 _ => {}
             }
+            if self.at_rs_production_def() {
+                break;
+            }
             let item = self.parse_rs_prod();
             if let RsProd::Ref(name, _) = &item {
                 self.rs_values.push(name.clone());
             }
             items.push(item);
         }
-        self.rs_values.truncate(mark);
         RsSeq { items }
+    }
+
+    /// One production item as an alternative. `rs_if_else` (§18.17.2) and
+    /// `rs_repeat` (§18.17.4) each take a single `production_item`, so
+    /// items after it belong to the enclosing rule: in
+    /// `if (c) d(5) else d(20) {x = d[1];}` the code block runs after the
+    /// whole if/else, and in `repeat (3) C B {…}` only `C` repeats.
+    /// Parsing a full sequence for the arm swallowed those items into it.
+    fn parse_rs_item_alt(&mut self) -> RsAlt {
+        let item = self.parse_rs_prod();
+        if let RsProd::Ref(name, _) = &item {
+            self.rs_values.push(name.clone());
+        }
+        RsAlt {
+            alts: vec![(RsSeq { items: vec![item] }, None)],
+        }
     }
 
     fn parse_rs_prod(&mut self) -> RsProd {
@@ -2825,9 +3048,9 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::LParen);
                 let cond = self.parse_expression();
                 self.expect(TokenKind::RParen);
-                let then_a = self.parse_rs_alt();
+                let then_a = self.parse_rs_item_alt();
                 let else_a = if self.eat(TokenKind::KwElse).is_some() {
-                    Some(Box::new(self.parse_rs_alt()))
+                    Some(Box::new(self.parse_rs_item_alt()))
                 } else {
                     None
                 };
@@ -2868,7 +3091,7 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::LParen);
                 let n = self.parse_expression();
                 self.expect(TokenKind::RParen);
-                let body = self.parse_rs_alt();
+                let body = self.parse_rs_item_alt();
                 RsProd::Repeat(n, Box::new(body))
             }
             TokenKind::KwRand => {
@@ -3264,12 +3487,104 @@ fn rs_name(name: &str, span: crate::ast::Span) -> Expression {
     })), span)
 }
 
-fn expand_alt(prods: &ProdMap, alt: &RsAlt, depth: &mut RsDepth, span: crate::ast::Span, result: Option<&Expression>) -> Statement {
+/// §18.17.7 implicit value variables of one production alternative:
+/// "Within each production, a variable of the same name is implicitly
+/// declared for each production that returns a value. … If the same
+/// production appears multiple times, then a one-dimensional array that
+/// starts at 1 is implicitly declared." Occurrences nested in `if`/`case`/
+/// `repeat` arms count too — `if (c) d(5) else d(20) {x = d[1]; y = d[2];}`
+/// declares `d[1:2]` in the enclosing production — so counting and index
+/// assignment walk the whole alternative in syntactic order and the
+/// declaration is emitted at its head.
+struct RsImplicit {
+    /// (production name, occurrence count) in first-occurrence order.
+    counts: Vec<(String, usize)>,
+    /// Next occurrence index to assign, per production name.
+    next: HashMap<String, usize>,
+}
+
+impl RsImplicit {
+    fn count_seq(prods: &ProdMap, seq: &RsSeq, counts: &mut Vec<(String, usize)>) {
+        for item in &seq.items {
+            Self::count_prod(prods, item, counts);
+        }
+    }
+
+    fn count_alt(prods: &ProdMap, alt: &RsAlt, counts: &mut Vec<(String, usize)>) {
+        for (seq, _) in &alt.alts {
+            Self::count_seq(prods, seq, counts);
+        }
+    }
+
+    fn count_prod(prods: &ProdMap, item: &RsProd, counts: &mut Vec<(String, usize)>) {
+        match item {
+            RsProd::Ref(name, _) => {
+                if prods.get(name).is_some_and(|p| p.return_type.is_some()) {
+                    match counts.iter_mut().find(|(n, _)| n == name) {
+                        Some((_, c)) => *c += 1,
+                        None => counts.push((name.clone(), 1)),
+                    }
+                }
+            }
+            RsProd::If(_, then_a, else_a) => {
+                Self::count_alt(prods, then_a, counts);
+                if let Some(else_a) = else_a {
+                    Self::count_alt(prods, else_a, counts);
+                }
+            }
+            RsProd::Case(_, items, default) => {
+                for (_, alt) in items {
+                    Self::count_alt(prods, alt, counts);
+                }
+                if let Some(default) = default {
+                    Self::count_alt(prods, default, counts);
+                }
+            }
+            RsProd::Repeat(_, body) => Self::count_alt(prods, body, counts),
+            // `rand join` items keep their previous behaviour (no implicit
+            // value assignment), so they are not counted here either.
+            RsProd::Block(_) | RsProd::RandJoin(..) | RsProd::Break | RsProd::Return => {}
+        }
+    }
+
+    /// The implicit variable (or array element) the next occurrence of
+    /// `name` assigns its return value to; `None` for a production that
+    /// returns no value or was not counted in this alternative.
+    fn output(&mut self, name: &str, span: crate::ast::Span) -> Option<Expression> {
+        let count = self.counts.iter().find(|(n, _)| n == name).map(|(_, c)| *c)?;
+        let index = self.next.entry(name.to_string()).or_insert(0);
+        *index += 1;
+        if *index > count {
+            return None;
+        }
+        let target = rs_name(name, span);
+        Some(if count == 1 {
+            target
+        } else {
+            Expression::new(
+                ExprKind::Index {
+                    expr: Box::new(target),
+                    index: Box::new(rs_integer(*index, span)),
+                },
+                span,
+            )
+        })
+    }
+}
+
+fn expand_alt(
+    prods: &ProdMap,
+    alt: &RsAlt,
+    depth: &mut RsDepth,
+    span: crate::ast::Span,
+    result: Option<&Expression>,
+    mut implicit: Option<&mut RsImplicit>,
+) -> Statement {
     // §18.17.1: one alternative is chosen at RUNTIME, weighted by its `:= w`
     // (default 1). A single alternative needs no draw. (This used to pick the
     // first non-zero-weight alternative at parse time — never random.)
     if alt.alts.len() == 1 {
-        return expand_seq(prods, &alt.alts[0].0, depth, span, result);
+        return expand_seq(prods, &alt.alts[0].0, depth, span, result, implicit);
     }
     let one = |sp| {
         Expression::new(
@@ -3283,14 +3598,18 @@ fn expand_alt(prods: &ProdMap, alt: &RsAlt, depth: &mut RsDepth, span: crate::as
             sp,
         )
     };
-    let items: Vec<(Expression, Statement)> = alt
-        .alts
-        .iter()
-        .map(|(seq, w)| {
-            let body = expand_seq(prods, seq, depth, span, result);
-            (w.clone().unwrap_or_else(|| one(span)), body)
-        })
-        .collect();
+    let mut items: Vec<(Expression, Statement)> = Vec::new();
+    for (seq, w) in &alt.alts {
+        let body = expand_seq(
+            prods,
+            seq,
+            depth,
+            span,
+            result,
+            implicit.as_mut().map(|s| &mut **s),
+        );
+        items.push((w.clone().unwrap_or_else(|| one(span)), body));
+    }
     if items.is_empty() {
         return Statement::new(StatementKind::Null, span);
     }
@@ -3303,52 +3622,49 @@ fn expand_seq(
     depth: &mut RsDepth,
     span: crate::ast::Span,
     result: Option<&Expression>,
+    implicit: Option<&mut RsImplicit>,
 ) -> Statement {
-    let mut counts = HashMap::new();
-    for item in &seq.items {
-        if let RsProd::Ref(name, _) = item
-            && prods.get(name).is_some_and(|p| p.return_type.is_some())
-        {
-            *counts.entry(name.as_str()).or_insert(0usize) += 1;
-        }
-    }
-    let mut indices = HashMap::new();
+    // The head of a production alternative (`implicit` is `None`) declares
+    // its implicit value variables; a nested arm sequence shares the
+    // enclosing alternative's state so its occurrences assign into them.
+    let mut owned;
     let mut stmts = Vec::new();
-    for item in &seq.items {
-        let mut output = None;
-        if let RsProd::Ref(name, _) = item
-            && let Some(&count) = counts.get(name.as_str())
-        {
-            let index = indices.entry(name.as_str()).or_insert(0usize);
-            *index += 1;
-            if *index == 1 {
-                let ranges = if count == 1 {
+    let state = match implicit {
+        Some(state) => state,
+        None => {
+            let mut counts = Vec::new();
+            RsImplicit::count_seq(prods, seq, &mut counts);
+            for (name, count) in &counts {
+                let ranges = if *count == 1 {
                     Vec::new()
                 } else {
                     vec![crate::ast::types::UnpackedDimension::Range {
                         left: Box::new(rs_integer(1, span)),
-                        right: Box::new(rs_integer(count, span)),
+                        right: Box::new(rs_integer(*count, span)),
                         span,
                     }]
                 };
-                stmts.push(rs_local(prods[name].return_type.clone().unwrap(), name.clone(), ranges, span));
+                stmts.push(rs_local(
+                    prods[name].return_type.clone().unwrap(),
+                    name.clone(),
+                    ranges,
+                    span,
+                ));
             }
-            let target = rs_name(name, span);
-            output = Some(if count == 1 {
-                target
-            } else {
-                Expression::new(ExprKind::Index {
-                    expr: Box::new(target),
-                    index: Box::new(rs_integer(*index, span)),
-                }, span)
-            });
+            owned = RsImplicit {
+                counts,
+                next: HashMap::new(),
+            };
+            &mut owned
         }
-        stmts.push(expand_prod(prods, item, depth, span, result, output));
+    };
+    for item in &seq.items {
+        stmts.push(expand_prod(prods, item, depth, span, result, Some(&mut *state)));
     }
     Statement::new(StatementKind::SeqBlock { name: None, stmts: stmts.into() }, span)
 }
 
-fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut RsDepth, span: crate::ast::Span, result: Option<&Expression>, output: Option<Expression>) -> Statement {
+fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut RsDepth, span: crate::ast::Span, result: Option<&Expression>, mut implicit: Option<&mut RsImplicit>) -> Statement {
     match p {
         RsProd::Block(s) => {
             let mut s = s.clone();
@@ -3359,6 +3675,9 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut RsDepth, span: crate::as
             let Some(prod) = prods.get(name) else {
                 return Statement::new(StatementKind::Null, span);
             };
+            let output = implicit
+                .as_mut()
+                .and_then(|state| state.output(name, span));
             let slot_name = format!("$__rs_result_{}_{}", span.start, depth.level);
             let slot = output.as_ref().map(|_| rs_name(&slot_name, span));
             let body = expand_rs_ref(prods, name, depth, span, slot.as_ref());
@@ -3404,10 +3723,10 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut RsDepth, span: crate::as
             }
         }
         RsProd::If(cond, then_a, else_a) => {
-            let then_s = expand_alt(prods, then_a, depth, span, result);
+            let then_s = expand_alt(prods, then_a, depth, span, result, implicit.as_mut().map(|s| &mut **s));
             let else_s = else_a
                 .as_ref()
-                .map(|a| Box::new(expand_alt(prods, a, depth, span, result)));
+                .map(|a| Box::new(expand_alt(prods, a, depth, span, result, implicit.as_mut().map(|s| &mut **s))));
             Statement::new(
                 StatementKind::If {
                     unique_priority: None,
@@ -3419,22 +3738,36 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut RsDepth, span: crate::as
             )
         }
         RsProd::Case(head, items, default) => {
-            let mut case_items: Vec<CaseItem> = items
-                .iter()
-                .map(|(pats, alt)| CaseItem {
+            let mut case_items: Vec<CaseItem> = Vec::new();
+            for (pats, alt) in items {
+                case_items.push(CaseItem {
                     patterns: pats.clone(),
                     is_default: false,
-                    stmt: expand_alt(prods, alt, depth, span, result),
+                    stmt: expand_alt(
+                        prods,
+                        alt,
+                        depth,
+                        span,
+                        result,
+                        implicit.as_mut().map(|s| &mut **s),
+                    ),
                     span,
                     pattern: None,
                     guard: None,
-                })
-                .collect();
+                });
+            }
             if let Some(d) = default {
                 case_items.push(CaseItem {
                     patterns: Vec::new(),
                     is_default: true,
-                    stmt: expand_alt(prods, d, depth, span, result),
+                    stmt: expand_alt(
+                        prods,
+                        d,
+                        depth,
+                        span,
+                        result,
+                        implicit.as_mut().map(|s| &mut **s),
+                    ),
                     span,
                     pattern: None,
                     guard: None,
@@ -3451,7 +3784,7 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut RsDepth, span: crate::as
             )
         }
         RsProd::Repeat(n, body) => {
-            let b = expand_alt(prods, body, depth, span, result);
+            let b = expand_alt(prods, body, depth, span, result, implicit.as_mut().map(|s| &mut **s));
             Statement::new(
                 StatementKind::Repeat {
                     count: n.clone(),
@@ -3481,7 +3814,7 @@ fn expand_rs_ref(
         depth.level += 1;
         depth.recursive += u32::from(recursive);
         depth.open.push(name.to_string());
-        let body = expand_alt(prods, &prod.alt, depth, span, result);
+        let body = expand_alt(prods, &prod.alt, depth, span, result, None);
         depth.open.pop();
         depth.level -= 1;
         Statement::new(StatementKind::RsAction { body: Box::new(body) }, span)

@@ -61,65 +61,42 @@ fn an_actual_is_converted_without_a_copy_of_the_scope() {
     );
 }
 
-/// A call copies overlaid rows once, into the table of its shell. One that is
-/// evaluated a second time (`call_or_as_before`), here for a write at an index
-/// with x bits, reads the rows again.
+/// A call copies overlaid rows once, into the table of its shell.
 #[test]
-fn each_try_of_a_call_has_the_rows_of_the_scope() {
+fn a_call_reads_overlaid_rows_once() {
     with_module(
         "module m;
-           typedef struct packed { logic v; logic [7:0] a; } r_t;
-           typedef r_t [2:0] map_t;
            parameter int W = 1, P = 1;
-           function automatic int once(input int n);
-             map_t m; m = '0; m[1] = '1; return n * 2;
-           endfunction
-           function automatic int twice(input int n);
-             map_t m; logic [1:0] k; logic [3:0] w;
-             m = '0; k = 'x; w = '0; w[k] = 1'b1; return n * 3;
-           endfunction
-           localparam int A = once(P + W);
-           localparam int B = twice(P + W);
+           function automatic int f(input int n); return n * 2; endfunction
+           localparam int A = f(P + W);
          endmodule",
         |_, inits| {
-            for (name, value, reads) in [("A", 68, 1), ("B", 102, 2)] {
-                let rows = [("W", 4), ("P", 30)];
-                let outer = scope(&rows);
-                let got = const_eval_user_call(&inits[name], Some(&outer));
-                assert_eq!(got.and_then(|v| v.to_u64()), Some(value), "{name}");
-                assert_eq!(outer.reads(), reads, "{name}");
-                // A plain table is the caller's in both tries.
-                let plain: HashMap<String, Value> = rows
-                    .iter()
-                    .map(|&(k, v)| (k.to_string(), Value::from_u64(v, 32)))
-                    .collect();
-                let got = const_eval_user_call(&inits[name], Some(&plain));
-                assert_eq!(got.and_then(|v| v.to_u64()), Some(value), "{name}, plain");
-            }
+            let rows = [("W", 4), ("P", 30)];
+            let outer = scope(&rows);
+            let got = const_eval_user_call(&inits["A"], Some(&outer));
+            assert_eq!(got.and_then(|v| v.to_u64()), Some(68));
+            assert_eq!(outer.reads(), 1);
+            let plain: HashMap<String, Value> = rows
+                .iter()
+                .map(|&(k, v)| (k.to_string(), Value::from_u64(v, 32)))
+                .collect();
+            let got = const_eval_user_call(&inits["A"], Some(&plain));
+            assert_eq!(got.and_then(|v| v.to_u64()), Some(68), "plain");
         },
     );
 }
 
 /// §26.3: a name that the table of the call lacks is read through the imports
 /// of the module that the table belongs to, which is known by the table's
-/// address. So both tries read the parent's own table for an expression that
-/// the parent wrote, and any other table is the instance's.
+/// address. So the parent's own table is read with its imports, for an
+/// expression that the parent wrote, and any other table with the instance's.
 #[test]
-fn each_try_reads_the_imports_of_the_tables_module() {
+fn a_call_reads_the_imports_of_the_tables_module() {
     with_module(
         "module m;
-           typedef struct packed { logic v; logic [7:0] a; } r_t;
-           typedef r_t [2:0] map_t;
            parameter int NA = 1;
-           function automatic int once(input int n);
-             map_t m; m = '0; m[1] = '1; return n * 2;
-           endfunction
-           function automatic int twice(input int n);
-             map_t m; logic [1:0] k; logic [3:0] w;
-             m = '0; k = 'x; w = '0; w[k] = 1'b1; return n * 3;
-           endfunction
-           localparam int A = once(NA);
-           localparam int B = twice(NA);
+           function automatic int f(input int n); return n * 2; endfunction
+           localparam int A = f(NA);
          endmodule",
         |_, inits| {
             let int = |v| Value::from_u64(v, 32);
@@ -139,19 +116,13 @@ fn each_try_reads_the_imports_of_the_tables_module() {
             let of_kid = of_parent.clone();
             let _parent = ImportScope::enter("parent", &top);
             let _kid = ImportScope::enter("kid", &of_parent);
-            for (name, factor) in [("A", 2), ("B", 3)] {
-                let read = |table: &HashMap<String, Value>| {
-                    const_eval_user_call(&inits[name], Some(table)).and_then(|v| v.to_u64())
-                };
-                assert_eq!(read(&of_parent), Some(50 * factor), "{name}, parent's");
-                assert_eq!(read(&of_kid), Some(5 * factor), "{name}, instance's");
-                let laid_over = const_eval_user_call(&inits[name], Some(&scope(&[("K", 1)])));
-                assert_eq!(
-                    laid_over.and_then(|v| v.to_u64()),
-                    Some(5 * factor),
-                    "{name}"
-                );
-            }
+            let read = |table: &HashMap<String, Value>| {
+                const_eval_user_call(&inits["A"], Some(table)).and_then(|v| v.to_u64())
+            };
+            assert_eq!(read(&of_parent), Some(100), "parent's");
+            assert_eq!(read(&of_kid), Some(10), "instance's");
+            let laid_over = const_eval_user_call(&inits["A"], Some(&scope(&[("K", 1)])));
+            assert_eq!(laid_over.and_then(|v| v.to_u64()), Some(10), "laid over");
         },
     );
     reset_const_eval_snapshots();

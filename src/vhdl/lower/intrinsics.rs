@@ -438,7 +438,7 @@ impl<'a> Lw<'a> {
         if self.pk_fns.insert(f.clone()) {
             let _ = write!(
                 self.type_defs,
-                "  function automatic bit [{hi}:0] {f}(bit [{hi}:0] v, longint left, longint right, longint l, longint r, bit dn, string file, int line);\n    bit [{hi}:0] m;\n    longint len, off;\n    len = dn ? left - right + 1 : right - left + 1;\n    if (len <= 0) return {pat};\n    off = vh_sx(left, right, l, r, dn, file, line);\n    if (len >= {n}) return v;\n    m = 0;\n    m = (~m) << (4 * len);\n    return ((v >> (4 * ({n} - off - len))) & ~m) | (m & {pat});\n  endfunction\n",
+                "  function automatic bit [{hi}:0] {f}(bit [{hi}:0] v, longint left, longint right, longint l, longint r, bit dn, string file, int line);\n    bit [{hi}:0] m;\n    longint len, off;\n    len = dn ? left - right + 1 : right - left + 1;\n    if (len <= 0) return {pat};\n    off = vh_ixs(left, right, l, r, dn, file, line);\n    if (len >= {n}) return v;\n    m = 0;\n    m = (~m) << (4 * len);\n    return ((v >> (4 * ({n} - off - len))) & ~m) | (m & {pat});\n  endfunction\n",
                 hi = 4 * n - 1,
                 pat = nib_pat(n, fill),
             );

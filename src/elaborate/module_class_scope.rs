@@ -552,6 +552,22 @@ pub(super) fn class(
         if base.scopes.is_empty() {
             if let Some(to) = target(&base.name.name, prefix, bindings) {
                 base.name.name = to.to_string();
+            } else if let Some(ExprKind::TypeLiteral(dt)) =
+                bindings.get(&type_arg_key(&base.name.name)).map(|e| &e.kind)
+            {
+                if let DataType::TypeReference { name, type_args, .. } = dt.as_ref() {
+                    base.scopes = name.scopes.iter().map(|s| s.name.clone()).collect();
+                    base.name = name.name.clone();
+                    if base.args.is_empty() && !type_args.is_empty() {
+                        base.args = type_args
+                            .iter()
+                            .map(|a| match &a.kind {
+                                ExprKind::TypeLiteral(inner) => ParamValue::Type((**inner).clone()),
+                                _ => ParamValue::Expr(a.clone()),
+                            })
+                            .collect();
+                    }
+                }
             }
         } else if let Some(scope) = base.scopes.first_mut() {
             if let Some(to) = target(&scope.name, prefix, bindings) {
@@ -654,6 +670,29 @@ pub(super) fn class(
     result
 }
 
+/// §6.20.3, §8.13, §23.10: the base of a class can be a type parameter of the
+/// module, whose type in this instance is registered as `prefix` + name.
+pub(super) fn bind_base_type_param(
+    class: &mut ClassDeclaration,
+    prefix: &str,
+    typedefs: &HashMap<String, DataType>,
+) {
+    let Some(base) = &mut class.extends else {
+        return;
+    };
+    let bound = cat2(prefix, &base.name.name);
+    if !base.scopes.is_empty() || !typedefs.contains_key(&bound) {
+        return;
+    }
+    // §8.25, §23.9: a parameter of the class hides the module's.
+    let mut own = HashSet::default();
+    for decl in &class.params {
+        decl_param_names(decl, &mut own);
+    }
+    if !own.contains(&base.name.name) {
+        base.name.name = bound;
+    }
+}
 
 /// §8.3, §23.9: a class declared by an instance sizes its members in
 /// that instance's parameter scope. Keep the class's own parameters for
@@ -729,6 +768,23 @@ pub(super) fn bind_enclosing_dimensions(
     for item in &mut class.items {
         match item {
             ClassItem::Parameter(decl) => bind_param(decl),
+            // §8.23: signatures capture the same enclosing parameters as properties.
+            ClassItem::Method(method) => {
+                let ports = match &mut method.kind {
+                    ClassMethodKind::Function(f) | ClassMethodKind::Extern(f)
+                    | ClassMethodKind::PureVirtual(f) => {
+                        f.return_type = bind_type(&f.return_type);
+                        &mut f.ports
+                    }
+                    ClassMethodKind::Task(t) => &mut t.ports,
+                };
+                for port in ports {
+                    port.data_type = bind_type(&port.data_type);
+                    port.dimensions = rewrite_unpacked_dims_genvar(
+                        &port.dimensions, &values, &names, &interfaces,
+                    );
+                }
+            }
             ClassItem::Property(prop) => {
                 prop.data_type = rewrite_data_type_genvar(&prop.data_type, &values, &names, &interfaces);
                 for decl in &mut prop.declarators {

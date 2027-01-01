@@ -20,13 +20,24 @@ pub(super) fn register_nested_classes(
 ) -> Result<Vec<String>, String> {
     // §8.26.1: an interface class's body may not declare nested classes.
     let outer_base = outer.split('#').next().unwrap_or(outer);
-    if elab.classes.get(outer_base).is_some_and(|o| o.is_interface)
-        && c.items.iter().any(|i| matches!(i, ClassItem::Class(_)))
-    {
-        return Err(format!(
-            "Nested class within interface class '{}' is illegal (IEEE 1800-2023 §8.26.1)",
-            outer_base
-        ));
+    if elab.classes.get(outer_base).is_some_and(|o| o.is_interface) {
+        if let Some(nested_span) = c
+            .items
+            .iter()
+            .find_map(|i| match i {
+                ClassItem::Class(n) => Some(n.span),
+                _ => None,
+            })
+        {
+            return Err(span_error(
+                elab,
+                nested_span,
+                &format!(
+                    "Nested class within interface class '{}' is illegal (IEEE 1800-2023 §8.26.1)",
+                    outer_base
+                ),
+            ));
+        }
     }
     let mut all_scoped: Vec<String> = Vec::new();
     for item in &c.items {
@@ -121,11 +132,18 @@ pub(super) fn register_sva_port_defaults(
     elab: &mut ElaboratedModule,
     key: &str,
     defaults: &[Option<Expression>],
+    types: &[Option<crate::ast::types::DataType>],
 ) {
     if defaults.iter().any(|d| d.is_some()) {
         elab.property_param_defaults
             .insert(key.to_string(), defaults.to_vec());
     } else {
         elab.property_param_defaults.remove(key);
+    }
+    if types.iter().any(|t| t.is_some()) {
+        elab.property_param_types
+            .insert(key.to_string(), types.to_vec());
+    } else {
+        elab.property_param_types.remove(key);
     }
 }

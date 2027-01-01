@@ -289,15 +289,13 @@ pub const COMMON: &str = r#"
     end
     return dn ? l - i : i - l;
   endfunction
-  // The storage offset of slice left..right of an array l..r, both checked.
-  function automatic longint vh_sx(longint left, longint right, longint l, longint r, bit dn, string file, int line);
+  // A non-null slice left..right of an array l..r: the storage offset of
+  // its left element, both ends checked (§8.5).
+  function automatic longint vh_ixs(longint left, longint right, longint l, longint r, bit dn, string file, int line);
     longint off;
-    if (dn ? (left > l || right < r) : (left < l || right > r)) begin
-      off = vh_ix(left, l, r, dn, file, line);
-      void'(vh_ix(right, l, r, dn, file, line));
-      return off;
-    end
-    return dn ? l - left : left - l;
+    off = vh_ix(left, l, r, dn, file, line);
+    void'(vh_ix(right, l, r, dn, file, line));
+    return off;
   endfunction
 "#;
 
@@ -504,7 +502,7 @@ pub const ARRAY_TEMPLATE: &str = r#"
     ELEM t[];
     longint n, off;
     n = dn ? left - right + 1 : right - left + 1;
-    if (n <= 0) return ARR_from(left, dn, t);
+    if (n <= 0) return ARR_mk(left, right, dn, t);
     if (dn != x.dn) vh_fatal($sformatf("slice direction mismatch at %s:%0d", file, line));
     off = vh_ix(left, x.l, x.r, x.dn, file, line);
     void'(vh_ix(right, x.l, x.r, x.dn, file, line));
