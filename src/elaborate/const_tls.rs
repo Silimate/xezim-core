@@ -1583,6 +1583,9 @@ fn drop_packed_dimension(
 /// a type name or a bound on the way does not resolve, and for a whole
 /// unpacked array.
 pub(super) fn decl_member_bits<P: ParamLookup>(e: &Expression, params: Option<&P>) -> Option<i64> {
+    if let Some(shape) = interface_members::operand(e, params) {
+        return decl_shapes::shape_query(&shape, params)?.1;
+    }
     let empty = HashMap::default();
     let params: &dyn ParamLookup = match params {
         Some(params) => params,
