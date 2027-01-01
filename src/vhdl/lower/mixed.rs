@@ -183,6 +183,26 @@ pub(super) struct ForeignOut {
     /// The net of an `inout` port this variable drives: it holds the value
     /// of the signal's VHDL drivers alone (`vh_so`), not the signal's.
     pub drives: Option<String>,
+    /// A part of a port: written with the other parts (`Lw::joined`).
+    pub joined: Option<usize>,
+}
+
+/// The value of one part of an SV input port that is associated in parts.
+#[derive(Clone, Debug)]
+enum JoinedPart {
+    /// The signal of `Lw::fouts` with this index.
+    Signal(usize),
+    /// A static value (SV).
+    Literal(String),
+}
+
+/// An SV input port associated in parts (IEEE 1076-2008 §6.5.7.1): one
+/// variable, written in one assignment, so that SV sees what it would see
+/// of the port as a whole.
+#[derive(Clone, Debug)]
+pub(super) struct Joined {
+    sv: String,
+    parts: Vec<JoinedPart>,
 }
 
 impl<'a> Lw<'a> {
@@ -324,6 +344,7 @@ impl<'a> Lw<'a> {
                         konst: None,
                         decl: false,
                         drives: None,
+                        joined: None,
                     });
                 }
                 // A resolved std_ulogic scalar or vector: a net both sides
@@ -348,6 +369,7 @@ impl<'a> Lw<'a> {
                         konst: None,
                         decl: true,
                         drives: Some(name.clone()),
+                        joined: None,
                     });
                     self.inouts
                         .insert(sig.sig, super::elab::PSEUDO + self.links.len());
@@ -423,6 +445,7 @@ impl<'a> Lw<'a> {
                 konst,
                 decl: true,
                 drives: None,
+                joined: None,
             });
         }
     }
@@ -998,16 +1021,12 @@ impl<'a> Lw<'a> {
                 .find(|x| x.eq_ignore_ascii_case(&info.name))
                 .cloned()
                 .unwrap_or_else(|| sv_ident(&info.name));
-            // The parts of a port from the left: a concatenation (IEEE 1800
-            // §11.4.12).
-            let mut parts = Vec::new();
-            for a in actuals {
-                parts.extend(self.sv_actual(inst, &m, *p, mode, a));
-            }
-            conns.push(match parts.as_slice() {
-                [_, _, ..] => format!(".{}({{{}}})", pname, parts.join(", ")),
-                _ => format!(".{}({})", pname, parts.concat()),
-            });
+            let conn = match actuals.as_slice() {
+                [_, _, ..] => self.sv_parts(inst, &m, *p, mode, actuals),
+                [a] => self.sv_actual(inst, &m, *p, mode, a),
+                [] => None,
+            };
+            conns.push(format!(".{}({})", pname, conn.unwrap_or_default()));
         }
         let label = self.inst_path(inst, &fi.label);
         let ps = if params.is_empty() {
@@ -1025,9 +1044,69 @@ impl<'a> Lw<'a> {
         );
     }
 
+    /// The SV expression that connects the actuals of the parts of port `p`
+    /// of SV module `m`, from the left: one variable or one wire for all of
+    /// them, as for a port that is associated as a whole.
+    fn sv_parts(
+        &mut self,
+        inst: usize,
+        m: &SvModule,
+        p: ObjId,
+        mode: Mode,
+        actuals: &[HExpr],
+    ) -> Option<String> {
+        let net = self.sv_nets;
+        let wires = self.sv_wires.len();
+        let (outs, ins) = (self.fouts.len(), self.fins.len());
+        let mut parts = Vec::new();
+        let mut width = 0;
+        for a in actuals {
+            let k = self.fouts.len();
+            let sv = self.sv_actual(inst, m, p, mode, a)?;
+            parts.push(if self.fouts.len() > k {
+                width += self.fouts[k].bnd.width();
+                JoinedPart::Signal(k)
+            } else {
+                width += match self.d.eval(a) {
+                    Some(Value::Array(v)) => v.elems.len() as i64,
+                    _ => 1,
+                };
+                JoinedPart::Literal(sv)
+            });
+        }
+        // The parts have no variables and wires of their own.
+        self.sv_wires.truncate(wires);
+        if self.fins.len() > ins {
+            let sv = format!("vh_w{}", net);
+            let mut lo = 0;
+            for f in self.fins[ins..].iter_mut().rev() {
+                let hi = lo + f.bnd.width() - 1;
+                f.sv = format!("{}[{}:{}]", sv, hi, lo);
+                lo = hi + 1;
+            }
+            let _ = writeln!(self.sv_wires, "  wire logic [{}:0] {};", lo - 1, sv);
+            return Some(sv);
+        }
+        if self.fouts.len() == outs {
+            let values: Vec<String> = parts.iter().map(|x| self.joined_part(x)).collect();
+            return Some(format!("{{{}}}", values.join(", ")));
+        }
+        let sv = format!("vh_x{}", net);
+        for f in &mut self.fouts[outs..] {
+            f.decl = false;
+            f.joined = Some(self.joined.len());
+        }
+        let _ = writeln!(self.sv_wires, "  logic [{}:0] {};", width - 1, sv);
+        self.joined.push(Joined {
+            sv: sv.clone(),
+            parts,
+        });
+        Some(sv)
+    }
+
     /// The SV expression that connects actual `a` to port `p` of SV module
-    /// `m`, or to a part of it: a variable the kernel writes, a wire that
-    /// drives the actual, or a literal.
+    /// `m`: a variable the kernel writes, a wire that drives the actual, or
+    /// a literal.
     fn sv_actual(
         &mut self,
         inst: usize,
@@ -1083,6 +1162,7 @@ impl<'a> Lw<'a> {
                     konst: None,
                     decl: true,
                     drives: None,
+                    joined: None,
                 });
                 return Some(sv);
             }
@@ -1241,11 +1321,56 @@ impl<'a> Lw<'a> {
         s
     }
 
+    /// The value of a part of an SV input port (SV).
+    fn joined_part(&self, part: &JoinedPart) -> String {
+        match part {
+            JoinedPart::Signal(k) => match &self.fouts[*k].sig {
+                Some(r) => format!("vh_fco{}(vh_s{})", k, r.sig),
+                None => String::new(),
+            },
+            JoinedPart::Literal(sv) => sv.clone(),
+        }
+    }
+
+    /// The write of an SV input port that is associated in parts, at the
+    /// first of its signals (`k` is the one at hand).
+    fn joined_write(&self, port: &Joined, k: usize, init: bool, ind: &str) -> String {
+        let signals: Vec<usize> = port
+            .parts
+            .iter()
+            .filter_map(|x| match x {
+                JoinedPart::Signal(k) => Some(*k),
+                JoinedPart::Literal(_) => None,
+            })
+            .collect();
+        if signals.first() != Some(&k) {
+            return String::new();
+        }
+        let mut events: Vec<String> = Vec::new();
+        for r in signals.iter().filter_map(|k| self.fouts[*k].sig.as_ref()) {
+            let event = format!("vh_s{}_ev", r.sig);
+            if !events.contains(&event) {
+                events.push(event);
+            }
+        }
+        let when = if init {
+            String::new()
+        } else {
+            format!("if ({}) ", events.join(" || "))
+        };
+        let values: Vec<String> = port.parts.iter().map(|x| self.joined_part(x)).collect();
+        format!("{}{}{} = {{{}}};\n", ind, when, port.sv, values.join(", "))
+    }
+
     /// Kernel: write the VHDL values to SV (`init`: all, else those with
     /// an event).
     pub(super) fn boundary_write(&self, init: bool, ind: &str) -> String {
         let mut s = String::new();
         for (k, f) in self.fouts.iter().enumerate() {
+            if let Some(j) = f.joined {
+                s.push_str(&self.joined_write(&self.joined[j], k, init, ind));
+                continue;
+            }
             // An `inout` port's net: the VHDL drivers' value, when the
             // signal has any (`updates_sv` declares `vh_so` then).
             if f.drives.is_some() {
