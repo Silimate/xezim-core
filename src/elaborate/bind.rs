@@ -15,7 +15,7 @@ use super::{class_const_scope, constraint_takes, eval_const_expr_val, local_type
 use crate::ast::binding::{Bound, DeclId, DeclKind, ScopeId};
 use crate::ast::decl::*;
 use crate::ast::expr::{
-    AssignmentPatternItem, ExprKind, Expression, HierPathSegment, HierarchicalIdentifier,
+    AssignmentPatternItem, ExprKind, Expression, HierPathSegment, HierRoot, HierarchicalIdentifier,
     NumberBase, NumberLiteral,
 };
 use crate::ast::module::PortList;
@@ -590,6 +590,8 @@ enum Receiver {
 struct Binder<'a> {
     tree: &'a ScopeTree,
     names: &'a DesignNames,
+    /// §23.6: the paths of a design with VHDL in it.
+    paths: Option<&'a crate::vhdl::Paths<'a>>,
     /// Nested definitions' trees of this description.
     others: &'a [ScopeTree],
     scope: ScopeId,
@@ -606,6 +608,8 @@ struct Binder<'a> {
     formals: Vec<String>,
     /// The next head is the callee of a call.
     callee: bool,
+    /// The next expression is the prefix of a member or select.
+    prefix: bool,
     pos: &'static str,
     mentions: Option<Vec<AuditLine>>,
     /// §9.3.4: the labels of the procedure being walked that its enclosing
@@ -904,6 +908,59 @@ impl<'a> Binder<'a> {
             self.note(h.span, &name, outcome);
         }
         self.callee = false;
+    }
+
+    /// IEEE 1076-2008 §15.4.2: a path into a VHDL instance finds its names
+    /// whatever their case. `e` is the whole path, whose head is bound.
+    fn vhdl_path(&self, e: &mut Expression) {
+        let Some(paths) = self.paths else {
+            return;
+        };
+        let mut members = Vec::new();
+        let mut base = e;
+        let h = loop {
+            match &mut base.kind {
+                ExprKind::MemberAccess(m) if !m.scoped => {
+                    let m = &mut **m;
+                    members.push(&mut m.member);
+                    base = &mut m.expr;
+                }
+                ExprKind::Index { expr, .. } => base = expr,
+                ExprKind::RangeSelect(r) => base = &mut r.expr,
+                ExprKind::Ident(h) => break &mut **h,
+                _ => return,
+            }
+        };
+        if h.path.iter().any(|s| s.scoped) {
+            return;
+        }
+        let (root, bound) = (h.root, h.bound);
+        let mut path: Vec<_> = h.path.iter_mut().map(|s| &mut s.name).collect();
+        path.extend(members.into_iter().rev());
+        let explicit = root.is_none() && path[0].name == "$root";
+        let path = &mut path[usize::from(explicit)..];
+        let rooted = explicit || root == Some(HierRoot::Root);
+        let Some(head) = path.first().map(|name| name.name.as_str()) else {
+            return;
+        };
+        match bound.as_decl() {
+            _ if rooted => paths.spell_from_top(path),
+            _ if root.is_some() => {}
+            Some(d) => paths.spell_from(self.tree, d, path),
+            None if bound == Bound::UPWARD => paths.spell_upward(self.tree, path),
+            None => match self.resolve(head, false) {
+                // The head can be the name of a definition (§23.8).
+                Outcome::None(Hide::Qualified) => paths.spell_upward(self.tree, path),
+                Outcome::None(Hide::Outer) => {
+                    let mut outer = self.outer.iter().rev();
+                    let found = outer.find_map(|&(tree, s)| Some((tree, tree.lookup(s, head)?)));
+                    if let Some((tree, d)) = found {
+                        paths.spell_from(tree, d, path);
+                    }
+                }
+                _ => {}
+            },
+        }
     }
 
     fn head_ident(&mut self, id: &Identifier, bound: &mut Bound) {
@@ -1480,6 +1537,7 @@ impl<'a> Binder<'a> {
         let mut inner = Binder {
             tree,
             names: self.names,
+            paths: self.paths,
             others: self.others,
             scope: tree.root,
             next_child: vec![0; tree.scopes.len()],
@@ -1488,6 +1546,7 @@ impl<'a> Binder<'a> {
             outer,
             formals: Vec::new(),
             callee: false,
+            prefix: false,
             pos: self.pos,
             mentions,
             process_labels: Vec::new(),
@@ -2435,6 +2494,19 @@ impl<'a> Binder<'a> {
     }
 
     fn expr(&mut self, e: &mut Expression) {
+        let prefix = std::mem::take(&mut self.prefix);
+        self.expr_kind(e);
+        if !prefix {
+            self.vhdl_path(e);
+        }
+    }
+
+    fn prefix(&mut self, e: &mut Expression) {
+        self.prefix = true;
+        self.expr(e);
+    }
+
+    fn expr_kind(&mut self, e: &mut Expression) {
         match &mut e.kind {
             ExprKind::Number(_)
             | ExprKind::StringLiteral(_)
@@ -2551,14 +2623,14 @@ impl<'a> Binder<'a> {
                 self.expr(expr);
                 self.pattern_exprs(pattern);
             }
-            ExprKind::MemberAccess(bx_member_access2) => { let expr = &mut bx_member_access2.expr; self.expr(expr) },
+            ExprKind::MemberAccess(bx_member_access2) => { let expr = &mut bx_member_access2.expr; self.prefix(expr) },
             ExprKind::Specialization(bx_specialization) => { let base = &mut bx_specialization.base; self.expr(base) },
             ExprKind::Index { expr, index } => {
-                self.expr(expr);
+                self.prefix(expr);
                 self.expr(index);
             }
             ExprKind::RangeSelect(bx_range_select1) => {let (expr, left, right) = (&mut bx_range_select1.expr, &mut bx_range_select1.left, &mut bx_range_select1.right);
-                self.expr(expr);
+                self.prefix(expr);
                 self.expr(left);
                 self.expr(right);
             }
@@ -2734,11 +2806,13 @@ fn run<'a>(
     tree: &'a ScopeTree,
     others: &'a [ScopeTree],
     names: &'a DesignNames,
+    paths: Option<&'a crate::vhdl::Paths<'a>>,
     record: bool,
 ) -> Binder<'a> {
     Binder {
         tree,
         names,
+        paths,
         others,
         scope: tree.root,
         next_child: vec![0; tree.scopes.len()],
@@ -2747,6 +2821,7 @@ fn run<'a>(
         outer: Vec::new(),
         formals: Vec::new(),
         callee: false,
+        prefix: false,
         pos: "process",
         mentions: record.then(Vec::new),
         process_labels: Vec::new(),
@@ -2777,29 +2852,32 @@ fn definition_parts(d: &mut Description) -> Option<DefinitionParts<'_>> {
 
 /// Bind one description that is a definition; `trees` ends with its tree and
 /// holds those of its nested definitions.
-pub fn bind_description(
+pub(crate) fn bind_description(
     d: &mut Description,
     trees: &[ScopeTree],
     names: &DesignNames,
+    paths: Option<&crate::vhdl::Paths>,
     audit: bool,
 ) {
     let Some((name, params, ports, items)) = definition_parts(d) else {
         return;
     };
-    bind_definition(name, params, ports, items, trees, names, audit);
+    bind_definition(name, params, ports, items, trees, names, paths, audit);
 }
 
 /// See `bind_description`.
-pub fn bind_definition(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bind_definition(
     name: &str,
     params: &mut [ParameterDeclaration],
     ports: &mut PortList,
     items: &mut [ModuleItem],
     trees: &[ScopeTree],
     names: &DesignNames,
+    paths: Option<&crate::vhdl::Paths>,
     audit: bool,
 ) {
-    for l in &bind_lines(params, ports, items, trees, names, audit) {
+    for l in &bind_lines(params, ports, items, trees, names, paths, audit) {
         eprintln!(
             "[bind-audit] {}",
             l.render(&super::audit_location(name, l.span))
@@ -2813,12 +2891,13 @@ fn bind_lines(
     items: &mut [ModuleItem],
     trees: &[ScopeTree],
     names: &DesignNames,
+    paths: Option<&crate::vhdl::Paths>,
     audit: bool,
 ) -> Vec<AuditLine> {
     let Some((tree, others)) = trees.split_last() else {
         return Vec::new();
     };
-    let mut b = run(tree, others, names, audit);
+    let mut b = run(tree, others, names, paths, audit);
     b.definition(params, ports, items);
     b.mentions.take().unwrap_or_default()
 }
@@ -2973,7 +3052,7 @@ pub fn audit_design(descs: &mut [Description]) -> Vec<AuditLine> {
         let Some((_, params, ports, items)) = definition_parts(d) else {
             continue;
         };
-        out.extend(bind_lines(params, ports, items, &trees, &names, true));
+        out.extend(bind_lines(params, ports, items, &trees, &names, None, true));
     }
     out
 }

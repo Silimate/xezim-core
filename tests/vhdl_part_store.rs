@@ -1,0 +1,147 @@
+//! A store into a part of a part of a variable changes the variable itself
+//! (§8.4, §8.5, §10.6.2.1), and so does one into an actual of mode OUT or
+//! INOUT (§4.2.2.2). SV has no select of a select, and a function's result
+//! can't be stored into: a store that ends in such a copy is lost.
+
+use xezim_core::vhdl;
+
+/// The lowered process that runs `stmts`.
+fn process(stmts: &str) -> String {
+    let src = format!(
+        r#"
+library ieee;
+use ieee.std_logic_1164.all;
+entity t is end;
+architecture a of t is
+  subtype word is std_ulogic_vector(63 downto 0);
+  type mem_t is array (0 to 3) of word;
+  type mem_p is access mem_t;
+  type rec_t is record n : integer; v : word; end record;
+  type recs_t is array (0 to 3) of rec_t;
+  type words_p is array (0 to 3) of mem_p;
+  procedure set (x : out std_ulogic) is begin x := '1'; end procedure;
+  procedure fill (x : out std_ulogic_vector) is begin x := (x'range => '1'); end procedure;
+begin
+  process
+    variable m : mem_t;
+    variable r : recs_t;
+    variable v : word;
+    variable q : mem_p := new mem_t;
+    variable ps : words_p;
+    variable i, j : integer := 1;
+  begin
+    {stmts}
+    wait;
+  end process;
+end architecture;
+"#
+    );
+    let sv = vhdl::lower_design(&[("work", "t.vhd", src.as_bytes())])
+        .unwrap_or_else(|e| panic!("{}", e.join("\n")));
+    let start = sv.find("initial begin : vh_p0_").expect("the process");
+    let len = sv[start..].find("\n  end\n").expect("its end");
+    sv[start..start + len].to_string()
+}
+
+/// Each of `stmts` ends in a store into `object`, named in SV.
+fn stores(object: &str, stmts: &[&str]) {
+    for stmt in stmts {
+        let sv = process(stmt);
+        let stored = sv.lines().any(|l| {
+            let l = l.trim_start();
+            let place = l.split(" = ").next().unwrap();
+            l.contains(" = ")
+                && (place.starts_with("vh_o") || place.starts_with("vh_heap_"))
+                && place.contains(object)
+        });
+        assert!(stored, "`{stmt}` stores nothing into {object}:\n{sv}");
+    }
+}
+
+#[test]
+fn a_part_of_a_slice_of_an_array_element() {
+    stores(
+        "_m.d[",
+        &[
+            "m(j)(8*i+7 downto 8*i)(8*i) := '1';",
+            "m(j)(8*i+7 downto 8*i)(8*i+3 downto 8*i) := \"1010\";",
+            "m(j)(8*i+15 downto 8*i)(8*i+11 downto 8*i+4)(8*i+5) := '1';",
+            "m(j)(15 downto 0)(7 downto 4) := \"1010\";",
+        ],
+    );
+}
+
+#[test]
+fn a_part_of_a_slice_of_a_field() {
+    stores(
+        "_r",
+        &[
+            "r(j).v(8*i+7 downto 8*i)(8*i) := '1';",
+            "r(j).v(8*i+7 downto 8*i)(8*i+3 downto 8*i) := \"1010\";",
+        ],
+    );
+}
+
+#[test]
+fn a_part_of_a_slice_of_a_length_known_at_run_time() {
+    stores(
+        "_v",
+        &[
+            "v(8*i+j downto 4*i)(4*i) := '1';",
+            "v(8*i+j downto 4*i)(4*i+1 downto 4*i) := \"10\";",
+        ],
+    );
+}
+
+#[test]
+fn a_part_of_an_element_of_an_array_slice() {
+    stores(
+        "_m",
+        &[
+            "m(i to i + 1)(j)(3) := '1';",
+            "m(1 to 2)(j)(3 downto 0) := \"1010\";",
+        ],
+    );
+    stores("_r", &["r(i to i + 1)(j).n := 5;"]);
+}
+
+#[test]
+fn a_part_of_an_element_behind_an_access_value() {
+    stores(
+        "vh_heap_",
+        &[
+            "q(j)(3) := '1';",
+            "q(j)(7 downto 4) := \"1010\";",
+            "q(j)(8*i+7 downto 8*i) := x\"AB\";",
+            "q(j)(8*i+7 downto 8*i)(8*i) := '1';",
+            "ps(j)(i)(3) := '1';",
+        ],
+    );
+}
+
+#[test]
+fn an_actual_that_is_a_part_of_a_part() {
+    stores(
+        "_m.d[",
+        &[
+            "set(m(j)(5));",
+            "set(m(j)(8*i+7 downto 8*i)(8*i));",
+            "fill(m(j)(8*i+7 downto 8*i)(8*i+3 downto 8*i));",
+        ],
+    );
+    stores("vh_heap_", &["set(q(j)(3));", "fill(q(j));"]);
+}
+
+/// The slice is read again after the call: another actual may be a part of
+/// it too.
+#[test]
+fn the_copy_of_an_actuals_slice_is_made_after_the_call() {
+    let sv = process("set(v(8*i+7 downto 8*i)(8*i));");
+    let call = sv.find("_set(vh_sa").expect("the call");
+    assert!(
+        sv[call..]
+            .lines()
+            .any(|l| l.trim_start().starts_with("vh_sp")),
+        "no copy after the call:\n{sv}"
+    );
+}

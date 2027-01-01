@@ -107,3 +107,13 @@ fn a_slice_of_an_allocated_object_calls_each_index_once() {
     check("p(ixf(3) downto ixf(2)) := \"11\";", 2);
     check("ps(ixf(0)).all(ixf(3) downto ixf(2)) := \"11\";", 3);
 }
+
+/// An aggregate takes its range from the slice that it is assigned to
+/// (§9.3.3.3): the bounds already evaluated, not a second evaluation.
+#[test]
+fn an_aggregate_takes_the_evaluated_bounds() {
+    check("v(ixf(5) + 3 downto ixf(5)) := (others => '0');", 2);
+    check("v(ixf(3) downto 2) := (others => '0');", 1);
+    check("s(ixf(5) + 3 downto ixf(5)) <= (others => '0');", 2);
+    check("vr(ixf(1)).a(ixf(1) downto ixf(0)) := (others => '1');", 3);
+}

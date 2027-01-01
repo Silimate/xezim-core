@@ -526,7 +526,7 @@ impl<'a> Lw<'a> {
                 ObjKind::Param(ObjClass::Variable, Mode::Out | Mode::InOut)
             );
             let ar = self.erepr(x);
-            if writes && (self.is_part(x) || *pr != ar) {
+            if writes && (self.stored_after_call(x) || *pr != ar) {
                 a.push(self.var_actual(x, pr, &mut before, &mut after, ind, loc));
             } else {
                 let declared = self.repr(self.d.objects[*p].ty, &x.loc);
