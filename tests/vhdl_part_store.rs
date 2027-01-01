@@ -61,7 +61,7 @@ fn stores(object: &str, stmts: &[&str]) {
 #[test]
 fn a_part_of_a_slice_of_an_array_element() {
     stores(
-        "_m.d[",
+        "_m",
         &[
             "m(j)(8*i+7 downto 8*i)(8*i) := '1';",
             "m(j)(8*i+7 downto 8*i)(8*i+3 downto 8*i) := \"1010\";",
@@ -122,7 +122,7 @@ fn a_part_of_an_element_behind_an_access_value() {
 #[test]
 fn an_actual_that_is_a_part_of_a_part() {
     stores(
-        "_m.d[",
+        "_m",
         &[
             "set(m(j)(5));",
             "set(m(j)(8*i+7 downto 8*i)(8*i));",
