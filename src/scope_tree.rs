@@ -81,6 +81,8 @@ pub struct ScopeTree {
     pub(crate) ports: Vec<String>,
     /// The class a data or port declaration's type may name (§8.3).
     pub decl_types: HashMap<DeclId, String>,
+    /// The definition that an instance names (§23.3.2).
+    pub(crate) instances: HashMap<DeclId, String>,
 }
 
 /// Names eligible for implicit instance port connections.
@@ -127,6 +129,7 @@ impl ScopeTree {
                 decls: Vec::new(),
                 ports: named_ports(ports),
                 decl_types: HashMap::default(),
+                instances: HashMap::default(),
             },
             groups: 0,
             loop_vars: Vec::new(),
@@ -392,7 +395,12 @@ impl Builder<'_> {
                 }
                 ModuleItem::ModuleInstantiation(m) => {
                     for i in &m.instances {
+                        let at = self.tree.decls.len();
                         self.declare(s, K::Instance, &i.name.name, i.name.span);
+                        if self.tree.decls.len() > at {
+                            let definition = m.module_name.name.clone();
+                            self.tree.instances.insert(DeclId(at as u32), definition);
+                        }
                     }
                 }
                 ModuleItem::GateInstantiation(g) => {
@@ -781,6 +789,8 @@ fn implicit_net_uses<'i>(items: &'i [ModuleItem], out: &mut Vec<(&'i str, Span)>
             ModuleItem::ModuleInstantiation(m) => {
                 for c in m.instances.iter().flat_map(|i| &i.connections) {
                     match c {
+                        // §23.3.2.2: `.name` needs a net and declares none.
+                        PortConnection::Named { implicit: true, .. } => {}
                         PortConnection::Named { expr: Some(e), .. }
                         | PortConnection::Ordered(Some(e)) => bare(e, out),
                         PortConnection::NamedIdent { actual, .. }
@@ -895,23 +905,27 @@ pub(crate) fn design_names() -> Rc<DesignNames> {
 
 /// Build and keep the trees of a design and bind its definitions. A later
 /// definition of a name replaces an earlier one, as in the definitions map
-/// (§3.3).
-pub fn build_design(descs: &mut [Description]) {
+/// (§3.3). `top` is the module that the user named to elaborate.
+pub fn build_design(descs: &mut [Description], top: Option<&str>) {
     let names = Rc::new(DesignNames::collect(descs));
     let unit = unit_params(descs);
     let audit = bind::audit_enabled();
-    let mut all = Vec::new();
-    for i in 0..descs.len() {
+    let mut all: Vec<Vec<ScopeTree>> = Vec::with_capacity(descs.len());
+    for d in descs.iter_mut() {
         let mut trees = Vec::new();
-        if let Some(tree) = build_one(&mut descs[i], &mut trees, &unit) {
+        if let Some(tree) = build_one(d, &mut trees, &unit) {
             trees.push(tree);
-            bind::bind_description(&mut descs[i], &trees, &names, audit);
-            all.append(&mut trees);
         }
+        all.push(trees);
     }
+    let paths = crate::vhdl::Paths::collect(descs, &all, top);
+    for (d, trees) in descs.iter_mut().zip(&all) {
+        bind::bind_description(d, trees, &names, paths.as_ref(), audit);
+    }
+    drop(paths);
     DESIGN_TREES.with(|t| t.borrow_mut().clear());
     DESIGN_NAMES.with(|n| *n.borrow_mut() = names);
-    keep(all);
+    keep(all.into_iter().flatten().collect());
 }
 
 /// Stamp and bind a definition adopted from a library after `build_design`,
@@ -938,6 +952,7 @@ pub fn adopt(def: &mut crate::SourceDefinition) {
                 &mut m.items,
                 &trees,
                 &names,
+                None,
                 audit,
             );
         }};
