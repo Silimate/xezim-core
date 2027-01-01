@@ -414,6 +414,26 @@ fn target<'a>(
     .then_some(segment.name.name.as_str())
 }
 
+/// The key under which `class` binds the instance that its body belongs to.
+/// Initializers and defaults are rewritten without that prefix, which also
+/// starts the upward search: the search doesn't know the names of the class.
+const INSTANCE_KEY: &str = "\0instance\0";
+
+/// Whether `e` is the plain name of a class or typedef of the instance `prefix`.
+pub(super) fn names_type(
+    e: &Expression,
+    prefix: &str,
+    bindings: &HashMap<String, Expression>,
+) -> bool {
+    let prefix = match bindings.get(INSTANCE_KEY).map(|e| &e.kind) {
+        Some(ExprKind::StringLiteral(instance)) => instance,
+        _ => prefix,
+    };
+    matches!(&e.kind, ExprKind::Ident(h) if h.root.is_none()
+        && matches!(h.path.as_slice(), [s] if s.selects.is_empty()
+            && target(&s.name.name, prefix, bindings).is_some()))
+}
+
 pub(super) fn data_type(
     dt: &DataType,
     prefix: &str,
@@ -563,6 +583,8 @@ pub(super) fn class(
             _ => {}
         }
     }
+    let instance = Expression::new(ExprKind::StringLiteral(prefix.to_string()), Span::dummy());
+    body_bindings.insert(INSTANCE_KEY.to_string(), instance);
     let bindings = &body_bindings;
     for item in &mut result.items {
         match item {
