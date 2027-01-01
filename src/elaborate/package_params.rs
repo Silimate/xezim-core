@@ -256,6 +256,26 @@ pub(super) fn hoist_package_struct_params(
                 else {
                     continue;
                 };
+                // #2852: `typedef t_t arr_t [1:0]; parameter arr_t TP` — the
+                // range lives on the typedef, so the struct check below binds
+                // the ELEMENT type and this hoist would pack the whole-array
+                // initializer as ONE struct, clobbering the full-width value
+                // with its low element. Re-attach the alias's range first;
+                // the array branch below then handles it exactly like the
+                // inline `t_t [1:0] P` spelling. Before the typedef tables
+                // exist the step declines and the raw declarator flows on.
+                let stepped;
+                let data_type = match typedef_step_with_dims(
+                    data_type,
+                    &elab.typedef_types,
+                    &elab.typedef_unpacked_dims,
+                ) {
+                    Some(resolved) => {
+                        stepped = resolved;
+                        &stepped
+                    }
+                    None => data_type,
+                };
                 // A package-local type name binds THIS package's typedef,
                 // ahead of a same-named one elsewhere.
                 let local_dt = match data_type {
@@ -297,7 +317,7 @@ pub(super) fn hoist_package_struct_params(
                     // what a following module localparam sees (high elements
                     // zero, `fp_width` returns 1).
                     if matches!(
-                        data_type,
+                        dt,
                         DataType::TypeReference { dimensions, .. } if !dimensions.is_empty()
                     ) {
                         // Repack element-by-element now that typedefs exist.
@@ -305,7 +325,9 @@ pub(super) fn hoist_package_struct_params(
                         // high elements at 0; the module parameter pass is
                         // next and would freeze `fp_width` at 1. A typeless
                         // eval of the pattern does the same.
-                        if let Some(v) = pack_packed_struct_array(data_type, init, width, elab) {
+                        if let Some(v) = pack_packed_array_const_value(
+                            dt, init, &elab.parameters, &elab.typedefs, &elab.typedef_types,
+                        ).or_else(|| pack_packed_struct_array(dt, init, width, elab)) {
                             alias_pkg_param(elab, &p.name.name, &assign.name.name, &v);
                             elab.set_param(line!(), assign.name.name.clone(), v);
                         }
@@ -313,7 +335,7 @@ pub(super) fn hoist_package_struct_params(
                         // slices the element and then the field. The array
                         // type is not itself a struct, so the layout pass
                         // below does not see it.
-                        let mut elem_ty = data_type.clone();
+                        let mut elem_ty = dt.clone();
                         if let DataType::TypeReference { dimensions, .. } = &mut elem_ty {
                             dimensions.clear();
                         }
@@ -340,7 +362,7 @@ pub(super) fn hoist_package_struct_params(
                                 // ... and its element width and bounds under
                                 // the qualified spellings.
                                 for key in [&dotted, &qualified] {
-                                    register_packed_param_index(elab, key, data_type, None);
+                                    register_packed_param_index(elab, key, dt, None);
                                 }
                             }
                         }
@@ -447,13 +469,21 @@ pub(super) fn hoist_package_params(
     // `pkg_scope` gives a reference when two packages declare the name.
     for p in &pkgs {
         for item in &p.items {
-            let (name, body, ports, defaults) = match item {
-                crate::ast::decl::PackageItem::Property(pd) => {
-                    (&pd.name.name, &pd.body, &pd.ports, &pd.port_defaults)
-                }
-                crate::ast::decl::PackageItem::Sequence(sd) => {
-                    (&sd.name.name, &sd.body, &sd.ports, &sd.port_defaults)
-                }
+            let (name, body, ports, defaults, types) = match item {
+                crate::ast::decl::PackageItem::Property(pd) => (
+                    &pd.name.name,
+                    &pd.body,
+                    &pd.ports,
+                    &pd.port_defaults,
+                    &pd.port_types,
+                ),
+                crate::ast::decl::PackageItem::Sequence(sd) => (
+                    &sd.name.name,
+                    &sd.body,
+                    &sd.ports,
+                    &sd.port_defaults,
+                    &sd.port_types,
+                ),
                 _ => continue,
             };
             let qualified = format!("{}::{}", p.name.name, name);
@@ -474,7 +504,13 @@ pub(super) fn hoist_package_params(
                         .entry(name.clone())
                         .or_insert_with(|| defaults.clone());
                     elab.property_param_defaults
-                        .insert(qualified, defaults.clone());
+                        .insert(qualified.clone(), defaults.clone());
+                }
+                if types.iter().any(|t| t.is_some()) {
+                    elab.property_param_types
+                        .entry(name.clone())
+                        .or_insert_with(|| types.clone());
+                    elab.property_param_types.insert(qualified, types.clone());
                 }
             } else {
                 elab.sequences.insert(name.clone());
@@ -568,8 +604,30 @@ pub(super) fn hoist_package_params(
                 else {
                     continue;
                 };
-                let base_width =
-                    resolve_type_width(data_type, Some(&elab.parameters), Some(&elab.typedefs));
+                // #2852: `typedef t_t arr_t [1:0]; parameter arr_t TP = {…}` —
+                // the range lives on the typedef, so the bare reference
+                // resolves to the ELEMENT width and the packed-aggregate
+                // initializer was truncated to one element. Size the value
+                // from the inline spelling (`t_t [1:0]`); the first hoist
+                // passes run before the typedef tables exist and keep the
+                // element width, which this later pass heals.
+                let stepped = typedef_step_with_dims(
+                    data_type,
+                    &elab.typedef_types,
+                    &elab.typedef_unpacked_dims,
+                );
+                let base_width = match &stepped {
+                    Some(resolved) => resolve_type_width_with_typedef_dims(
+                        resolved,
+                        Some(&elab.parameters),
+                        Some(&elab.typedefs),
+                        &elab.typedef_types,
+                        &elab.typedef_unpacked_dims,
+                    ),
+                    None => {
+                        resolve_type_width(data_type, Some(&elab.parameters), Some(&elab.typedefs))
+                    }
+                };
                 for assign in assignments {
                     let Some(init) = &assign.init else { continue };
                     // §6.20.2/§26.3: an UNPACKED-ARRAY package parameter

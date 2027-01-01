@@ -362,6 +362,86 @@ impl<'a> Parser<'a> {
         (cp, bin)
     }
 
+    /// A tuple-list literal's tuples each hold one value per cross item
+    /// (§19.6.1.4); the `matches` form keeps the literal, so check its
+    /// arity here as `cross_tuple_select` does for the converted form.
+    fn check_cross_tuple_arity(&mut self, set: &Expression, items: &[Identifier]) {
+        let ExprKind::AssignmentPattern(list) = &set.kind else {
+            return;
+        };
+        for t in list {
+            if let AssignmentPatternItem::Ordered(e) = t
+                && let ExprKind::AssignmentPattern(vals) = &e.kind
+                && vals.len() != items.len()
+            {
+                self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                    format!(
+                        "a tuple of {} values for a cross of {} items (IEEE 1800-2023 §19.6.1.4)",
+                        vals.len(),
+                        items.len()
+                    ),
+                    set.span,
+                ));
+            }
+        }
+    }
+
+    /// §19.6.1.2/§19.6.1.4 `[matches policy]`: `matches $` (every value
+    /// tuple) or `matches integer_covergroup_expression` (at least that
+    /// many). The count stops before the select operators `&&`/`||` and
+    /// the bin's `iff` guard, so `binsof(ca) with (e) matches 2 &&
+    /// binsof(cb)` groups as `(binsof(ca) with (e) matches 2) &&
+    /// binsof(cb)`.
+    fn parse_cross_matches(&mut self) -> Option<crate::ast::decl::CrossMatches> {
+        use crate::ast::decl::CrossMatches;
+        self.eat(TokenKind::KwMatches)?;
+        if self.eat(TokenKind::Dollar).is_some() {
+            Some(CrossMatches::All)
+        } else {
+            Some(CrossMatches::Count(self.parse_expr_bp(16)))
+        }
+    }
+
+    /// §19.6.1.4 cross_set_expression: a queue-valued expression (a
+    /// cross-body function call, a queue variable, a
+    /// `CrossQueueType'(q)` cast, a tuple-list literal), optionally
+    /// followed by a `matches` policy. Parsed above the pattern-match
+    /// operator's binding power so the trailing `matches` is the policy
+    /// clause, not `expr matches pattern` (§12.6).
+    fn parse_cross_set_expression(
+        &mut self,
+    ) -> crate::ast::decl::CrossSelect {
+        let expr = self.parse_expr_bp(26);
+        let matches = self.parse_cross_matches();
+        crate::ast::decl::CrossSelect::Set { expr, matches }
+    }
+
+    /// Whether the bins right-hand side ahead is a §19.6.1.4
+    /// cross_set_expression rather than a §19.6.1 select_expression.
+    /// `binsof`, `!` and `(` start a select; the cross's own name starts
+    /// one too (`X`, `X with (...)`); anything else that can yield a
+    /// queue — a call, a queue variable, a cast or typed pattern, a
+    /// concatenation — is a set expression.
+    fn cross_rhs_is_set_expression(&self, cross_name: Option<&str>) -> bool {
+        match self.current_kind() {
+            TokenKind::ApostropheLBrace | TokenKind::LBrace => true,
+            TokenKind::Identifier | TokenKind::EscapedIdentifier => {
+                if Some(self.current_text().as_ref()) == cross_name {
+                    // `X matches 2` is not a select (matches needs a `with`
+                    // or a set expression); read it as a set expression so
+                    // the policy clause is consumed, and let evaluation
+                    // find no queue behind the cross name.
+                    return self.peek_kind() == TokenKind::KwMatches;
+                }
+                !matches!(
+                    self.peek_kind(),
+                    TokenKind::KwWith | TokenKind::LogAnd | TokenKind::LogOr
+                )
+            }
+            _ => false,
+        }
+    }
+
     fn parse_cross_select_or(&mut self) -> crate::ast::decl::CrossSelect {
         let mut l = self.parse_cross_select_and();
         while self.eat(TokenKind::LogOr).is_some() {
@@ -386,10 +466,8 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::LParen);
             let e = self.parse_expression();
             self.expect(TokenKind::RParen);
-            if self.eat(TokenKind::KwMatches).is_some() {
-                let _ = self.parse_expression();
-            }
-            s = crate::ast::decl::CrossSelect::With(Box::new(s), e);
+            let matches = self.parse_cross_matches();
+            s = crate::ast::decl::CrossSelect::With(Box::new(s), e, matches);
         }
         s
     }
@@ -449,7 +527,9 @@ impl<'a> Parser<'a> {
         // Optional coverage event: either `@(event)` / `@@(block_event)` or a
         // `with function sample(tf_port_list)` clause (SV 19.4). The sample
         // function turns the covergroup into one sampled explicitly by call.
-        let event = if self.at(TokenKind::At) {
+        let event = if self.at(TokenKind::At) && self.peek_kind() == TokenKind::At {
+            Some(self.parse_block_event_control())
+        } else if self.at(TokenKind::At) {
             Some(self.parse_event_control())
         } else {
             None
@@ -506,9 +586,88 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// §19.3 (Syntax 19-1): `@@( block_event_expression )`, where
+    /// `block_event_expression ::= block_event_expression or
+    /// block_event_expression | begin hierarchical_task_identifier |
+    /// end hierarchical_task_identifier`. Each term is carried as a
+    /// `$__xz_block_event("begin"|"end", task)` marker expression in the
+    /// event list; the simulator arms sampling on task entry/exit.
+    fn parse_block_event_control(&mut self) -> crate::ast::stmt::EventControl {
+        let start = self.current_span().start;
+        self.expect(TokenKind::At);
+        self.expect(TokenKind::At);
+        self.expect(TokenKind::LParen);
+        let mut terms = Vec::new();
+        loop {
+            let term_start = self.current_span().start;
+            let kind = match self.current_kind() {
+                TokenKind::KwBegin => "begin",
+                TokenKind::KwEnd => "end",
+                _ => {
+                    self.error(format!(
+                        "expected 'begin' or 'end' in a covergroup block event, found '{}' (§19.3)",
+                        self.current_text()
+                    ));
+                    "begin"
+                }
+            };
+            self.bump();
+            let task = self.parse_hierarchical_identifier_expr();
+            let span = self.span_from(term_start);
+            let expr = Expression::new(
+                ExprKind::SystemCall(Box::new(SystemCallData {
+                    name: "$__xz_block_event".to_string(),
+                    args: vec![
+                        Expression::new(ExprKind::StringLiteral(kind.to_string()), span),
+                        task,
+                    ],
+                })),
+                span,
+            );
+            terms.push(crate::ast::stmt::EventExpr {
+                edge: None,
+                expr,
+                iff: None,
+                span,
+            });
+            if self.eat(TokenKind::KwOr).is_none() {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen);
+        let _ = start;
+        crate::ast::stmt::EventControl::EventExpr(terms)
+    }
+
     fn parse_covergroup_item(&mut self) -> CovergroupItem {
         let start = self.current_span().start;
         let mut name = None;
+        // §19.5 (Syntax 19-2): `[data_type_or_implicit]
+        // coverpoint_identifier : coverpoint expression` — an explicit
+        // coverpoint type (`bit [7:0] d: coverpoint x`) truncates the
+        // sampled value to that type (§19.5.7). Speculatively parse a
+        // data type; it is one only when an identifier, a colon and
+        // `coverpoint` follow, otherwise rewind.
+        let mut coverpoint_type = None;
+        if !(self.at(TokenKind::Identifier) && self.peek_kind() == TokenKind::Colon)
+            && !matches!(
+                self.current_kind(),
+                TokenKind::KwCoverpoint | TokenKind::KwCross
+            )
+        {
+            let (save_pos, save_diag) = (self.pos, self.diagnostics.len());
+            let dt = self.parse_data_type();
+            if self.at(TokenKind::Identifier)
+                && self.peek_kind() == TokenKind::Colon
+                && self.peek_kind_n(2) == TokenKind::KwCoverpoint
+                && self.diagnostics.len() == save_diag
+            {
+                coverpoint_type = Some(dt);
+            } else {
+                self.pos = save_pos;
+                self.diagnostics.truncate(save_diag);
+            }
+        }
         if self.at(TokenKind::Identifier) && self.peek_kind() == TokenKind::Colon {
             name = Some(self.parse_identifier());
             self.expect(TokenKind::Colon);
@@ -530,6 +689,26 @@ impl<'a> Parser<'a> {
                 // works as a fallback.
                 let parsed = self.parse_expression();
                 let (expr, mut iff_guard) = self.split_cover_iff(parsed);
+                // §19.5.7: the explicit type truncates the sampled value,
+                // exactly as a type cast of the coverpoint expression.
+                let expr = match coverpoint_type {
+                    Some(dt) => crate::ast::expr::Expression::new(
+                        crate::ast::expr::ExprKind::SystemCall(Box::new(
+                            crate::ast::expr::SystemCallData {
+                                name: "$__xz_type_cast".to_string(),
+                                args: vec![
+                                    crate::ast::expr::Expression::new(
+                                        crate::ast::expr::ExprKind::TypeLiteral(Box::new(dt)),
+                                        self.span_from(start),
+                                    ),
+                                    expr,
+                                ],
+                            },
+                        )),
+                        self.span_from(start),
+                    ),
+                    None => expr,
+                };
                 if let Some(g) = self.parse_cover_iff_guard() {
                     iff_guard = Some(g);
                 }
@@ -783,6 +962,7 @@ impl<'a> Parser<'a> {
                 let iff_guard = self.parse_cover_iff_guard();
                 let mut bins: Vec<crate::ast::decl::CrossBin> = Vec::new();
                 let mut options: Vec<(String, crate::ast::expr::Expression)> = Vec::new();
+                let mut functions: Vec<crate::ast::decl::FunctionDeclaration> = Vec::new();
                 if self.at(TokenKind::LBrace) {
                     self.bump();
                     // §19.6.1 cross body: bins selections and options. Other
@@ -819,13 +999,34 @@ impl<'a> Parser<'a> {
                             let bin_name = self.parse_identifier();
                             self.expect(TokenKind::Assign);
                             let (select, tuple_guard) =
-                                if self.at(TokenKind::ApostropheLBrace) {
+                                if self.at(TokenKind::ApostropheLBrace)
+                                    && self.peek_kind() != TokenKind::KwMatches
+                                {
                                     // The tuple list absorbs a following
                                     // `iff` guard the same way a coverpoint
-                                    // expression does.
-                                    let parsed = self.parse_expression();
-                                    let (set, guard) = self.split_cover_iff(parsed);
-                                    (self.cross_tuple_select(&set, &ids), guard)
+                                    // expression does. (A tuple list with a
+                                    // `matches` policy is a set expression:
+                                    // the policy counts its tuples, which
+                                    // the binsof conversion cannot.)
+                                    let parsed = self.parse_expr_bp(26);
+                                    if self.at(TokenKind::KwMatches) {
+                                        let matches = self.parse_cross_matches();
+                                        self.check_cross_tuple_arity(&parsed, &ids);
+                                        (
+                                            crate::ast::decl::CrossSelect::Set {
+                                                expr: parsed,
+                                                matches,
+                                            },
+                                            None,
+                                        )
+                                    } else {
+                                        let guard = self.parse_cover_iff_guard();
+                                        (self.cross_tuple_select(&parsed, &ids), guard)
+                                    }
+                                } else if self.cross_rhs_is_set_expression(
+                                    name.as_ref().map(|n| n.name.as_str()),
+                                ) {
+                                    (self.parse_cross_set_expression(), None)
                                 } else {
                                     let names =
                                         ids.iter().map(|i| i.name.clone()).collect();
@@ -843,6 +1044,15 @@ impl<'a> Parser<'a> {
                                 select,
                                 iff_guard,
                             });
+                            continue;
+                        }
+                        if self.at(TokenKind::KwFunction) {
+                            // §19.6.1/A.2.11 cross_body_item: a function
+                            // declaration, e.g. returning the cross's
+                            // implicit CrossQueueType (§19.6.1.3) for a
+                            // bins set expression (§19.6.1.4). It may be
+                            // declared after the bins that call it.
+                            functions.push(self.parse_function_declaration());
                             continue;
                         }
                         if self.at(TokenKind::Identifier)
@@ -884,6 +1094,7 @@ impl<'a> Parser<'a> {
                     iff_guard,
                     bins,
                     options,
+                    functions,
                     span: self.span_from(start),
                 })
             }

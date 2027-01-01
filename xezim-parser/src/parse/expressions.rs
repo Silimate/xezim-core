@@ -1082,7 +1082,31 @@ impl<'a> Parser<'a> {
                 }
                 // Any other constant expression sizes the cast too:
                 // `(W+1)'(x)`, `$clog2(N)'(x)`, `(N > 4 ? 8 : 4)'(x)`.
-                if matches!(
+                if Self::is_type_op_expr(&lhs) {
+                    // §6.23 / §6.24.1: `type(T)'(v)` is a TYPE cast to the
+                    // operand expression's/type-argument's declared type, NOT
+                    // a size cast. Resolve the type-op's operand to its width
+                    // at runtime (`$__xz_type_cast` below) rather than folding
+                    // `$__xz_type_op` to 0 bits (`type(6'd5)'(8'hd5)` truncated
+                    // to 0 bits gave 1 instead of 8'hd5 narrowed to 6 bits).
+                    // A literal already carries its complete type. Keep the
+                    // operator around expressions so their type is inferred.
+                    let ty = match &lhs.kind {
+                        ExprKind::SystemCall(call)
+                            if matches!(call.args[0].kind, ExprKind::TypeLiteral(_)) =>
+                        {
+                            call.args[0].clone()
+                        }
+                        _ => lhs,
+                    };
+                    lhs = Expression::new(
+                        ExprKind::SystemCall(Box::new(SystemCallData {
+                            name: "$__xz_type_cast".to_string(),
+                            args: vec![ty, inner],
+                        })),
+                        self.span_from(start),
+                    );
+                } else if matches!(
                     lhs.kind,
                     ExprKind::Number(_)
                         | ExprKind::Binary { .. }
@@ -2048,6 +2072,26 @@ impl<'a> Parser<'a> {
                 }
             }
 
+            // §6.24.1 const cast: `const'(expr)` — `const` is a casting_type.
+            // The operand's type passes through unchanged; the marker lets
+            // the simulator take the operand's current (not sampled) value
+            // in a concurrent assertion (§16.5.1) and its queued value in a
+            // procedural one (§16.14.6.1, e.g. `foo[const'(i)]`).
+            TokenKind::KwConst if self.followed_by_cast_quote() => {
+                self.bump(); // skip const
+                self.bump(); // skip '
+                self.expect(TokenKind::LParen);
+                let inner = self.parse_expression();
+                self.expect(TokenKind::RParen);
+                Expression::new(
+                    ExprKind::SystemCall(Box::new(SystemCallData {
+                        name: "$__xz_const_cast".to_string(),
+                        args: vec![inner],
+                    })),
+                    self.span_from(start),
+                )
+            }
+
             // Type cast: type'(expr) — e.g., logic'(x), int'(x), bit'(x), void'(x)
             // These are SystemVerilog casting expressions (IEEE 1800-2017 §6.24.1)
             // For simulation, treat as pass-through (the cast is a type/size hint).
@@ -2896,6 +2940,7 @@ impl<'a> Parser<'a> {
         if edge(self.kind_ahead(n)) {
             return true;
         }
+        let n_parens = n;
         let mut depth = 0usize;
         for n in 0.. {
             match self.kind_ahead(n) {
@@ -2910,7 +2955,10 @@ impl<'a> Parser<'a> {
                     return false;
                 }
                 TokenKind::Eof => return false,
-                k if depth == 0 && edge(k) => return true,
+                // §16.8.2: an edge may follow a plain term inside
+                // enclosing parentheses. Do not inspect nested calls.
+                k if depth <= n_parens && edge(k) => return true,
+                TokenKind::KwOr if depth <= n_parens && !self.in_sva_seq => return true,
                 _ => {}
             }
         }
@@ -4025,8 +4073,6 @@ impl<'a> Parser<'a> {
             // `until` / `s_until` over `(left and right)` by the infix loop.
             TokenKind::KwUntil_with => Some((BinaryOp::Until, 2, 3)),
             TokenKind::KwS_until_with => Some((BinaryOp::SUntil, 2, 3)),
-            // silimate: tighter than `and`, so `not a intersect b` is
-            // `not (a intersect b)` (§16.9.6, Table 16-3)
             TokenKind::KwIntersect => Some((BinaryOp::Intersect, 5, 6)),
             // §16.9 sequence `and`/`or` — only inside a property/sequence body
             // (the `in_sva_seq` flag), else `or` is an event-list separator and

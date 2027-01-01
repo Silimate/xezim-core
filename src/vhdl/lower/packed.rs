@@ -15,7 +15,6 @@
 //! offset (`v(8*i + 7 downto 8*i)`, `is_moving`): where bounds matter it is
 //! made as a struct.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::elab::{Part, SigRef};
@@ -598,120 +597,9 @@ impl<'a> Lw<'a> {
 
     // ---- slices at a run-time offset -------------------------------------------------
 
-    /// The length of slice `r` of packed value `b` when it is the same for
-    /// every offset, and the bounds are not static (`v(8*i + 7 downto
-    /// 8*i)`). `None` as well for a null slice and for one that cannot lie
-    /// in `b`: those keep the checks of the struct.
-    fn moving_len(&mut self, b: &HExpr, r: &HRange) -> Option<i64> {
-        if r.of_obj.is_some() || self.range_bounds(r).is_some() {
-            return None;
-        }
-        self.pack_elem(self.d.element_subtype(b.ty)?)?;
-        let bb = self.shape(b)?;
-        if bb.1 != r.dir || self.is_moving(b) {
-            return None;
-        }
-        let (left, lc) = self.linear(&r.left)?;
-        let (right, rc) = self.linear(&r.right)?;
-        let n = match r.dir {
-            Dir::To => rc.checked_sub(lc)?,
-            Dir::Downto => lc.checked_sub(rc)?,
-        }
-        .checked_add(1)?;
-        (left == right && n >= 1 && n <= bounds_len(bb)).then_some(n)
-    }
-
-    /// Integer expression `h` as a sum: terms (`pure_key`) with their
-    /// factors, and a constant.
-    fn linear(&mut self, h: &HExpr) -> Option<(BTreeMap<String, i64>, i64)> {
-        if !self.d.is_integer(self.base(h.ty)) {
-            return None;
-        }
-        if let Some(v) = self.eval_env(h) {
-            return Some((BTreeMap::new(), v.as_i64()?));
-        }
-        // `a + k * b`.
-        let sum = |a: (BTreeMap<String, i64>, i64), k: i64, b: (BTreeMap<String, i64>, i64)| {
-            let (mut terms, c) = a;
-            for (t, f) in b.0 {
-                let e = terms.entry(t).or_insert(0);
-                *e = e.checked_add(f.checked_mul(k)?)?;
-            }
-            terms.retain(|_, f| *f != 0);
-            Some((terms, c.checked_add(b.1.checked_mul(k)?)?))
-        };
-        let zero = (BTreeMap::new(), 0);
-        match &h.kind {
-            HExprKind::Qualified(x) => return self.linear(x),
-            HExprKind::Call(s, args) => {
-                if let Some(Builtin::Op(op)) = self.d.subprograms[*s].builtin.clone() {
-                    match (op.as_str(), args.as_slice()) {
-                        ("+", [a]) => return self.linear(a),
-                        ("-", [a]) => return sum(zero, -1, self.linear(a)?),
-                        ("+", [a, b]) => return sum(self.linear(a)?, 1, self.linear(b)?),
-                        ("-", [a, b]) => return sum(self.linear(a)?, -1, self.linear(b)?),
-                        ("*", [a, b]) => {
-                            let (x, y) = (self.linear(a)?, self.linear(b)?);
-                            if x.0.is_empty() {
-                                return sum(zero, x.1, y);
-                            }
-                            if y.0.is_empty() {
-                                return sum(zero, y.1, x);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-        Some((BTreeMap::from([(self.pure_key(h)?, 1)]), 0))
-    }
-
-    /// A text equal for two expressions only if they have the same value in
-    /// one evaluation: the same operations on the same objects. `None` for
-    /// what may differ from call to call (§4.3) or is not covered.
-    fn pure_key(&self, h: &HExpr) -> Option<String> {
-        let list = |xs: &[HExpr]| -> Option<String> {
-            Some(
-                xs.iter()
-                    .map(|x| self.pure_key(x))
-                    .collect::<Option<Vec<_>>>()?
-                    .join(","),
-            )
-        };
-        Some(match &h.kind {
-            HExprKind::Lit(v) => format!("{:?}", v),
-            HExprKind::Obj(o) => format!("o{}", o),
-            HExprKind::Qualified(x) => self.pure_key(x)?,
-            HExprKind::Convert(x) => format!("t{}({})", h.ty, self.pure_key(x)?),
-            HExprKind::Field(b, i) => format!("{}.{}", self.pure_key(b)?, i),
-            HExprKind::Index(b, idx) => format!("{}[{}]", self.pure_key(b)?, list(idx)?),
-            HExprKind::Slice(b, r) if r.of_obj.is_none() => format!(
-                "{}[{} {:?} {}]",
-                self.pure_key(b)?,
-                self.pure_key(&r.left)?,
-                r.dir,
-                self.pure_key(&r.right)?
-            ),
-            HExprKind::Call(s, args) => {
-                let info = &self.d.subprograms[*s];
-                let same = match &info.builtin {
-                    None => info.is_function && info.pure,
-                    Some(b) => matches!(b, Builtin::Op(_) | Builtin::MinMax(_)),
-                };
-                if !same {
-                    return None;
-                }
-                format!("f{}({})", s, list(args)?)
-            }
-            _ => return None,
-        })
-    }
-
     /// The element bits and length of `h` when it is packed but its bounds
     /// are only known at run time: a slice of constant length
-    /// (`moving_len`), converted or not, or a concatenation starting with
+    /// (`moving_slice`), converted or not, or a concatenation starting with
     /// one (§9.2.5: the result has the left operand's bounds).
     fn moving_repr(&mut self, h: &HExpr) -> Option<(u32, i64)> {
         let (w, n) = match &h.kind {
@@ -719,12 +607,7 @@ impl<'a> Lw<'a> {
             HExprKind::Convert(x) if self.ndims(h.ty) == 1 && !self.constrained_dim0(h.ty) => {
                 return self.moving_repr(x);
             }
-            HExprKind::Slice(b, r) => {
-                let Repr::Pk(w, _) = self.erepr(b) else {
-                    return None;
-                };
-                (w, self.moving_len(b, r)?)
-            }
+            HExprKind::Slice(..) => self.moving_slice(h)?,
             HExprKind::Call(s, args)
                 if matches!(&self.d.subprograms[*s].builtin, Some(Builtin::Op(op)) if op == "&")
                     && self.ndims(args[0].ty) == 1 =>
@@ -814,7 +697,7 @@ impl<'a> Lw<'a> {
                     } else {
                         self.range_bounds(r)
                             .map(bounds_len)
-                            .or_else(|| self.moving_len(b, r))
+                            .or_else(|| self.moving_slice(h).map(|m| m.1))
                     };
                     match n {
                         Some(n) if Self::pk_fits(w, n) => Repr::Pk(w, n),
@@ -983,6 +866,11 @@ impl<'a> Lw<'a> {
         if matches!(to, Repr::Arr(..)) && self.is_moving(h) {
             return self.moving_fat(h);
         }
+        if let Repr::Pk(w, n) = to
+            && let Some(v) = self.moving_ex(h, *w, *n)
+        {
+            return v;
+        }
         let v = self.ex(h);
         let from = self.erepr(h);
         if from == *to {
@@ -1079,6 +967,23 @@ impl<'a> Lw<'a> {
         fname
     }
 
+    /// The function making struct `name` from the elements `left` to `right`
+    /// of a packed vector whose left bound is `vh_l` (§8.5), with the checks
+    /// of `ARR_slice`. It reads only the slice, however long the vector is.
+    pub(super) fn pk_slice_fn(&mut self, name: &str, w: u32, n: i64) -> String {
+        let fname = format!("{}_spk{}_{}", name, w, n);
+        if self.pk_fns.insert(fname.clone()) {
+            let elem = self.arr_elem_sv(name);
+            let _ = write!(
+                self.type_defs,
+                "  function automatic {name} {fname}(bit [{hi}:0] vh_v, longint vh_l, bit vh_dn, longint left, longint right, bit dn, string file, int line);\n    {elem} vh_t[];\n    longint vh_n, vh_r;\n    int vh_off;\n    vh_n = dn ? left - right + 1 : right - left + 1;\n    if (vh_n <= 0) return {name}_mk(left, right, dn, vh_t);\n    if (dn != vh_dn) vh_fatal($sformatf(\"slice direction mismatch at %s:%0d\", file, line));\n    vh_r = vh_dn ? vh_l - {m} : vh_l + {m};\n    vh_off = vh_ixs(left, right, vh_l, vh_r, vh_dn, file, line);\n    vh_t = new[vh_n];\n    for (int vh_i = 0; vh_i < vh_n; vh_i++) vh_t[vh_i] = vh_v[{w} * ({m} - vh_off - vh_i) +: {w}];\n    return {name}_from(left, dn, vh_t);\n  endfunction\n",
+                hi = w as i64 * n - 1,
+                m = n - 1
+            );
+        }
+        fname
+    }
+
     /// The function packing struct `name` (checked to have `n` elements).
     fn fat_to_pk_fn(&mut self, name: &str, w: u32, n: i64) -> String {
         let fname = format!("vh_pk{}_{}_{}", w, n, name);
@@ -1148,27 +1053,6 @@ impl<'a> Lw<'a> {
                 n = n,
                 len = len,
                 rest = hi + 1 - w as i64 * len
-            );
-        }
-        fname
-    }
-
-    /// The function storing `len` elements from index `i` of a packed value
-    /// with bounds `l..r` (`v = f(v, i, part, l, r, dn, file, line)`), with
-    /// the checks of the struct's `_put`.
-    pub(super) fn pk_put_at_fn(&mut self, w: u32, n: i64, len: i64) -> String {
-        let fname = format!("vh_pkputx{}_{}_{}", w, n, len);
-        if self.pk_fns.insert(fname.clone()) {
-            let put = self.pk_put_fn(w, n, len);
-            let _ = write!(
-                self.type_defs,
-                "  function automatic bit [{hi}:0] {f}(bit [{hi}:0] vh_v, longint vh_i, bit [{phi}:0] vh_p, longint vh_l, longint vh_r, bit vh_dn, string file, int line);\n    longint vh_off;\n    vh_off = vh_ix(vh_i, vh_l, vh_r, vh_dn, file, line);\n    if (vh_off + {len} > {n}) begin vh_fatal($sformatf(\"bound check failure at %s:%0d\", file, line)); return vh_v; end\n    return {put}(vh_v, vh_off, vh_p);\n  endfunction\n",
-                hi = w as i64 * n - 1,
-                f = fname,
-                phi = w as i64 * len - 1,
-                len = len,
-                n = n,
-                put = put
             );
         }
         fname
@@ -1268,18 +1152,6 @@ impl<'a> Lw<'a> {
         format!("{}[{}:{}]", v, lo + w as i64 * len - 1, lo)
     }
 
-    /// `len` elements of packed value `v` from the offset `off` (SV).
-    pub(super) fn pk_part_at(v: &str, w: u32, n: i64, off: &str, len: i64) -> String {
-        format!(
-            "{}[{} * ({} - {}) +: {}]",
-            v,
-            w,
-            n - len,
-            off,
-            w as i64 * len
-        )
-    }
-
     /// The offset of index `i` (SV) in an array with static bounds `b`,
     /// checked (§8.4): a constant for a static index in range.
     pub(super) fn pk_off(&mut self, i: &str, b: Bounds, loc: &Loc) -> String {
@@ -1292,6 +1164,17 @@ impl<'a> Lw<'a> {
                     Dir::Downto => l - iv,
                 }
                 .to_string();
+            }
+        }
+        // The iteration variable is immutable. Omit the dynamic check only
+        // if every iteration selects a valid element (including direction).
+        if let Some((_, _, low, high)) = self.loop_ranges.iter().rev()
+            .find(|(_, name, _, _)| name == i)
+        {
+            match dir {
+                Dir::To if l <= *low && *high <= r => return format!("({i} - ({l}))"),
+                Dir::Downto if r <= *low && *high <= l => return format!("(({l}) - {i})"),
+                _ => {}
             }
         }
         let (ls, rs, dn) = self.bounds_sv(b);

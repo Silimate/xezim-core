@@ -21,8 +21,8 @@ impl<'a> Parser<'a> {
         // §33.4.1.1: one design statement, before every rule.
         let mut design = Vec::new();
         if self.eat(TokenKind::KwDesign).is_some() {
-            // silimate: only a name starts a cell; another token (a missing `;`)
-            // was reported forever (§33.4.1.1)
+            // parse_identifier reports an error without consuming an invalid
+            // token. Only enter on a cell name and leave delimiters for recovery.
             while self.at(TokenKind::Identifier) || self.at(TokenKind::EscapedIdentifier) {
                 design.push(self.parse_cell_ref());
             }
