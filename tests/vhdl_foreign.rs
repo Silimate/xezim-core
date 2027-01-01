@@ -67,6 +67,17 @@ fn no_call_is_merged_or_folded() {
     assert_eq!(calls(&sv, "count"), 3, "in:\n{sv}");
 }
 
+/// Two calls in the bounds of a slice are two values, though their texts are
+/// equal: each bound of a target is evaluated once (§10.6.2.1), and a slice
+/// read with such bounds (§8.5) doesn't count as one of constant length.
+#[test]
+fn calls_in_the_bounds_of_a_slice_are_all_made() {
+    let sv = lowered(COUNT, "v(count + 1 downto count) := \"10\";");
+    assert_eq!(calls(&sv, "count"), 2, "target in:\n{sv}");
+    let sv = lowered(COUNT, "v(1 downto 0) := v(count + 1 downto count);");
+    assert_eq!(calls(&sv, "count"), 2, "value in:\n{sv}");
+}
+
 /// The body that the declaration's attribute makes void isn't lowered; an
 /// overload without the attribute keeps its own.
 #[test]
