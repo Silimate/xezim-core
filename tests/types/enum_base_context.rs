@@ -1,3 +1,5 @@
+//! IEEE 1800-2023 §6.19: enumeration values are computed in the base type.
+
 // §6.19: extend in the base type's context before auto-increment.
 #[test]
 fn enum_base_context() {

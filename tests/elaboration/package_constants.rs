@@ -3,6 +3,7 @@
 //! package. A constant read from a typed pattern was 0 there.
 
 use xezim_core::ElaboratedModule;
+use xezim_core::elaborate::resolve_type_width;
 
 fn elaborate(src: String) -> ElaboratedModule {
     xezim_core::parse_and_elaborate_multi(&[src], Some("top"), &[], &["top.sv".to_string()], &[])

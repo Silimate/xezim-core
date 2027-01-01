@@ -38,10 +38,10 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: cargo test (no features)
-        run: cargo test
+        run: cargo test --no-fail-fast
 
       # The parser is a path dependency, so the root test command does not
       # run its unit, integration or documentation tests.
       - name: Parser tests
         if: always()
-        run: cargo test --manifest-path xezim-parser/Cargo.toml
+        run: cargo test --no-fail-fast --manifest-path xezim-parser/Cargo.toml

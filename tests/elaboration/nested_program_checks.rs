@@ -29,3 +29,9 @@ fn legal_statements_of_a_nested_program_elaborate() {
     let m = elaborate("int y; initial begin : b int z; z = K; y = top.x + z; end").unwrap();
     assert_eq!(m.program_initial_blocks.len(), 1);
 }
+
+/// §11.5.1, §6.20.1: a block's own parameter bounds a part-select.
+#[test]
+fn block_parameter_bounds_a_part_select_in_a_nested_program() {
+    elaborate("int y; initial begin localparam HI = 3; y = x[HI:0]; end").unwrap();
+}

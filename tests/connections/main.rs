@@ -19,6 +19,7 @@ mod input_concat_selects;
 mod input_port_actual_formal_state;
 mod input_port_packed_shape_subst;
 mod input_port_variable_driven_below;
+mod instance_array_replicated_clock;
 mod instance_array_struct_ports;
 mod instance_array_typedef_row_ports;
 mod interface_exported_tasks;

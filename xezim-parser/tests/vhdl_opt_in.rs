@@ -1,3 +1,5 @@
+//! The parser command reads VHDL files only with `--ena-vhd`.
+
 use std::process::Command;
 
 #[test]

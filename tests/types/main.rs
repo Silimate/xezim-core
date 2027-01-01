@@ -6,6 +6,7 @@ mod block_local_param_dims;
 mod body_struct_localparam;
 mod coll_shapes_typedef_rows;
 mod conditional_array_assign;
+mod const_call_second_try;
 mod const_fn_call_member_select;
 mod const_fn_struct_array_writes;
 mod const_fn_struct_cast;
