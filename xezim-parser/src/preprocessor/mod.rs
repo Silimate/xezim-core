@@ -59,7 +59,7 @@ pub mod include_stats {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MacroDef {
     pub name: String,
     /// Formal parameters as (name, default) pairs. `default` is `Some` when the
@@ -67,39 +67,6 @@ pub struct MacroDef {
     /// `Some("")`. Actual args that are missing or blank fall back to it.
     pub params: Option<Vec<(String, Option<String>)>>,
     pub body: String,
-    /// Given on the command line: a `define in the source does not replace
-    /// it (`Preprocessor::command_line_wins`).
-    pub command_line: bool,
-}
-
-impl MacroDef {
-    /// A macro of the command line (`+define+NAME=body`, `-D NAME=body`).
-    pub fn from_command_line(name: impl Into<String>, body: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            body: body.into(),
-            command_line: true,
-            ..Self::default()
-        }
-    }
-
-    /// `NAME(a, b=1) body` on one line, as a `define would give it.
-    fn text(&self) -> String {
-        let params = self.params.as_ref().map_or(String::new(), |ps| {
-            let ps: Vec<String> = ps
-                .iter()
-                .map(|(p, default)| match default {
-                    Some(d) => format!("{p}={d}"),
-                    None => p.clone(),
-                })
-                .collect();
-            format!("({})", ps.join(", "))
-        });
-        let body = self.body.split_whitespace().collect::<Vec<_>>().join(" ");
-        format!("{}{} {}", self.name, params, body)
-            .trim_end()
-            .to_string()
-    }
 }
 
 /// Ends a macro usage at a `` paste and is removed once usages expand
@@ -108,6 +75,7 @@ const PASTE_SEPARATOR: char = '\u{1}';
 
 pub struct Preprocessor {
     defines: HashMap<String, MacroDef>,
+    command_line: std::collections::HashSet<String>,
     /// Directories to search for `include files (in order).
     /// Explicit `-I` / `+incdir+` directories are searched before the including
     /// file's own directory so include-path overrides take effect (§22.4).
@@ -531,8 +499,8 @@ impl Preprocessor {
                 name.to_string(),
                 MacroDef {
                     name: name.to_string(),
+                    params: None,
                     body: val.to_string(),
-                    ..Default::default()
                 },
             );
         }
@@ -543,6 +511,7 @@ impl Preprocessor {
         Self::seed_predefined(&mut defines);
         Self {
             defines,
+            command_line: Default::default(),
             include_dirs: Vec::new(),
             source_parent_dirs: Vec::new(),
             include_depth: 0,
@@ -1056,13 +1025,25 @@ impl Preprocessor {
     pub fn with_defines(defines: HashMap<String, String>) -> Self {
         let mut pp = Self::new();
         for (k, v) in defines {
-            pp.define(k.clone(), MacroDef::from_command_line(k, v));
+            pp.define_command_line(
+                k.clone(),
+                MacroDef {
+                    name: k,
+                    params: None,
+                    body: v,
+                },
+            );
         }
         pp
     }
 
-    /// Set a macro before the source is read. The last value given for a
-    /// name counts, also over an earlier one of the command line.
+    /// Command-line definitions take precedence over source definitions.
+    /// An explicit undef releases the name for subsequent source definitions.
+    pub fn define_command_line(&mut self, name: String, value: MacroDef) {
+        self.command_line.insert(name.clone());
+        self.defines.insert(name, value);
+    }
+
     pub fn define(&mut self, name: String, value: MacroDef) {
         self.defines.insert(name, value);
     }
@@ -1071,6 +1052,26 @@ impl Preprocessor {
     /// literal text), each once, in first-use order.
     pub fn undefined_macros(&self) -> Vec<String> {
         self.undefined_used.borrow().clone()
+    }
+
+    /// Command-line names that have not been explicitly undefined.
+    pub fn command_line_names(&self) -> &std::collections::HashSet<String> {
+        &self.command_line
+    }
+
+    /// Carry both definitions and their precedence into a new compilation unit.
+    pub fn inherit_defines(
+        &mut self,
+        definitions: &std::collections::HashMap<String, MacroDef>,
+        command_line: &std::collections::HashSet<String>,
+    ) {
+        for (name, definition) in definitions {
+            if command_line.contains(name) {
+                self.define_command_line(name.clone(), definition.clone());
+            } else {
+                self.define(name.clone(), definition.clone());
+            }
+        }
     }
 
     pub fn snapshot_defines(&self) -> HashMap<String, MacroDef> {
@@ -1803,12 +1804,12 @@ impl Preprocessor {
                 continue;
             }
 
-            // IEEE 1800-2023 §22.5.2: `undefineall — clear every user-defined
+            // IEEE 1800-2023 §22.5.3: `undefineall removes each source-defined
             // macro. Predefined `SV_COV_*` system constants stay (re-seeded).
             // Check BEFORE `undef so the longer name wins token match.
             if directive_word(trimmed, "`undefineall") {
                 if ifdef_stack.iter().all(|s| s.active) {
-                    self.defines.clear();
+                    self.defines.retain(|name, _| self.command_line.contains(name));
                     Self::seed_predefined(&mut self.defines);
                 }
                 output.push('\n');
@@ -1818,6 +1819,7 @@ impl Preprocessor {
             if directive_word(trimmed, "`undef") {
                 if ifdef_stack.iter().all(|s| s.active) {
                     let name = trimmed[6..].trim().to_string();
+                    self.command_line.remove(&name);
                     self.defines.remove(&name);
                 }
                 output.push('\n');
@@ -2947,47 +2949,12 @@ impl Preprocessor {
                     ));
                 }
             }
-            // eprintln!("[PP] defining macro '{}'", name);
-            let def = MacroDef {
-                name,
-                params,
-                body,
-                command_line: false,
-            };
-            if !self.command_line_wins(&def) {
-                self.defines.insert(def.name.clone(), def);
+            if self.command_line.contains(&name) {
+                return;
             }
+            self.defines
+                .insert(name.clone(), MacroDef { name, params, body });
         }
-    }
-
-    /// Whether `new`, a `define in the source, meets a macro of that name
-    /// from the command line, which then keeps its value. §22.5.1 rules only
-    /// on `define after `define and says nothing about the command line; a
-    /// value given for one run has to win over the source's to have any
-    /// effect. Another text is reported, once per `define however often its
-    /// file is read. `undef removes the macro, and a `define after it counts
-    /// again.
-    fn command_line_wins(&self, new: &MacroDef) -> bool {
-        static WARNED: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
-        let Some(old) = self.defines.get(&new.name).filter(|d| d.command_line) else {
-            return false;
-        };
-        if old.params != new.params || old.body.trim() != new.body.trim() {
-            let loc = self.here();
-            let site = format!("{}: {}", loc.short(), new.name);
-            let fresh = WARNED
-                .lock()
-                .map(|mut g| g.get_or_insert_with(HashSet::new).insert(site))
-                .unwrap_or(true);
-            if fresh {
-                self.warn_here(&format!(
-                    "'`define {}' has no effect: the command line defines '{}'",
-                    new.text(),
-                    old.text()
-                ));
-            }
-        }
-        true
     }
 
     fn expand_macros(&self, source: &str) -> String {
@@ -3945,6 +3912,23 @@ fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(x), Ok(y)) => x == y,
         _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod command_line_tests {
+    use super::Preprocessor;
+
+    #[test]
+    fn command_line_precedence_and_undefineall() {
+        let mut pp = Preprocessor::with_defines([("WIDTH".into(), "8".into())].into());
+        let text = pp.preprocess(
+            "`define WIDTH 4\n`define SOURCE 1\n`WIDTH\n`undefineall\n`WIDTH\n",
+        );
+        assert_eq!(text.split_whitespace().collect::<Vec<_>>(), ["8", "8"]);
+        assert!(!pp.is_defined("SOURCE"));
+        let text = pp.preprocess("`undef WIDTH\n`define WIDTH 3\n`WIDTH\n");
+        assert_eq!(text.trim(), "3");
     }
 }
 

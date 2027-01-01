@@ -1208,6 +1208,7 @@ pub(super) fn elaborate_items(
                 deferred_assigns.push(ca);
             }
             ModuleItem::GateInstantiation(gi) => {
+                validate_tran_switch_terminals(elab, gi)?;
                 gate_inst_to_assigns(gi, elab);
             }
             ModuleItem::AlwaysConstruct(ac) => {
@@ -1414,6 +1415,9 @@ pub(super) fn elaborate_items(
                     std::sync::Arc::new(elaborate_class_with_params(cd, Some(&elab.parameters)));
                 elab.classes.insert(cd.name.name.clone(), cls);
                 register_nested_classes(cd, &cd.name.name, elab)?;
+                if cd.is_interface {
+                    sync_interface_class_inherited_typedefs(elab);
+                }
             }
             ModuleItem::ClockingDeclaration(cd) => {
                 // §14.12 standalone designation `default clocking <name>;`
@@ -1460,7 +1464,7 @@ pub(super) fn elaborate_items(
                         let names: Vec<String> = sd.ports.iter().map(|p| p.name.clone()).collect();
                         elab.property_params.insert(sd.name.name.clone(), names);
                     }
-                    register_sva_port_defaults(elab, &sd.name.name, &sd.port_defaults);
+                    register_sva_port_defaults(elab, &sd.name.name, &sd.port_defaults, &sd.port_types);
                 } else {
                     elab.sequences.insert(sd.name.name.clone());
                 }
@@ -1473,7 +1477,7 @@ pub(super) fn elaborate_items(
                         let names: Vec<String> = pd.ports.iter().map(|p| p.name.clone()).collect();
                         elab.property_params.insert(pd.name.name.clone(), names);
                     }
-                    register_sva_port_defaults(elab, &pd.name.name, &pd.port_defaults);
+                    register_sva_port_defaults(elab, &pd.name.name, &pd.port_defaults, &pd.port_types);
                 } else {
                     elab.sequences.insert(pd.name.name.clone());
                 }
@@ -1494,7 +1498,8 @@ pub(super) fn elaborate_items(
                 collect_port_constraint_names(&cd.ports, &mut names);
                 names.extend(direct_item_constraint_names(&cd.items));
                 elab.constraint_scope_stack.push(names);
-                let body = cd.items.clone();
+                let mut body = cd.items.clone();
+                checker_apply_clock_context(&mut body);
                 let r = elaborate_items(&body, elab, all_defs);
                 elab.constraint_scope_stack.pop();
                 r?;

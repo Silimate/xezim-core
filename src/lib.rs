@@ -83,6 +83,7 @@ mod body_const_params;
 mod config_bind;
 mod body_type_params;
 mod duplicate_definitions;
+mod type_uses;
 mod param_override_lists;
 pub mod scope_tree;
 pub mod shared_names;
@@ -461,10 +462,14 @@ pub use value::Value;
 ///         v0xb3: retain coverage bin set expressions.
 ///         v0xb5: charge-aware switch drivers.
 ///         v0xb4: signal of a clocking block's output edge skews (§14.4).
-///         v0xc7: downstream wildcard-import relaxation and unconnected-interface-port checks
+///         v0xb6: typed SVA formal types (§16.8.1).
+///         v0xb7: cross body functions and cross set expressions (§19.6.1.3/§19.6.1.4).
+///         v0xb9: parameter bindings for interface class multi-extends / implements.
+///         v0xb9: ElaboratedClass::span for class diagnostic locations.
+///         v0xc8: downstream wildcard-import relaxation and unconnected-interface-port checks
 ///         (downstream's earlier `\x7c`, `\x87`, `\x88`, `\x8b`, `\x8e`, `\x93`, `\x99`, `\x9c`,
-///         `\xb0`, `\xb1` and `\xc1`) with upstream through `\xb5` (§25.3, §26.3).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xc7";
+///         `\xb0`, `\xb1`, `\xc1` and `\xc7`) with upstream through `\xb9` (§25.3, §26.3).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xc8";
 // Distinguish mixed-language artifacts without changing the SV format.
 // Keep the seven-byte prefix recognized by the CLI artifact detector.
 const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xfc";
@@ -869,6 +874,7 @@ struct LibraryMacros {
     /// did not undefine; under `Library` also the macros of the library
     /// files read so far.
     next: std::collections::HashMap<String, preprocessor::MacroDef>,
+    command_line: std::collections::HashSet<String>,
     /// The macros of the source files, and of the library files read so far,
     /// that `next` leaves out: an undefined macro use in a library file that
     /// names one gets a note naming the switch that carries it.
@@ -881,6 +887,7 @@ impl LibraryMacros {
         carry: LibraryMacroCarry,
         defines: &[(String, Option<String>)],
         source_macros: std::collections::HashMap<String, preprocessor::MacroDef>,
+        command_line: std::collections::HashSet<String>,
     ) -> Self {
         match carry {
             LibraryMacroCarry::None => {
@@ -890,6 +897,7 @@ impl LibraryMacros {
                     .filter(|k| !next.contains_key(k))
                     .collect();
                 Self {
+                    command_line: defines.iter().map(|(name, _)| name.clone()).collect(),
                     next,
                     from_sources,
                     ..Default::default()
@@ -897,6 +905,7 @@ impl LibraryMacros {
             }
             LibraryMacroCarry::Source | LibraryMacroCarry::Library => Self {
                 next: source_macros,
+                command_line,
                 ..Default::default()
             },
         }
@@ -914,6 +923,7 @@ impl LibraryMacros {
     ) {
         if carry == LibraryMacroCarry::Library {
             self.next = pp.snapshot_defines();
+            self.command_line.clone_from(pp.command_line_names());
             return;
         }
         for name in pp.undefined_macros() {
@@ -1550,6 +1560,7 @@ pub struct PreprocessedSources {
     /// Preprocessor errors over all files (empty on success).
     pub errors: Vec<String>,
     /// End-of-pass preprocessor state.
+    pub command_line_names: std::collections::HashSet<String>,
     pub macro_defines: std::collections::HashMap<String, preprocessor::MacroDef>,
     pub module_timescales: std::collections::HashMap<String, (f64, f64)>,
     /// Annex E.4–E.7: the delay mode directive each design element follows.
@@ -1571,10 +1582,13 @@ fn new_design_preprocessor(
         pp.add_include_dir(std::path::PathBuf::from(dir));
     }
     for (name, val) in defines {
-        let body = val.as_deref().unwrap_or_default();
-        pp.define(
+        pp.define_command_line(
             name.clone(),
-            preprocessor::MacroDef::from_command_line(name, body),
+            preprocessor::MacroDef {
+                name: name.clone(),
+                params: None,
+                body: val.clone().unwrap_or_default(),
+            },
         );
     }
     pp
@@ -1614,6 +1628,7 @@ pub fn preprocess_design(
         texts,
         line_maps,
         errors: pp.errors().to_vec(),
+        command_line_names: pp.command_line_names().clone(),
         macro_defines: pp.snapshot_defines(),
         module_timescales: pp.module_timescales.clone(),
         module_delay_modes: pp.module_delay_modes.clone(),
@@ -1811,6 +1826,7 @@ fn parse_and_elaborate_multi_traced(
         crate::hasher::HashMap::default();
     let mut pp = new_design_preprocessor(include_dirs, defines);
     let mut duplicate_definitions = duplicate_definitions::DuplicateDefinitions::default();
+    let mut type_uses = type_uses::TypeUses::default();
     let mut externs = sv_parser::parse::ExternDesignHeaders::default();
 
     for i in 0..file_count {
@@ -1967,7 +1983,12 @@ fn parse_and_elaborate_multi_traced(
         // Second, AST-level strict pass (runs alongside the permissive parser;
         // gated by --strict, on by default). Rejects LRM violations the main
         // parser accepts. See sv_parser::strict_check.
-        let strict_viol = sv_parser::strict_check::strict_diagnostics(&source_ast.descriptions);
+        let mut strict_viol = sv_parser::strict_check::strict_diagnostics(&source_ast.descriptions);
+        let mut types = type_uses.check_file(&source_ast.descriptions);
+        if sv_parser::strict_checks() {
+            types.retain(|t| !strict_viol.iter().any(|v| v.span.start == t.span.start));
+            strict_viol.extend(types);
+        }
         if !strict_viol.is_empty() {
             progress_clear();
             let errs = render_parse_diagnostics(
@@ -2047,22 +2068,24 @@ fn parse_and_elaborate_multi_traced(
         line_maps.push(line_map);
     }
 
-    let (source_macros, module_timescales, module_ts_own_file, module_delay_modes) = match pre {
+    let (source_macros, command_line, module_timescales, module_ts_own_file, module_delay_modes) = match pre {
         Some(p) => (
             p.macro_defines,
+            p.command_line_names,
             p.module_timescales,
             p.module_ts_own_file,
             p.module_delay_modes,
         ),
         None => (
             pp.snapshot_defines(),
+            pp.command_line_names().clone(),
             pp.module_timescales.clone(),
             pp.module_ts_own_file.clone(),
             pp.module_delay_modes.clone(),
         ),
     };
     let macro_carry = library_macro_carry();
-    let lib_macros = LibraryMacros::new(macro_carry, defines, source_macros);
+    let lib_macros = LibraryMacros::new(macro_carry, defines, source_macros, command_line);
     // A `-v` library file supplies only modules, interfaces, programs and
     // primitives, so its packages are not compiled (#937). With
     // `--relax-library-packages` they are, as if the file were also a source
@@ -2090,6 +2113,7 @@ fn parse_and_elaborate_multi_traced(
         // branch of a later one in both passes: the package compiled here is
         // then the one the adopted module imports.
         let mut pkg_macros = lib_macros.next.clone();
+        let mut pkg_cli = lib_macros.command_line.clone();
         for file in lib_files {
             let path = std::path::PathBuf::from(&file);
             // An unreadable file is reported when the library is indexed.
@@ -2100,12 +2124,11 @@ fn parse_and_elaborate_multi_traced(
             for dir in include_dirs {
                 lpp.add_include_dir(std::path::PathBuf::from(dir));
             }
-            for (name, def) in &pkg_macros {
-                lpp.define(name.clone(), def.clone());
-            }
+            lpp.inherit_defines(&pkg_macros, &pkg_cli);
             let preprocessed = lpp.preprocess_file(&text, Some(&path));
             if macro_carry == LibraryMacroCarry::Library {
                 pkg_macros = lpp.snapshot_defines();
+                pkg_cli.clone_from(lpp.command_line_names());
             }
             let line_map = lpp.take_line_map();
             let result = sv_parser::parse_for_file(&preprocessed, Some(&path));
@@ -2250,6 +2273,29 @@ fn set_param_default(
     {
         assignments[ai].init = Some(value);
     }
+}
+
+/// Parse a type fragment (e.g. `logic [2:0]`, `byte`) into a `DataType`.
+pub(crate) fn parse_override_type(text: &str) -> Option<ast::types::DataType> {
+    use ast::decl::ModuleItem;
+    let src = format!("module __xezim_type_arg; typedef {} __xezim_t;\nendmodule\n", text);
+    let mut parser = sv_parser::parse::Parser::new(lexer::Lexer::new(&src).tokenize());
+    let parsed = parser.parse_source_text();
+    let has_err = parser
+        .diagnostics()
+        .iter()
+        .any(|d| d.severity == diagnostics::Severity::Error);
+    drop(parser);
+    if has_err {
+        return None;
+    }
+    let Some(ast::Description::Module(m)) = parsed.descriptions.into_iter().next() else {
+        return None;
+    };
+    m.items.into_iter().find_map(|it| match it {
+        ModuleItem::TypedefDeclaration(td) => Some(td.data_type),
+        _ => None,
+    })
 }
 
 /// Parse a `-g` value as a constant expression; None when it is not one.
@@ -2593,6 +2639,69 @@ fn parse_and_elaborate(
     // source order, as the fallback for modules with no timescale of their
     // own.
     let mut unit_scope_ts: (Option<i32>, Option<i32>) = (None, None);
+    // §3.14.2.3(a): a nested module/interface definition inherits the time
+    // unit (and, by the same precedence, the time precision) of the enclosing
+    // definition; its own declaration overrides the inherited field. Nested
+    // definitions are hoisted under the qualified key `<parent>::<inner>`
+    // (see `hoist_nested` below), so register that key here — without an
+    // entry they fell back to the global tick as both unit and precision and
+    // their delays scaled by the tick (a `#2` under an enclosing 1ns/1ps ran
+    // 2ps). Registering before the tick is chosen also lets a nested
+    // definition's own finer precision refine the global tick (§3.14.2.3).
+    fn register_nested_timescales(
+        items: &[ast::decl::ModuleItem],
+        parent: &str,
+        parent_exp: (i32, i32),
+        force: Option<(i32, i32)>,
+        eff_ts: &mut crate::hasher::HashMap<String, (f64, f64)>,
+    ) {
+        use ast::decl::ModuleItem;
+        for item in items {
+            match item {
+                ModuleItem::NestedModule(inner) => {
+                    let mut local_u: Option<i32> = None;
+                    let mut local_p: Option<i32> = None;
+                    for it in &inner.items {
+                        if let ModuleItem::TimeunitsDecl(td) = it {
+                            if let Some(u) = &td.unit {
+                                local_u = Some(elaborate::time_literal_to_exp(u));
+                            }
+                            if let Some(p) = &td.precision {
+                                local_p = Some(elaborate::time_literal_to_exp(p));
+                            }
+                        }
+                    }
+                    let exp = force.unwrap_or((
+                        local_u.unwrap_or(parent_exp.0),
+                        local_p.unwrap_or(parent_exp.1),
+                    ));
+                    let key = format!("{}::{}", parent, inner.name.name);
+                    eff_ts.insert(
+                        key.clone(),
+                        (elaborate::exp_to_secs(exp.0), elaborate::exp_to_secs(exp.1)),
+                    );
+                    register_nested_timescales(&inner.items, &key, exp, force, eff_ts);
+                }
+                ModuleItem::GenerateRegion(gr) => {
+                    register_nested_timescales(&gr.items, parent, parent_exp, force, eff_ts)
+                }
+                ModuleItem::GenerateIf(gi) => {
+                    for (_, branch) in &gi.branches {
+                        register_nested_timescales(branch, parent, parent_exp, force, eff_ts);
+                    }
+                }
+                ModuleItem::GenerateCase(gc) => {
+                    for arm in &gc.arms {
+                        register_nested_timescales(&arm.items, parent, parent_exp, force, eff_ts);
+                    }
+                }
+                ModuleItem::GenerateFor(gf) => {
+                    register_nested_timescales(&gf.items, parent, parent_exp, force, eff_ts)
+                }
+                _ => {}
+            }
+        }
+    }
     for desc in &all_descriptions {
         if let ast::Description::TimeunitsDecl(td) = desc {
             if let Some(u) = &td.unit {
@@ -2699,6 +2808,7 @@ fn parse_and_elaborate(
                     name.clone(),
                     (elaborate::exp_to_secs(u), elaborate::exp_to_secs(p)),
                 );
+                register_nested_timescales(ts_items, name, (u, p), cli.force, &mut eff_ts);
             }
         }
     }
@@ -2737,6 +2847,7 @@ fn parse_and_elaborate(
         });
         if let Some((u, p)) = effective {
             eff_ts.insert(name.clone(), (elaborate::exp_to_secs(u), elaborate::exp_to_secs(p)));
+            register_nested_timescales(items, name, (u, p), cli.force, &mut eff_ts);
         }
     }
     // §3.14.2.2 — a design that MIXES timed and untimed modules is a common
@@ -2752,10 +2863,10 @@ fn parse_and_elaborate(
         }
     }
     // §10: warn on a named assignment that matched no module definition.
-    for name in cli.named.keys() {
-        if !named_matched.contains(name) {
-            eprintln!("[warn] --module-timescale did not match module '{}'", name);
-        }
+    let mut unmatched: Vec<_> = cli.named.keys().filter(|name| !named_matched.contains(*name)).collect();
+    unmatched.sort_unstable();
+    for name in unmatched {
+        eprintln!("[warn] --module-timescale did not match module '{}'", name);
     }
 
     // Global simulation tick = the finest precision across the design
@@ -2811,6 +2922,7 @@ fn parse_and_elaborate(
     let mut top_level_lets = Vec::new();
     let mut top_level_functions: Vec<ast::decl::FunctionDeclaration> = Vec::new();
     let mut top_level_tasks: Vec<ast::decl::TaskDeclaration> = Vec::new();
+    let mut early_unit_methods: Vec<(String, String, ast::Span)> = Vec::new();
     let mut top_level_nettypes: Vec<ast::decl::NettypeDeclaration> = Vec::new();
     // §35.5.4: a compilation-unit `import "DPI-C"` is visible in every
     // module of the unit, exactly like a $unit function — it was the one
@@ -2964,6 +3076,7 @@ fn parse_and_elaborate(
                             params: n.params,
                             ports: n.ports,
                             items: n.items,
+                            let_sampled_usage_spans: n.let_sampled_usage_spans,
                             endlabel: n.endlabel,
                             span: n.span,
                         };
@@ -3116,6 +3229,13 @@ fn parse_and_elaborate(
                 top_level_imports.push(id);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Checker(c)) => {
+                // §17.2: stamp the checker's own redefined default
+                // clocking onto its assertions before lowering it to a
+                // module definition; the stamped clock's formal names
+                // are rewritten to the actuals at instantiation, and a
+                // §17.5 procedure-inferred clock overwrites it there.
+                let mut items = c.items;
+                elaborate::checker_apply_clock_context(&mut items);
                 let m = ast::module::ModuleDeclaration {
                     default_net_type: Some(ast::types::NetType::Wire),
                     lexical_parent: None,
@@ -3125,7 +3245,8 @@ fn parse_and_elaborate(
                     name: c.name,
                     params: Vec::new(),
                     ports: c.ports,
-                    items: c.items,
+                    items,
+                    let_sampled_usage_spans: Vec::new(),
                     endlabel: c.endlabel,
                     span: c.span,
                 };
@@ -3136,12 +3257,30 @@ fn parse_and_elaborate(
                 top_level_lets.push(*l);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Function(mut f)) => {
+                if let Some(head) = f.name.scopes.first()
+                    && !class_defs.contains_key(head.name.name.as_str())
+                {
+                    early_unit_methods.push((
+                        head.name.name.clone(),
+                        f.name.name.name.clone(),
+                        f.span,
+                    ));
+                }
                 let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
                 elaborate::scope_time_port_defaults(&mut f.ports, u, p);
                 elaborate::rewrite_scope_time_semantics(&mut f.items, u, p, tick_s);
                 top_level_functions.push(*f);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Task(mut t)) => {
+                if let Some(head) = t.name.scopes.first()
+                    && !class_defs.contains_key(head.name.name.as_str())
+                {
+                    early_unit_methods.push((
+                        head.name.name.clone(),
+                        t.name.name.name.clone(),
+                        t.span,
+                    ));
+                }
                 let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
                 elaborate::scope_time_port_defaults(&mut t.ports, u, p);
                 elaborate::rewrite_scope_time_semantics(&mut t.items, u, p, tick_s);
@@ -3216,6 +3355,19 @@ fn parse_and_elaborate(
                 definitions.insert(name, SourceDefinition::Udp(Rc::new(u)));
             }
             _ => {}
+        }
+    }
+
+    // §8.24: an out-of-block method body at compilation-unit ($unit) scope must
+    // follow its class declaration in the unit.
+    for (cls, method, span) in early_unit_methods {
+        if class_defs.contains_key(&cls) {
+            return Err(elaborate::tls_span_error(
+                span,
+                &format!(
+                    "Out-of-block method '{cls}::{method}' appears before class '{cls}' is declared (IEEE 1800-2023 §8.24)"
+                ),
+            ));
         }
     }
 
@@ -4714,6 +4866,14 @@ fn parse_and_elaborate(
         .parameters
     };
     let mut phase_t = std::time::Instant::now();
+    // §20.4 / §11.2.1: while the top module elaborates, its const-eval of
+    // `$timeunit`/`$timeprecision` ($20.4, sv-2023) reads its own timescale
+    // from `module_timescale_exp` (the `` `timescale ``/`timeunit`/CLI-derived
+    // per-design-element table) via `MODULE_TIMESCALE_TLS`. Without the bind, a
+    // `localparam int TU = $timeunit;` folded to 0.
+    let _ts_guard = elaborate::ModuleTimescaleGuard::new(
+        module_timescale_exp.get(elab_def.name()).copied().unwrap_or((-9, -9)),
+    );
     let mut elab = elaborate::elaborate_module_with_defs(
         elab_def,
         &params,
@@ -4861,6 +5021,10 @@ fn parse_and_elaborate(
     }
     elaborate::validate_inlined_procedural_drivers(&elab)?;
     elaborate::validate_pending_cont_assigns(&elab)?;
+    // §14.11/§14.12: cycle delays resolve against the default clocking of
+    // their own scope. After inlining, every instance scope, pending
+    // block, and scope's clocking blocks are registered.
+    elaborate::resolve_default_clocking_scopes(&mut elab)?;
     elab_phase("inline instantiations", &mut phase_t);
     // §26.3: a bare `$unit` enum member that a package also declares reads
     // the `$unit` value at run time, not the last package registered.
@@ -4916,6 +5080,9 @@ fn parse_and_elaborate(
     elaborate::resolve_exported_tasks(&mut elab)?;
     // §28.8: bidirectional switches need every terminal's drivers in hand.
     elaborate::validate_uwire_drivers(&elab)?;
+    // §28.13/§28.14: a MOS output's strength follows its data net, also
+    // through the bidirectional switches, which are still in hand here.
+    elaborate::resolve_mos_strengths(&mut elab);
     elaborate::resolve_bidirectional_switches(&mut elab);
     // §6.6.7: fold user-defined nettype drivers — after inlining, so drivers
     // arriving from several instances through ports resolve together with any
@@ -4958,6 +5125,7 @@ fn parse_and_elaborate(
     // Link `function ClassName::m(); ...` out-of-class bodies into their
     // classes — must run after inline_instantiations repopulates classes.
     elaborate::link_extern_methods(&mut elab, &def_refs, unit_fns, unit_tasks)?;
+    elaborate::validate_out_of_block_visibility(&elab)?;
     // Multi-top hoist: a synthetic `__xezim_multi_top` wrapper flattens each
     // top-level module as a child instance (so its signals/initials are
     // namespaced and run), but the child-inline path drops module-LOCAL static
@@ -5766,6 +5934,7 @@ fn make_multi_top_wrapper(modules: &[String]) -> ast::module::ModuleDeclaration 
         params: vec![],
         ports: ast::module::PortList::Empty,
         items,
+        let_sampled_usage_spans: Vec::new(),
         endlabel: None,
         span: ast::Span::dummy(),
     }
@@ -5981,9 +6150,7 @@ fn resolve_library_modules(
         for dir in include_dirs {
             pp.add_include_dir(std::path::PathBuf::from(dir));
         }
-        for (name, def) in lib_macros.next.iter() {
-            pp.define(name.clone(), def.clone());
-        }
+        pp.inherit_defines(&lib_macros.next, &lib_macros.command_line);
         let preprocessed = pp.preprocess_file(&source, Some(&path));
         if speculative && !has_standalone_design_keyword(&preprocessed) {
             return;

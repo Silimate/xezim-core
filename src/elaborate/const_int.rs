@@ -185,30 +185,22 @@ pub(super) fn const_unpacked_decl_bounds(
 /// signedness, or real). None when the call's shape, the function or any
 /// argument cannot be resolved — callers keep their prior fallback.
 ///
-/// The call can be evaluated twice (`call_or_as_before`), and each try takes
-/// its own table from `params`. A plain table stays the caller's: both tries
-/// borrow the same one. Overlaid rows are flattened into a new table that
-/// belongs to the try and ends in its shell, so the rows are copied once for
-/// the first try and again only for a second one.
+/// A plain table of `params` stays the caller's. Overlaid rows are flattened
+/// into a new table, once, which ends in the shell of the call.
 pub(super) fn const_eval_user_call<P: ParamLookup>(
     expr: &Expression,
     params: Option<&P>,
 ) -> Option<Value> {
-    call_or_as_before(|| eval_user_call(expr, params.map(ParamLookup::to_hashmap)))
+    call_or_as_before(|| eval_user_call(expr, params))
 }
 
-/// One try of `const_eval_user_call`. `params` is the scope of the call: the
-/// caller's own table, or one that was made for this try.
-fn eval_user_call(
-    expr: &Expression,
-    params: Option<std::borrow::Cow<'_, HashMap<String, Value>>>,
-) -> Option<Value> {
+fn eval_user_call<P: ParamLookup>(expr: &Expression, params: Option<&P>) -> Option<Value> {
     let ExprKind::Call(bx_call1) = &expr.kind else {
         return None;
     };let (func, args) = (&bx_call1.func, &bx_call1.args);
     // §11.2.1: a built-in method of a parameter, `STR.len()`.
-    let method = match &params {
-        Some(p) => const_method_value(expr, &**p),
+    let method = match params {
+        Some(p) => const_method_value(expr, p),
         None => param_fallback_with(|fallback| const_method_value(expr, fallback)),
     };
     if method.is_some() {
@@ -265,10 +257,10 @@ fn eval_user_call(
             .cloned()
     })?;
     let mut shell = ElaboratedModule::new(String::new());
-    // A table built for this call (an overlay, flattened) moves into the shell.
+    // A table made for this call (an overlay, flattened) moves into the shell.
     // A borrowed one is copied and stays in use: `imported_parameter` knows an
     // instance's scope by the address of its table.
-    let params = match params {
+    let params = match params.map(ParamLookup::to_hashmap) {
         Some(std::borrow::Cow::Owned(table)) => {
             shell.parameters = table;
             None
@@ -905,6 +897,12 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                 })
         }
         ExprKind::Binary { op, left, right } => {
+            if matches!(op, BinaryOp::Lt | BinaryOp::Leq | BinaryOp::Gt | BinaryOp::Geq)
+                && let Some(p) = params
+                && (names_string_param(left, p) || names_string_param(right, p))
+            {
+                return eval_const_expr_val_inner(expr, p, &mut const_context::Types::default()).to_i64();
+            }
             // LRM §11.4 — full operator set, evaluated in i64 context.
             // Short-circuit logical/conditional handled separately to avoid
             // unnecessary right-side eval (and to match LRM §11.4.7 logical
@@ -1194,8 +1192,8 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
             // evaluator applies the cast width as the operand's context. A
             // cast in a dimension (`logic [int'(A + B) - 1:0]`) left the range
             // unresolved.
-            "$__xz_size_cast" | "$__xz_type_cast" | "$__xz_named_cast" => {
-                let check_start = if name.as_str() == "$__xz_size_cast" { 0 } else { 1 };
+            "$__xz_size_cast" | "$__xz_type_cast" | "$__xz_named_cast" | "$__xz_const_cast" => {
+                let check_start = if matches!(name.as_str(), "$__xz_size_cast" | "$__xz_const_cast") { 0 } else { 1 };
                 for arg in args.iter().skip(check_start) {
                     if expr_has_unbound_ident(arg, params) {
                         return None;
@@ -1302,6 +1300,24 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                 // one, has the width that its declared type gives it. The field
                 // layouts below are kept by a variable's name alone, so theirs
                 // may be that of another module's variable.
+                // §20.6.2: an unpacked parameter element has its own
+                // declared width, including a package-qualified element.
+                if matches!(&inner.kind, ExprKind::Index { .. } | ExprKind::MemberAccess(_))
+                    || matches!(&inner.kind, ExprKind::Ident(h) if h.path.len() > 1)
+                {
+                    if let Some(p) = params {
+                        let mut keys = Vec::new();
+                        const_index_base_keys(inner, Some(p), &mut keys);
+                        if let Some(v) = keys.iter().find_map(|k| p.get(k)) {
+                            return Some(v.width as i64);
+                        }
+                    }
+                }
+                if matches!(&inner.kind, ExprKind::MemberAccess(_))
+                    && let Some(width) = decl_var_query("$bits", std::slice::from_ref(inner), params)
+                {
+                    return Some(width);
+                }
                 let declared = params
                     .and_then(|p| scoped_constant_bits(inner, p))
                     .map(i64::from)
@@ -1338,10 +1354,22 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                             // Then fall through to the thread-local typedef
                             // table (set by callers that have one available).
                             .or_else(|| {
+                                let scoped = (hier.path.len() >= 2
+                                    && hier.path[1..].iter().all(|s| s.scoped))
+                                .then(|| {
+                                    hier.path
+                                        .iter()
+                                        .map(|s| s.name.name.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("::")
+                                });
                                 TYPEDEFS_TLS.with(|td| {
-                                    td.borrow()
-                                        .as_ref()
-                                        .and_then(|m| m.get(name).copied())
+                                    let b = td.borrow();
+                                    let m = b.as_ref()?;
+                                    scoped
+                                        .as_deref()
+                                        .and_then(|k| m.get(k).copied())
+                                        .or_else(|| m.get(name).copied())
                                         .map(|w| w as i64)
                                 })
                             })

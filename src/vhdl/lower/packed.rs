@@ -760,6 +760,11 @@ impl<'a> Lw<'a> {
 
     /// The expression as representation `to`.
     pub(super) fn ex_as(&mut self, h: &HExpr, to: &Repr) -> String {
+        if let Repr::Pk(w, n) = to
+            && let Some(v) = self.moving_ex(h, *w, *n)
+        {
+            return v;
+        }
         let v = self.ex(h);
         let from = self.erepr(h);
         if from == *to {
@@ -850,6 +855,23 @@ impl<'a> Lw<'a> {
                 elem = elem,
                 n = n,
                 w = w,
+                m = n - 1
+            );
+        }
+        fname
+    }
+
+    /// The function making struct `name` from the elements `left` to `right`
+    /// of a packed vector whose left bound is `vh_l` (§8.5), with the checks
+    /// of `ARR_slice`. It reads only the slice, however long the vector is.
+    pub(super) fn pk_slice_fn(&mut self, name: &str, w: u32, n: i64) -> String {
+        let fname = format!("{}_spk{}_{}", name, w, n);
+        if self.pk_fns.insert(fname.clone()) {
+            let elem = self.arr_elem_sv(name);
+            let _ = write!(
+                self.type_defs,
+                "  function automatic {name} {fname}(bit [{hi}:0] vh_v, longint vh_l, bit vh_dn, longint left, longint right, bit dn, string file, int line);\n    {elem} vh_t[];\n    longint vh_n, vh_r;\n    int vh_off;\n    vh_n = dn ? left - right + 1 : right - left + 1;\n    if (vh_n <= 0) return {name}_mk(left, right, dn, vh_t);\n    if (dn != vh_dn) vh_fatal($sformatf(\"slice direction mismatch at %s:%0d\", file, line));\n    vh_r = vh_dn ? vh_l - {m} : vh_l + {m};\n    vh_off = vh_ixs(left, right, vh_l, vh_r, vh_dn, file, line);\n    vh_t = new[vh_n];\n    for (int vh_i = 0; vh_i < vh_n; vh_i++) vh_t[vh_i] = vh_v[{w} * ({m} - vh_off - vh_i) +: {w}];\n    return {name}_from(left, dn, vh_t);\n  endfunction\n",
+                hi = w as i64 * n - 1,
                 m = n - 1
             );
         }
@@ -1036,6 +1058,17 @@ impl<'a> Lw<'a> {
                     Dir::Downto => l - iv,
                 }
                 .to_string();
+            }
+        }
+        // The iteration variable is immutable. Omit the dynamic check only
+        // if every iteration selects a valid element (including direction).
+        if let Some((_, _, low, high)) = self.loop_ranges.iter().rev()
+            .find(|(_, name, _, _)| name == i)
+        {
+            match dir {
+                Dir::To if l <= *low && *high <= r => return format!("({i} - ({l}))"),
+                Dir::Downto if r <= *low && *high <= l => return format!("(({l}) - {i})"),
+                _ => {}
             }
         }
         let (ls, rs, dn) = self.bounds_sv(b);

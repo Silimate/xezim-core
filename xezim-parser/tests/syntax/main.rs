@@ -3,9 +3,7 @@
 mod case_optional_storage;
 mod chapter6_strength_syntax;
 mod checker_free_variable;
-// Reads `--dump-json`.
-#[cfg(feature = "json-cli")]
-mod command_line_macros;
+mod class_variable_type_arguments;
 mod config_design_unterminated;
 mod constructor_call_arguments_1643;
 mod dist_default;
@@ -24,6 +22,8 @@ mod paren_size_cast;
 mod parenless_subroutine_call;
 mod port_decl_escaped_name_after_type;
 mod prototype_return_packed_dims;
+mod randsequence_case_production;
+mod randsequence_production_values;
 mod wait_order_event_names;
 mod size_probe;
 mod solve_before_size;
