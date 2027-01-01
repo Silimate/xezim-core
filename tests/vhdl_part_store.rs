@@ -20,6 +20,8 @@ architecture a of t is
   type recs_t is array (0 to 3) of rec_t;
   type words_p is array (0 to 3) of mem_p;
   procedure set (x : out std_ulogic) is begin x := '1'; end procedure;
+  procedure next_set (x : out std_ulogic; k : inout integer) is begin k := k + 1; x := '1'; end procedure;
+  procedure drop_set (x : out std_ulogic; p : inout mem_p) is begin p := null; x := '1'; end procedure;
   procedure fill (x : out std_ulogic_vector) is begin x := (x'range => '1'); end procedure;
 begin
   process
@@ -144,4 +146,30 @@ fn the_copy_of_an_actuals_slice_is_made_after_the_call() {
             .any(|l| l.trim_start().starts_with("vh_sp")),
         "no copy after the call:\n{sv}"
     );
+}
+
+/// §4.2.2.2, §9.3.4: the actual is the object that its name denotes before
+/// the call. What the call changes in the name doesn't move the store.
+#[test]
+fn the_actual_is_the_one_before_the_call() {
+    for (stmt, changed) in [
+        ("next_set(m(j)(5), j);", "_j"),
+        ("next_set(v(8*i+7 downto 8*i)(8*i), i);", "_i"),
+        ("next_set(q(j)(3), j);", "_j"),
+        ("drop_set(q(j)(3), q);", "_q"),
+    ] {
+        let sv = process(stmt);
+        let call = sv.find("_set(vh_sa").expect("the call");
+        let stores: Vec<&str> = sv[call..].lines().skip(1).collect();
+        assert!(stores.iter().any(|l| l.contains("vh_sa")), "{stmt}:\n{sv}");
+        let name = |l: &&&str| {
+            l.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|w| w.starts_with("vh_o") && w.ends_with(changed))
+        };
+        let moved: Vec<_> = stores.iter().filter(name).collect();
+        assert!(
+            moved.is_empty(),
+            "{stmt} reads {changed} after the call: {moved:?}"
+        );
+    }
 }
