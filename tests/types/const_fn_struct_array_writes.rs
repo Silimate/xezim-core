@@ -595,10 +595,10 @@ fn a_step_of_another_variable() {
             1,
         ),
         // §6.11.2: a two-state variable holds 0 for an x.
-        ("int", "map_t m; int n; m = '0; n = 'x; n++; return n;", 1),
+        ("int", "map_t m; int k; m = '0; k = 'x; k++; return k;", 1),
         (
             "int",
-            "map_t m; bit [3:0] n; m = '0; n = 4'b1x01; --n; return n;",
+            "map_t m; bit [3:0] k; m = '0; k = 4'b1x01; --k; return k;",
             8,
         ),
         ("int", "map_t m; m = '0; @ = 'x; @++; return @;", 1),
