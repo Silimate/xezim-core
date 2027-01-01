@@ -3,6 +3,9 @@
 mod case_optional_storage;
 mod chapter6_strength_syntax;
 mod checker_free_variable;
+// Reads `--dump-json`.
+#[cfg(feature = "json-cli")]
+mod command_line_macros;
 mod config_design_unterminated;
 mod constructor_call_arguments_1643;
 mod dist_default;

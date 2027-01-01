@@ -8,6 +8,8 @@ use std::sync::OnceLock;
 mod condanalysis;
 mod convert;
 
+pub use convert::fold;
+
 use vhdl_lang::{Severity, SeverityMap, Source, VHDLParser, VHDLStandard};
 
 use crate::vhdl::ast;

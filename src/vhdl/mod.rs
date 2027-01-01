@@ -17,9 +17,12 @@ mod cst;
 mod foreign;
 pub mod libraries;
 mod lower;
+mod paths;
 pub mod sema;
 
+pub(crate) use foreign::lowered_name;
 pub use lower::real_image;
+pub(crate) use paths::Paths;
 
 use std::sync::Mutex;
 

@@ -59,7 +59,7 @@ pub mod include_stats {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MacroDef {
     pub name: String,
     /// Formal parameters as (name, default) pairs. `default` is `Some` when the
@@ -67,6 +67,39 @@ pub struct MacroDef {
     /// `Some("")`. Actual args that are missing or blank fall back to it.
     pub params: Option<Vec<(String, Option<String>)>>,
     pub body: String,
+    /// Given on the command line: a `define in the source does not replace
+    /// it (`Preprocessor::command_line_wins`).
+    pub command_line: bool,
+}
+
+impl MacroDef {
+    /// A macro of the command line (`+define+NAME=body`, `-D NAME=body`).
+    pub fn from_command_line(name: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            body: body.into(),
+            command_line: true,
+            ..Self::default()
+        }
+    }
+
+    /// `NAME(a, b=1) body` on one line, as a `define would give it.
+    fn text(&self) -> String {
+        let params = self.params.as_ref().map_or(String::new(), |ps| {
+            let ps: Vec<String> = ps
+                .iter()
+                .map(|(p, default)| match default {
+                    Some(d) => format!("{p}={d}"),
+                    None => p.clone(),
+                })
+                .collect();
+            format!("({})", ps.join(", "))
+        });
+        let body = self.body.split_whitespace().collect::<Vec<_>>().join(" ");
+        format!("{}{} {}", self.name, params, body)
+            .trim_end()
+            .to_string()
+    }
 }
 
 /// Ends a macro usage at a `` paste and is removed once usages expand
@@ -498,8 +531,8 @@ impl Preprocessor {
                 name.to_string(),
                 MacroDef {
                     name: name.to_string(),
-                    params: None,
                     body: val.to_string(),
+                    ..Default::default()
                 },
             );
         }
@@ -1023,18 +1056,13 @@ impl Preprocessor {
     pub fn with_defines(defines: HashMap<String, String>) -> Self {
         let mut pp = Self::new();
         for (k, v) in defines {
-            pp.defines.insert(
-                k.clone(),
-                MacroDef {
-                    name: k,
-                    params: None,
-                    body: v,
-                },
-            );
+            pp.define(k.clone(), MacroDef::from_command_line(k, v));
         }
         pp
     }
 
+    /// Set a macro before the source is read. The last value given for a
+    /// name counts, also over an earlier one of the command line.
     pub fn define(&mut self, name: String, value: MacroDef) {
         self.defines.insert(name, value);
     }
@@ -2920,9 +2948,46 @@ impl Preprocessor {
                 }
             }
             // eprintln!("[PP] defining macro '{}'", name);
-            self.defines
-                .insert(name.clone(), MacroDef { name, params, body });
+            let def = MacroDef {
+                name,
+                params,
+                body,
+                command_line: false,
+            };
+            if !self.command_line_wins(&def) {
+                self.defines.insert(def.name.clone(), def);
+            }
         }
+    }
+
+    /// Whether `new`, a `define in the source, meets a macro of that name
+    /// from the command line, which then keeps its value. §22.5.1 rules only
+    /// on `define after `define and says nothing about the command line; a
+    /// value given for one run has to win over the source's to have any
+    /// effect. Another text is reported, once per `define however often its
+    /// file is read. `undef removes the macro, and a `define after it counts
+    /// again.
+    fn command_line_wins(&self, new: &MacroDef) -> bool {
+        static WARNED: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+        let Some(old) = self.defines.get(&new.name).filter(|d| d.command_line) else {
+            return false;
+        };
+        if old.params != new.params || old.body.trim() != new.body.trim() {
+            let loc = self.here();
+            let site = format!("{}: {}", loc.short(), new.name);
+            let fresh = WARNED
+                .lock()
+                .map(|mut g| g.get_or_insert_with(HashSet::new).insert(site))
+                .unwrap_or(true);
+            if fresh {
+                self.warn_here(&format!(
+                    "'`define {}' has no effect: the command line defines '{}'",
+                    new.text(),
+                    old.text()
+                ));
+            }
+        }
+        true
     }
 
     fn expand_macros(&self, source: &str) -> String {

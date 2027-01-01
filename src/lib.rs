@@ -1571,13 +1571,10 @@ fn new_design_preprocessor(
         pp.add_include_dir(std::path::PathBuf::from(dir));
     }
     for (name, val) in defines {
+        let body = val.as_deref().unwrap_or_default();
         pp.define(
             name.clone(),
-            preprocessor::MacroDef {
-                name: name.clone(),
-                params: None,
-                body: val.clone().unwrap_or_default(),
-            },
+            preprocessor::MacroDef::from_command_line(name, body),
         );
     }
     pp
@@ -2566,7 +2563,7 @@ fn parse_and_elaborate(
     elaborate::class_scope_types::install(&all_descriptions);
     pkg_scope::stamp_automatic_subroutines(&mut all_descriptions);
     oom_trace::checkpoint("prepare.automatic.ready", &[]);
-    scope_tree::build_design(&mut all_descriptions);
+    scope_tree::build_design(&mut all_descriptions, top_module_name);
     oom_trace::checkpoint("prepare.scope_tree.ready", &[]);
     let cli = module_timescale_cli();
     let lib_cli = library_cli_cell().lock().unwrap().clone();
