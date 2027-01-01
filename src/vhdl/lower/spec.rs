@@ -538,15 +538,7 @@ impl<'a> Lw<'a> {
             );
             let ar = self.erepr(x);
             if writes && (self.stored_after_call(x) || *pr != ar) {
-                self.tmp += 1;
-                let t = format!("vh_sa{}", self.tmp);
-                self.temps.push((t.clone(), pr.sv()));
-                let v = self.ex_as(x, pr);
-                let _ = std::fmt::Write::write_fmt(&mut before, format_args!("{}{} = {};\n", pad, t, v));
-                let bsv = self.bounds_of(x);
-                let back = self.coerce(t.clone(), pr, &ar, bsv, loc);
-                after.push_str(&self.assign_to(x, back, ind));
-                a.push(t);
+                a.push(self.var_actual(x, pr, &mut before, &mut after, ind, loc));
             } else {
                 let declared = self.repr(self.d.objects[*p].ty, &x.loc);
                 if *pr != declared {

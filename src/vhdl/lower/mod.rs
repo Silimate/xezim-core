@@ -211,8 +211,8 @@ struct Lw<'a> {
     /// driven by field (`leaves::Step::PRec`), one leaf per element and
     /// field, so several processes may drive different elements.
     record_pack_split: BTreeSet<TypeId>,
-    /// Index and bound expressions of a name (by address) evaluated before
-    /// the statement that uses it (`freeze`).
+    /// Index, bound and access expressions of a name (by address) evaluated
+    /// before the statement that uses it (`freeze`).
     frozen: HashMap<*const HExpr, String>,
     /// Likewise the range of each slice type in that target's name, which
     /// an aggregate assigned to the slice takes (§9.3.3.3).
@@ -4213,15 +4213,7 @@ impl<'a> Lw<'a> {
                         // variable of its own in SV, or is one of another
                         // representation: through a temporary stored
                         // back into the actual after the call (§4.2.2.2).
-                        self.tmp += 1;
-                        let t = format!("vh_sa{}", self.tmp);
-                        self.temps.push((t.clone(), pr.sv()));
-                        let v = self.ex_as(x, &pr);
-                        let _ = writeln!(before, "{}{} = {};", pad, t, v);
-                        let bsv = self.bounds_of(x);
-                        let back = self.coerce(t.clone(), &pr, &ar, bsv, loc);
-                        after.push_str(&self.assign_to(x, back, ind));
-                        a.push(t);
+                        a.push(self.var_actual(x, &pr, &mut before, &mut after, ind, loc));
                     } else {
                         a.extend(self.arg_values(*p, x));
                     }
@@ -4239,6 +4231,36 @@ impl<'a> Lw<'a> {
         }
     }
 
+    /// Variable actual `x` of an `out` or `inout` parameter of
+    /// representation `pr` through a temporary: its name, set in `before`
+    /// the call and stored back in `after` it. The object is the one `x`
+    /// names before the call (§9.3.4, `p(a(i), i)`): its indexes and
+    /// access values are evaluated there, once.
+    fn var_actual(
+        &mut self,
+        x: &HExpr,
+        pr: &Repr,
+        before: &mut String,
+        after: &mut String,
+        ind: usize,
+        loc: &Loc,
+    ) -> String {
+        let pad = " ".repeat(ind);
+        self.freeze(x, true);
+        self.tmp += 1;
+        let t = format!("vh_sa{}", self.tmp);
+        self.temps.push((t.clone(), pr.sv()));
+        let v = self.ex_as(x, pr);
+        let _ = writeln!(before, "{}{} = {};", pad, t, v);
+        let ar = self.erepr(x);
+        let bsv = self.bounds_of(x);
+        let back = self.coerce(t.clone(), pr, &ar, bsv, loc);
+        after.push_str(&self.assign_to(x, back, ind));
+        self.frozen.clear();
+        self.frozen_ranges.clear();
+        t
+    }
+
     /// `freeze` for an assignment's target, when evaluating one of its
     /// indexes or bounds calls a function, which can report: the store may
     /// name an index once per element that it writes, and one bound only.
@@ -4250,13 +4272,13 @@ impl<'a> Lw<'a> {
         {
             return;
         }
-        self.freeze(target);
+        self.freeze(target, false);
     }
 
-    /// Evaluate the indexes and slice bounds of name `x` that call a
-    /// function into temporaries, which `ex` gives until `frozen` is
-    /// cleared.
-    fn freeze(&mut self, x: &HExpr) {
+    /// Evaluate the indexes, slice bounds and access values of name `x` (with
+    /// `all` unset, those that call a function) into temporaries, which `ex`
+    /// gives until `frozen` is cleared.
+    fn freeze(&mut self, x: &HExpr, all: bool) {
         let mut parts: Vec<&HExpr> = Vec::new();
         let mut slices: Vec<(TypeId, &HRange)> = Vec::new();
         let mut cur = x;
@@ -4273,18 +4295,24 @@ impl<'a> Lw<'a> {
                     }
                     cur = b;
                 }
-                HExprKind::Field(b, _)
-                | HExprKind::Qualified(b)
-                | HExprKind::Convert(b)
-                | HExprKind::Deref(b) => cur = b,
+                HExprKind::Field(b, _) | HExprKind::Qualified(b) | HExprKind::Convert(b) => cur = b,
+                HExprKind::Deref(b) => {
+                    parts.push(b);
+                    break;
+                }
                 _ => break,
             }
         }
         for e in parts {
-            let mut called = Vec::new();
-            crate::vhdl::sema::calls_in_expr(e, &mut called);
-            let reports = called.iter().any(|s| self.d.subprograms[*s].builtin.is_none());
-            if !reports || self.eval_env(e).is_some() {
+            let fixed = if all {
+                matches!(&e.kind, HExprKind::Obj(o)
+                    if matches!(self.d.objects[*o].kind, ObjKind::Constant | ObjKind::Generic | ObjKind::LoopParam))
+            } else {
+                let mut called = Vec::new();
+                crate::vhdl::sema::calls_in_expr(e, &mut called);
+                called.iter().all(|s| self.d.subprograms[*s].builtin.is_some())
+            };
+            if fixed || self.eval_env(e).is_some() {
                 continue;
             }
             let v = self.ex(e);
