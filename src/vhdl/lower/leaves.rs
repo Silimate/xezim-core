@@ -287,10 +287,12 @@ impl<'a> Lw<'a> {
         }
         let mut out = String::new();
         for s in &c.steps[..first] {
+            // Record fields on the way to the array; its own step follows.
             if let Step::Field(i, bits) = s {
                 Self::select_field(&mut out, *i, *bits);
             }
         }
+        // In a packed array an element is a range of bits.
         match c.steps[first] {
             Step::PDim(n, w) => out = Self::pk_sel(&out, w, n, k),
             _ => {
@@ -387,6 +389,7 @@ impl<'a> Lw<'a> {
             Some(Step::PDim(n, w)) if *n > 1 => (*n, *w),
             _ => return None,
         };
+        // Outside an array the vector is one part, pending as a whole.
         if !Self::under_array(c) {
             return None;
         }
@@ -1021,6 +1024,8 @@ impl<'a> Lw<'a> {
                     && self.ndims(e) == 0
                     && let Some(classes) = self.leaf_classes(self.sigs[s].ty)
                 {
+                    // A class that is exactly this field, and that the driver has: one
+                    // store instead of one for each element.
                     if let Some(ci) = classes.iter().position(|c| {
                         Self::whole_class(c).is_some_and(|(_, _, m)| m == n)
                             && c.fields().map(Some).eq(path.iter().map(|(f, _)| *f))
@@ -1450,6 +1455,7 @@ impl<'a> Lw<'a> {
                         // under record fields: one assignment.
                         if a == 0 && b == c.count - 1 && Self::one_part(c) {
                             let mut pre = String::new();
+                            // `one_part`: only fields are left on the way to it.
                             for s in &c.steps {
                                 if let Step::Field(i, bits) = s {
                                     Self::select_field(&mut pre, *i, *bits);
@@ -1934,6 +1940,8 @@ impl<'a> Lw<'a> {
         let (sel, slice, at) = self.path_sv(self.sigs[s].ty, path, loc);
         let Some((off, len)) = slice else {
             let v = format!("{}{}", base, sel);
+            // A part of a packed record is a plain vector: give it the form
+            // of its type again.
             return match Self::part_select(&v) {
                 Some(_) => self.part_val(v, at, loc),
                 None => v,

@@ -847,6 +847,7 @@ impl<'a> Lw<'a> {
                 }
                 let _ = writeln!(body, "    for (int {iv} = 0; {iv} < {n}; {iv}++) begin");
                 let loc = self.d.objects[0].loc.clone();
+                // An element of a packed array is a range of its bits.
                 let inner = match self.repr(ty, &loc) {
                     Repr::Pk(w, pn) => Lw::pk_sel(src, w, pn, &format!("({first} + {iv})")),
                     _ => format!("{src}.d[{first} + {iv}]"),
@@ -953,6 +954,8 @@ impl<'a> Lw<'a> {
             }
             Bnd::Arr(elem, l, r) => {
                 let n = (l - r).abs() + 1;
+                // A packed array takes the elements one by one: there is no
+                // struct with a dynamic array to fill.
                 if let r @ Repr::Pk(w, pn) = self.repr(ty, &loc) {
                     let (sub, sub_dim) = self.next_dim(ty, dim);
                     let arr = self.fresh();

@@ -573,6 +573,8 @@ impl<'a> Lw<'a> {
                 }
             }
             TypeKind::Integer => {
+                // `field_bits` asks the same question, so a field of a packed
+                // record has the width of this form.
                 if self.int_fits_32(b) {
                     Repr::I32
                 } else {
@@ -940,6 +942,8 @@ impl<'a> Lw<'a> {
         let r = self.repr(t, loc);
         let by_field = matches!(r, Repr::Bits(_))
             || fields.iter().any(|(_, ft)| self.contains_dyn_arr(*ft, loc));
+        // An SV pattern only works for a struct whose parts need no more than
+        // their order.
         if !by_field {
             return format!("'{{{}}}", parts.join(", "));
         }
@@ -1344,9 +1348,12 @@ impl<'a> Lw<'a> {
                 }
                 self.place = place;
                 let v = self.ex(b);
+                // What is written needs the name of the field, not its value.
                 if place {
                     return self.field_ref(&v, b.ty, *i);
                 }
+                // Bits can only be selected from a name, so a value that is an
+                // expression becomes one.
                 let v = match self.erepr(b) {
                     r @ Repr::Bits(_) => self.as_selectable(v, &r),
                     _ => v,
@@ -1868,6 +1875,7 @@ impl<'a> Lw<'a> {
     }
 
     fn arr_name(&mut self, t: TypeId, loc: &Loc) -> String {
+        // Every array has a struct form; the other arm is never reached.
         match self.fat_repr(t, loc) {
             Repr::Arr(n, _) => n,
             _ => "vh_a_u8".into(),
@@ -2011,11 +2019,13 @@ impl<'a> Lw<'a> {
             "&" => {
                 let arrs = self.cat_arrays(s, h.ty);
                 if let Repr::Pk(w, n) = self.erepr(h) {
+                    // A single element is packed in its own form first.
                     let er = match self.d.element_subtype(h.ty) {
                         Some(e) => self.repr(e, &loc),
                         None => Repr::U8,
                     };
                     let len = |lw: &mut Self, x: &HExpr| lw.arr_len(x).unwrap_or(0);
+                    // Each operand is an array or a single element (§9.2.5).
                     return match (arrs[0], arrs[1]) {
                         (true, true) => {
                             let (na, nb) = (len(self, &args[0]), len(self, &args[1]));
@@ -4840,6 +4850,7 @@ impl<'a> Lw<'a> {
                 {
                     return format!("bit [{}:0]", w * n - 1);
                 }
+                // `bN`: a packed record of N bits.
                 if let Some(w) = other.strip_prefix('b')
                     && let Ok(w) = w.parse::<u32>()
                 {

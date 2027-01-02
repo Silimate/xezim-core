@@ -4352,6 +4352,8 @@ impl<'a> Lw<'a> {
             self.d.objects[p].kind,
             ObjKind::Param(ObjClass::Variable, Mode::Out | Mode::InOut)
         );
+        // The same form on both sides: pass the object itself. Any other form
+        // is converted to the formal's.
         let mut v = if writes && ar == pr {
             self.target_text(a)
         } else {

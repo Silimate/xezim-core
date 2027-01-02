@@ -85,6 +85,7 @@ impl<'a> Lw<'a> {
         if index.len() != 1 {
             return None;
         }
+        // No scalar element: an array of small records can be one vector too.
         if self.pack_elem(*elem).is_none()
             && let Some((w, n)) = self.record_array_pack(t)
         {
@@ -103,6 +104,7 @@ impl<'a> Lw<'a> {
         if index.len() != 1 {
             return None;
         }
+        // Elements that are vectors themselves; `pack_elem` has the scalars.
         match &self.d.types[self.base(*elem)].kind {
             TypeKind::Record(_) => self.record_bits(*elem),
             TypeKind::Array { .. } => match self.pk_of(*elem)? {
@@ -164,6 +166,7 @@ impl<'a> Lw<'a> {
                 || matches!(&self.d.types[self.base(ft)].kind,
                     TypeKind::Array { elem, .. } if self.pack_elem(*elem).is_some())
         });
+        // An element with a composite inside a composite isn't taken here.
         if !flat {
             return None;
         }
@@ -190,6 +193,7 @@ impl<'a> Lw<'a> {
         if !matches!(self.d.types[b].kind, TypeKind::Record(_)) {
             return None;
         }
+        // Every access to a field asks for the layout.
         if let Some(l) = self.rec_layouts.borrow().get(&b) {
             return l.clone();
         }
@@ -200,10 +204,12 @@ impl<'a> Lw<'a> {
             .collect();
         let layout = widths.filter(|w| !w.is_empty()).and_then(|widths| {
             let mut lo = widths.iter().map(|w| *w as i64).sum::<i64>();
+            // Too wide for one vector: it stays a struct.
             if lo > MAX_PK_BITS {
                 return None;
             }
             let mut fields = Vec::with_capacity(widths.len());
+            // The first field is on top, as in a packed struct.
             for w in widths {
                 lo -= w as i64;
                 fields.push((lo as u32, w));
@@ -221,6 +227,7 @@ impl<'a> Lw<'a> {
         if let Some(w) = self.pack_elem(t) {
             return Some(w);
         }
+        // The widths of the forms that `repr` gives these types.
         match &self.d.types[self.base(t)].kind {
             TypeKind::Enum(lits) => Some(if lits.len() <= 256 { 8 } else { 32 }),
             TypeKind::Integer => Some(if self.int_fits_32(t) { 32 } else { 64 }),
@@ -291,6 +298,7 @@ impl<'a> Lw<'a> {
             Some((base, at)) => (base, Self::bit_sum(at.to_string(), lo.to_string())),
             None => (v, lo.to_string()),
         };
+        // A position that is a number gives a select with fixed limits.
         match lo.parse::<i64>() {
             Ok(lo) => format!("{}[{}:{}]", base, lo + w - 1, lo),
             Err(_) => format!("{}[{} +: {}]", base, lo, w),
@@ -314,12 +322,14 @@ impl<'a> Lw<'a> {
         let inner = v.strip_suffix(']')?;
         let (mut depth, mut open, mut quoted, mut esc) = (0i32, None, false, false);
         for (i, c) in v.char_indices() {
+            // Brackets in a string are text, not an index.
             match c {
                 _ if esc => esc = false,
                 '\\' if quoted => esc = true,
                 '"' => quoted = !quoted,
                 _ if quoted => {}
                 '[' => {
+                    // The last one outside other brackets starts the select.
                     if depth == 0 {
                         open = Some(i);
                     }
@@ -332,11 +342,13 @@ impl<'a> Lw<'a> {
         let open = open?;
         let sel = &inner[open + 1..];
         let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        // The two forms of `bits`; anything else selects an element.
         if let Some((lo, w)) = sel.rsplit_once(" +: ")
             && digits(w)
         {
             return Some((&v[..open], lo));
         }
+        // Fixed limits are two numbers.
         match sel.split_once(':') {
             Some((hi, lo)) if digits(hi) && digits(lo) => Some((&v[..open], lo)),
             _ => None,
@@ -351,6 +363,7 @@ impl<'a> Lw<'a> {
                 .map(|k| if (i >> k) & 1 == 1 { '1' } else { '0' })
                 .collect()
         };
+        // Only a value of the type's own kind has bits.
         match (v, &self.d.types[self.base(t)].kind) {
             (Value::Enum(c), TypeKind::Enum(_)) => Some(int(*c as i64, self.field_bits(t)?)),
             (Value::Int(i) | Value::Phys(i), TypeKind::Integer | TypeKind::Physical(_)) => {
@@ -360,6 +373,7 @@ impl<'a> Lw<'a> {
                 let Repr::Pk(_, n) = self.pk_of(t)? else {
                     return None;
                 };
+                // Another length is an error that the general form reports.
                 if av.elems.len() as i64 != n {
                     return None;
                 }
@@ -369,6 +383,7 @@ impl<'a> Lw<'a> {
             (Value::Record(vals), TypeKind::Record(_)) => {
                 self.record_bits(t)?;
                 let fields = self.field_storage(t);
+                // Each value needs a field to take the width from.
                 if fields.len() != vals.len() {
                     return None;
                 }
@@ -412,6 +427,8 @@ impl<'a> Lw<'a> {
             .collect()
     }
 
+    /// The bits of the implicit default value of a field of type `t`: of a
+    /// scalar its type's leftmost value (§6.4.2.3, §6.4.2.4).
     pub(super) fn field_default_bits(&self, t: TypeId) -> Option<String> {
         match &self.d.types[self.base(t)].kind {
             TypeKind::Record(_) => self.record_default_bits(t),
@@ -428,6 +445,7 @@ impl<'a> Lw<'a> {
                     .scalar_range(t)
                     .map(|r| r.left)
                     .unwrap_or(Value::Int(0));
+                // A range gives the position of a literal, not the literal.
                 let left = match (left, &self.d.types[self.base(t)].kind) {
                     (Value::Int(i), TypeKind::Enum(_)) => Value::Enum(i as u32),
                     (v, _) => v,
@@ -786,6 +804,7 @@ impl<'a> Lw<'a> {
                 let arrs = self.cat_arrays(s, h.ty);
                 let (il, idn) = self.index_left_dir(h.ty);
                 let idir = if idn { Dir::Downto } else { Dir::To };
+                // Each operand is an array or a single element (§9.2.5).
                 match (arrs[0], arrs[1]) {
                     (true, true) => {
                         let sa = self.shape(&args[0])?;
@@ -848,6 +867,7 @@ impl<'a> Lw<'a> {
                     && self.cat_arrays(*s, h.ty)[0] =>
             {
                 let (w, na) = self.moving_repr(&args[0])?;
+                // The right operand can be a single element (§9.2.5).
                 let nb = if self.cat_arrays(*s, h.ty)[1] {
                     self.arr_len(&args[1])?
                 } else {
@@ -1463,6 +1483,7 @@ impl<'a> Lw<'a> {
     fn is_name(s: &str) -> bool {
         let (mut depth, mut quoted, mut esc) = (0i32, false, false);
         for (i, c) in s.char_indices() {
+            // What stands in brackets can be anything, a string too.
             match c {
                 _ if esc => esc = false,
                 '\\' if quoted => esc = true,

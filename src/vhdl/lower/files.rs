@@ -260,6 +260,8 @@ impl<'a> Lw<'a> {
                 } else {
                     v
                 };
+                // A composite is written part by part: name its value first, so
+                // that it is evaluated once.
                 let v = if matches!(
                     r,
                     Repr::Arr(..) | Repr::Rec(_) | Repr::Pk(..) | Repr::Bits(_)
@@ -273,6 +275,7 @@ impl<'a> Lw<'a> {
                     v
                 };
                 if !self.d.constrained(self.file_elem(args[0].ty)) {
+                    // The file says how many elements follow, as READ needs the length.
                     let n = match r {
                         Repr::Pk(_, n) => n.to_string(),
                         _ => format!("{}.d.size()", v),
