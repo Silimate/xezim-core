@@ -115,6 +115,30 @@ fn the_body_is_ignored_and_an_overload_keeps_its_own() {
     assert!(sv.contains("77777"), "the overload lost its body");
 }
 
+/// The entity designator of an attribute specification can be an operator
+/// symbol, with a signature or without (§7.2).
+#[test]
+fn an_operator_can_be_foreign() {
+    let signature = " [integer, integer return integer]";
+    for (op, params, sign, call) in [
+        ("+", "x, y : integer", "", "i + 1"),
+        ("and", "x, y : integer", signature, "i and 1"),
+        ("abs", "x : integer", "", "abs i"),
+    ] {
+        let sv = lowered(
+            &format!(
+                "function \"{op}\" ({params}) return integer;
+                 attribute foreign of \"{op}\"{sign} : function is \"VHPIDIRECT cf\";
+                 function \"{op}\" ({params}) return integer is begin return 88888; end;"
+            ),
+            &format!("i := {call};"),
+        );
+        let import = "import \"DPI-C\" \\cf = ";
+        assert!(sv.contains(import), "{op}: no import in:\n{sv}");
+        assert!(!sv.contains("88888"), "{op}: the foreign body is lowered");
+    }
+}
+
 /// A user's attribute of the same name is not the predefined one (§7.2).
 #[test]
 fn an_attribute_foreign_of_the_user_means_nothing() {
@@ -135,6 +159,9 @@ fn other_parameter_forms_are_errors() {
         ("x : std_ulogic", "std_ulogic"),
         ("x : std_ulogic_vector", "std_ulogic_vector"),
         ("x : unsigned(3 downto 0)", "unsigned"),
+        // With bounds of its own, static or not: no bounds go to C for it.
+        ("x : string(1 to 4)", "string"),
+        ("x : string(1 to four)", "string"),
     ] {
         let actual = match ty {
             "real" => "1.0",
@@ -144,7 +171,8 @@ fn other_parameter_forms_are_errors() {
         };
         fails(
             &format!(
-                "procedure p ({param}); attribute foreign of p : procedure is \"VHPIDIRECT p\";"
+                "impure function four return integer is begin return now / ns + 4; end;
+                 procedure p ({param}); attribute foreign of p : procedure is \"VHPIDIRECT p\";"
             ),
             &format!("p({actual});"),
             &format!("foreign subprogram 'p': parameter 'x' (constant in, type {ty}"),
