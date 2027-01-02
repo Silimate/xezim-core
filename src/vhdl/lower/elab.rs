@@ -1879,6 +1879,10 @@ impl<'a> Lw<'a> {
                     self.d.objects[*param].kind,
                     ObjKind::Param(ObjClass::Variable, Mode::Out | Mode::InOut)
                 );
+                // The actual of an `out` or `inout` variable that SV cannot
+                // pass by name, or that has another representation: through a
+                // temporary, stored back when the procedure, which may wait,
+                // has returned (§4.2.2.2).
                 if writes && (self.stored_after_call(x) || pr != self.erepr(x)) {
                     a.push(self.var_actual(x, &pr, &mut before, &mut after, ind, loc));
                 } else {

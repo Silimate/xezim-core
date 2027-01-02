@@ -1601,6 +1601,7 @@ impl<'a> Lw<'a> {
                 // is not a select.
                 let mut value = match bounds {
                     Some(_) => String::new(),
+                    // Bounds known at run time only are in the struct (§8.5).
                     None if self.is_moving(b) => self.ex_fat(b),
                     None => self.ex(b),
                 };
@@ -1668,6 +1669,8 @@ impl<'a> Lw<'a> {
                     Some(_) if moving.is_some() => self.moving_offset(t)?,
                     Some(bnd) => self.pk_off(&left, bnd, &t.loc),
                     None => {
+                        // The bounds are read from the value: a slice at a
+                        // run-time offset has them as a struct only (§8.5).
                         let bv = if self.is_moving(b) {
                             self.ex_fat(b)
                         } else {

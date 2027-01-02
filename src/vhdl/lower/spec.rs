@@ -248,6 +248,9 @@ impl<'a> Lw<'a> {
             let loc = a.loc.clone();
             if self.ndims(pt) == 1 && self.static_bounds(pt).is_none() {
                 if let Repr::Pk(_, n) = self.erepr(a) {
+                    // The copy is made for the actual's static bounds. A slice
+                    // at a run-time offset (§8.5) has none: `n-1 downto 0`
+                    // stands for them where the function cannot tell.
                     let b = if !self.is_moving(a) {
                         self.shape(a)
                     } else if self.bounds_free(s) {

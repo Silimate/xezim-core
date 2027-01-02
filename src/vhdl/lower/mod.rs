@@ -695,6 +695,7 @@ impl<'a> Lw<'a> {
     /// subtype as SV expressions: static, or computed where the subtype is
     /// elaborated (§14.4.2.1).
     fn dim_bounds(&mut self, t: TypeId, k: usize) -> Option<(String, String, String)> {
+        // The range of an assignment's target, already evaluated (`freeze`).
         if k == 0
             && let Some(r) = self.frozen_ranges.get(&t)
         {
@@ -1100,7 +1101,10 @@ impl<'a> Lw<'a> {
     // ---- expressions -----------------------------------------------------------------
 
     fn ex(&mut self, h: &HExpr) -> String {
+        // `place` holds for `h` itself and is passed on only to the prefix of
+        // a name: an index or a bound in it is a value.
         let place = std::mem::take(&mut self.place);
+        // Evaluated before the statement (`freeze`).
         if !self.frozen.is_empty()
             && let Some(t) = self.frozen.get(&std::ptr::from_ref(h))
         {
@@ -1161,6 +1165,9 @@ impl<'a> Lw<'a> {
                 // An element of a slice of a packed value: one select of
                 // the slice's base (a select of a select is not SV).
                 let (b, extra) = self.pk_slice_base(b);
+                // The element of a slice at a run-time offset is read from the
+                // struct, which has the bounds that the index is checked
+                // against (§8.4). That is a copy and no place to store into.
                 let moving = self.is_moving(b);
                 self.place = place && !moving;
                 let mut cur = if moving { self.ex_fat(b) } else { self.ex(b) };
@@ -1175,7 +1182,8 @@ impl<'a> Lw<'a> {
                     None => self.shape(b),
                 };
                 let (f, l, _) = self.file_line(&h.loc);
-                // A call result is evaluated once, through `_at`.
+                // A call result is evaluated once, through `_at`. A place to
+                // store into is a name, whatever its text looks like.
                 let mut call = !place && !Self::selectable(&cur);
                 for (k, ix) in idx.iter().enumerate() {
                     let i = self.ex(ix);
@@ -3451,6 +3459,7 @@ impl<'a> Lw<'a> {
         out
     }
 
+    /// A new temporary of SV type `ty` for `store_in_slice`.
     fn slice_temp(&mut self, ty: String) -> String {
         self.tmp += 1;
         let t = format!("vh_sp{}", self.tmp);
@@ -3479,9 +3488,10 @@ impl<'a> Lw<'a> {
     }
 
     /// Whether `out` actual `x` goes through a temporary that is stored after
-    /// the call: a slice or a part of one, an element of a vector that is
-    /// itself a part, and an element of an array that `ex` reads through a
-    /// function (behind an access value, or past the first dimension).
+    /// the call (§4.2.2.2), because SV cannot pass it by name: a slice or a
+    /// part of one, an element of a vector that is itself a part, and an
+    /// element of an array that `ex` reads through a function (behind an
+    /// access value, or past the first dimension).
     pub(super) fn stored_after_call(&mut self, x: &HExpr) -> bool {
         let (mut cur, mut indexed) = (x, false);
         loop {
@@ -3533,6 +3543,10 @@ impl<'a> Lw<'a> {
                     Some((_, sb)) => Some(*sb),
                     None => self.shape(b),
                 };
+                // An element of a slice at a run-time offset (§8.4, §8.5). The
+                // steps below index a packed value by its static bounds; those
+                // of this slice are known at run time only, so `vh_ix` checks
+                // the index against them and gives the offset in the slice.
                 if let Repr::Pk(w, n) = cr
                     && let [ix] = idx.as_slice()
                     && self.is_moving(b)
@@ -3614,6 +3628,8 @@ impl<'a> Lw<'a> {
                             l
                         );
                     }
+                    // The bounds that the slice's own are checked against
+                    // (§8.5): known at run time only if `b` is such a slice.
                     let bsv = match moving {
                         true => self.bounds_of(b).unwrap_or_else(|| self.bounds_sv(bb)),
                         false => self.bounds_sv(bb),
@@ -3668,8 +3684,9 @@ impl<'a> Lw<'a> {
         }
     }
 
-    /// STRING `h` as an SV string. The parts of a concatenation are joined
-    /// as strings: as an array, each would be copied element by element.
+    /// STRING `h`, the message of an assertion or a report (§10.3, §10.4), as
+    /// an SV string. The parts of a concatenation (§9.2.5) are joined as
+    /// strings: as an array, each would be copied element by element.
     fn ex_text(&mut self, h: &HExpr) -> String {
         let mut parts = Vec::new();
         self.text_parts(h, &mut parts);
@@ -4353,7 +4370,8 @@ impl<'a> Lw<'a> {
 
     /// `freeze` for an assignment's target, when evaluating one of its
     /// indexes or bounds calls a function, which can report: the store may
-    /// name an index once per element that it writes, and one bound only.
+    /// name an index once per element that it writes, and one bound only,
+    /// but the target's name is evaluated once (§10.5.2.1, §10.6.2.1).
     /// An element of a whole object is stored by its one index.
     fn freeze_calls(&mut self, target: &HExpr) {
         if let HExprKind::Index(b, idx) = &target.kind
@@ -4367,7 +4385,9 @@ impl<'a> Lw<'a> {
 
     /// Evaluate the indexes, slice bounds and access values of name `x` (with
     /// `all` unset, those that call a function) into temporaries, which `ex`
-    /// gives until `frozen` is cleared.
+    /// gives until `frozen` is cleared: a name is evaluated once, before its
+    /// object is stored into (§10.5.2.1, §10.6.2.1), and the name of an actual
+    /// once, before the call (§9.3.4).
     fn freeze(&mut self, x: &HExpr, all: bool) {
         let mut parts: Vec<&HExpr> = Vec::new();
         let mut slices: Vec<(TypeId, &HRange)> = Vec::new();
@@ -4394,6 +4414,8 @@ impl<'a> Lw<'a> {
             }
         }
         for e in parts {
+            // What cannot change or report needs no temporary: with `all` a
+            // constant, else an expression without a call of the source.
             let fixed = if all {
                 matches!(&e.kind, HExprKind::Obj(o)
                     if matches!(self.d.objects[*o].kind, ObjKind::Constant | ObjKind::Generic | ObjKind::LoopParam))
@@ -4410,6 +4432,8 @@ impl<'a> Lw<'a> {
             let t = self.as_tmp(v, &ty);
             self.frozen.insert(std::ptr::from_ref(e), t);
         }
+        // An aggregate assigned to such a slice takes its range (§9.3.3.3):
+        // from the same temporaries, not by another evaluation.
         for (t, r) in slices {
             if [&r.left, &r.right]
                 .iter()
