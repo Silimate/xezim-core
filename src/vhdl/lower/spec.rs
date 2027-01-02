@@ -540,6 +540,8 @@ impl<'a> Lw<'a> {
                 ObjKind::Param(ObjClass::Variable, Mode::Out | Mode::InOut)
             );
             let ar = self.erepr(x);
+            // Through a temporary that is stored back after the call
+            // (§4.2.2.2), as in `proc_call`.
             if writes && (self.stored_after_call(x) || *pr != ar) {
                 a.push(self.var_actual(x, pr, &mut before, &mut after, ind, loc));
             } else {

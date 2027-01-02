@@ -1193,6 +1193,8 @@ impl<'a> Lw<'a> {
                                 .unwrap_or((n - 1, Dir::Downto, 0));
                             let off = self.pk_off(&i, bnd, &h.loc);
                             let off = Self::add_off(extra.as_ref().map(|e| e.0).unwrap_or(0), &off);
+                            // To store into, the select has to be of the object
+                            // itself, not of a temporary that holds its value.
                             let base = match place {
                                 true => cur,
                                 false => self.as_selectable(cur, &Repr::Pk(w, n)),
@@ -1243,10 +1245,16 @@ impl<'a> Lw<'a> {
             HExprKind::Slice(b, r) => {
                 let br = self.erepr(b);
                 let (f, l, _) = self.file_line(&h.loc);
+                // A slice of a slice at a run-time offset counts from bounds that
+                // only the struct has: below, by `slice_fat`.
                 if let Repr::Pk(w, n) = br
                     && !self.is_moving(b)
                 {
                     let bb = self.shape(b).unwrap_or((n - 1, Dir::Downto, 0));
+                    // A slice of static length at a run-time offset (§8.5) is
+                    // read from the vector as one part-select and stays
+                    // packed. `slice_fat` would build a struct and copy it
+                    // element by element; it is for a run-time length.
                     if let Some((w, len)) = self.moving_slice(h)
                         && let Some(v) = self.moving_ex(h, w, len)
                     {
@@ -1353,6 +1361,8 @@ impl<'a> Lw<'a> {
             return "0".into();
         };
         let (f, l, _) = self.file_line(&h.loc);
+        // The struct to take the slice from: with its run-time bounds for a
+        // slice of a slice, else made of the value and its static bounds.
         let base = if self.is_moving(b) {
             self.ex_fat(b)
         } else {
@@ -3440,6 +3450,8 @@ impl<'a> Lw<'a> {
         } else {
             value
         };
+        // What reading the slice needs to have run first goes here as well,
+        // not before the statement.
         let mark = self.pre_stmts.len();
         let read = self.ex(s);
         for (name, ty, st) in self.pre_stmts.split_off(mark) {
@@ -3473,6 +3485,8 @@ impl<'a> Lw<'a> {
         self.place = true;
         let t = self.ex(h);
         self.place = false;
+        // The text starts with a temporary of `as_tmp` (`vh_e<number>`) or
+        // with a call, not with the name of an object.
         let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
         let root = t.split(|c| !name(c)).next().unwrap_or("");
         let temp = root
@@ -3599,6 +3613,8 @@ impl<'a> Lw<'a> {
                 if let Repr::Pk(w, n) = br {
                     let moving = self.is_moving(b);
                     let bb = self.shape(b).unwrap_or((n - 1, Dir::Downto, 0));
+                    // Static bounds in a vector with static bounds: a constant
+                    // part-select.
                     if let Some(sb) = self.range_bounds(r)
                         && !moving
                     {
@@ -3860,6 +3876,8 @@ impl<'a> Lw<'a> {
                     self.proc_slow = true;
                 }
                 self.freeze_calls(target);
+                // A slice at a run-time offset takes a packed value of its
+                // length (§10.6.2.1); any other target its own representation.
                 let v = match self.moving_slice(target) {
                     Some((w, n)) => self.moving_value(value, w, n),
                     None => self.store_value(target, value),

@@ -392,6 +392,9 @@ impl<'a> Lw<'a> {
             let Repr::Pk(4, n) = self.erepr(b) else {
                 return None;
             };
+            // Left to the package: an attribute's range, a slice of a slice
+            // at a run-time offset, and a slice with static bounds that isn't
+            // packed (a null slice).
             if r.of_obj.is_some() || self.is_moving(b) || self.range_bounds(r).is_some() {
                 return None;
             }
@@ -455,6 +458,7 @@ impl<'a> Lw<'a> {
         if self.pk_fns.insert(f.clone()) {
             let d = (n + 3) / 4;
             let pad = 4 * d - n;
+            // Filled up on the left to whole digits.
             let fill = if pad > 0 {
                 format!(
                     "{{(v[{hi}:{lo}] == 4) ? {z} : {o}, v}}",
@@ -573,6 +577,7 @@ impl<'a> Lw<'a> {
                         val.push(format!("x{}", nm));
                         decl.push_str(&format!("    x{} = {}({});\n", nm, cf, src));
                     }
+                    // Over 63 bits: sign-extended to `tw` bits.
                     if signed(*c) && wide {
                         let _ = writeln!(decls, "    bit [{}:0] s{};", tw - 1, nm);
                         let v = &val[i];
@@ -668,6 +673,7 @@ impl<'a> Lw<'a> {
                 }
                 if arith {
                     let (n, rs) = ret_pk(self)?;
+                    // Not the length that the package gives the result (§16.8).
                     if n != tw {
                         return None;
                     }
@@ -703,6 +709,7 @@ impl<'a> Lw<'a> {
                 let fit = fits(n, sg, names[ki]);
                 if arith {
                     let (rn, rs) = ret_pk(self)?;
+                    // Not the length that the package gives the result (§16.8).
                     if rn != tw {
                         return None;
                     }

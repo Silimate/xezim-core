@@ -567,6 +567,8 @@ impl<'a> Lw<'a> {
                     (true, true) => {
                         let sa = self.shape(&args[0])?;
                         let (na, nb) = (bounds_len(sa), self.arr_len(&args[1])?);
+                        // The result has the left operand's bounds (§9.2.5),
+                        // which a slice at a run-time offset has not statically.
                         if na + nb == 0 || self.is_moving(&args[0]) {
                             return None;
                         }
@@ -578,6 +580,7 @@ impl<'a> Lw<'a> {
                     }
                     (true, false) => {
                         let sa = self.shape(&args[0])?;
+                        // As above: no static bounds to take over.
                         if self.is_moving(&args[0]) {
                             return None;
                         }
