@@ -161,6 +161,8 @@ struct Lw<'a> {
     slot_groups: BTreeMap<(usize, usize), usize>,
     /// Pending drivers whose independent record fields are copied only on activity.
     record_update_drivers: BTreeSet<(usize, usize)>,
+    /// Memory signals updated by the words written, and their word counts.
+    word_updates: BTreeMap<usize, i64>,
     /// Part drivers with any target not proved to be one valid static scalar.
     non_singleton_slots: BTreeSet<(usize, usize)>,
     /// Frozen subset of pending slots: every write selects the same scalar.
@@ -384,6 +386,7 @@ impl<'a> Lw<'a> {
             pending_slot_drivers: BTreeSet::new(),
             slot_groups: BTreeMap::new(),
             record_update_drivers: BTreeSet::new(),
+            word_updates: BTreeMap::new(),
             non_singleton_slots: BTreeSet::new(),
             singleton_slot_drivers: BTreeMap::new(),
             shared_slots: BTreeMap::new(),

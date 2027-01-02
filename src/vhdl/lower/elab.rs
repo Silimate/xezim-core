@@ -1692,7 +1692,7 @@ impl<'a> Lw<'a> {
 
     // Event flags are needed for scheduling even when no VHDL expression
     // observes the timestamp. Keep writes at their original update sites.
-    fn write_event_time(&self, sig: usize, time: &str) -> String {
+    pub(super) fn write_event_time(&self, sig: usize, time: &str) -> String {
         if self.d.uses_last_event {
             format!(" vh_s{sig}_lev = {time};")
         } else {
@@ -3517,6 +3517,23 @@ impl<'a> Lw<'a> {
                 let _ = writeln!(out, "  bit vh_changed{s}_{p};");
                 let _ = writeln!(body, "    vh_changed{s}_{p} = 0;");
             }
+            // A memory: `vh_upd` only sets the initial value. Later the words that
+            // were written are updated by a function of their own.
+            if let (Some(words), Repr::Arr(_, elem)) = (self.memory_words(s, &ds), &r) {
+                self.word_updates.insert(s, words);
+                let _ = write!(
+                    out,
+                    "  function automatic void vh_upd{s}(bit init);\n{body}    vh_s{s} = nv; vh_s{s}_last = nv;\n  endfunction\n"
+                );
+                let same = self.eq_expr(
+                    elem,
+                    &format!("vh_dv{s}_{}.d[k]", ds[0].0),
+                    &format!("vh_s{s}.d[k]"),
+                );
+                out.push_str(&self.word_update_sv(s, ds[0].0, words, &same));
+                list.push(s);
+                continue;
+            }
             let changed = if compare_copies {
                 "value_changed".into()
             } else {
@@ -3797,12 +3814,13 @@ impl<'a> Lw<'a> {
                 continue;
             }
             if upd_sigs.contains(&s) {
-                let _ = writeln!(
-                    ub,
-                    "    if (vh_s{s}_act{u}) vh_upd{s}(0);",
-                    s = s,
-                    u = unforced
-                );
+                // A memory has its own update, of the words written.
+                let call = if self.word_updates.contains_key(&s) {
+                    format!("vh_updw{s}()")
+                } else {
+                    format!("vh_upd{s}(0)")
+                };
+                let _ = writeln!(ub, "    if (vh_s{s}_act{unforced}) {call};");
                 continue;
             }
             let sig = self.sigs[s].clone();
