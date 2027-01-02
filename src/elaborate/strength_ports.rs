@@ -852,3 +852,389 @@ impl ElaboratedModule {
         Some(drivers)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn elaborate(source: &str) -> ElaboratedModule {
+        let (_, m) = crate::parse_and_elaborate_multi(
+            &[source.to_owned()],
+            Some("top"),
+            &[],
+            &["top.sv".to_owned()],
+            &[],
+        )
+        .unwrap();
+        m
+    }
+
+    /// The right sides of the assignments to `net`.
+    fn drivers(m: &ElaboratedModule, net: &str) -> Vec<Expression> {
+        m.continuous_assigns
+            .iter()
+            .filter(|ca| {
+                cont_assign_driver_span(&ca.lhs_expr(), m).is_some_and(|(n, _, _)| n == net)
+            })
+            .map(|ca| ca.rhs_expr().into_owned())
+            .collect()
+    }
+
+    /// The strength pairs `(s0, s1)` of the one resolution that drives `net`.
+    fn resolved_pairs(m: &ElaboratedModule, net: &str) -> Vec<(i64, i64)> {
+        let ds = drivers(m, net);
+        let [
+            Expression {
+                kind: ExprKind::SystemCall(call),
+                ..
+            },
+        ] = ds.as_slice()
+        else {
+            panic!("{net} has no single resolution: {ds:?}");
+        };
+        assert!(call.name.starts_with("$__sres"), "{net}: {}", call.name);
+        let mut pairs: Vec<_> = call.args[1..]
+            .chunks(3)
+            .map(|d| const_eval_i64_with_params(&d[0], None).expect("a strength pair"))
+            .map(|code| (code / 8, code % 8))
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
+    const CELLS: &str = "
+module weak_inv(input a, output y); assign (weak1, weak0) y = ~a; endmodule
+module pull_inv(input a, output y); not (pull1, pull0) (y, a); endmodule
+module tri_buf(input a, en, output y); assign y = en ? a : 1'bz; endmodule
+module outer(input a, output y); weak_inv u(.a(a), .y(y)); endmodule
+module path_inv(input a, output y); not (weak1, weak0) (y, a); specify (a => y) = 3; endspecify endmodule
+";
+
+    /// The strengths `(s0, s1)` that a merged port shows, from its one entry.
+    fn port_strengths(m: &ElaboratedModule, port: &str) -> Vec<(i64, i64)> {
+        assert_eq!(m.strength_drivers[port].len(), 1);
+        let drivers = m.strength_drivers_of(port).expect("drivers");
+        let mut pairs: Vec<_> = drivers.iter().map(|d| (d.s0.into(), d.s1.into())).collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
+    /// §23.3.3, §28.12: the weak driver of a cell resolves as weak with the
+    /// strong driver of another, and the port of the cell reads the net.
+    #[test]
+    fn output_port_driver_keeps_its_strength() {
+        for (cell, level) in [("weak_inv", 3), ("pull_inv", 5), ("outer", 3)] {
+            let m = elaborate(&format!(
+                "{CELLS}module top(input a, b, en, output w);
+                   {cell} k(.a(a), .y(w)); tri_buf d(.a(b), .en(en), .y(w)); endmodule"
+            ));
+            assert_eq!(resolved_pairs(&m, "w"), [(level, level), (6, 6)], "{cell}");
+            let port = drivers(&m, "k.y");
+            assert_eq!(port.len(), 1, "{cell}: {port:?}");
+            assert_eq!(ident_flat_name(&port[0]).as_deref(), Some("w"), "{cell}");
+            // `%v` of the port reads the strengths of the net (§21.2.1.5).
+            let shown = port_strengths(&m, "k.y");
+            assert_eq!(shown, [(level, level), (6, 6)], "{cell}");
+        }
+    }
+
+    /// §23.3.3: also when the port is connected to a select.
+    #[test]
+    fn output_port_on_a_select_keeps_its_strength() {
+        let m = elaborate(&format!(
+            "{CELLS}module top(input [3:0] a, input en, output [0:3] w);
+               weak_inv k(.a(a[0]), .y(w[2])); assign w = en ? a : 4'bz; endmodule"
+        ));
+        assert_eq!(resolved_pairs(&m, "w"), [(3, 3), (6, 6)]);
+        assert_eq!(port_strengths(&m, "k.y"), [(3, 3), (6, 6)]);
+    }
+
+    /// Ports that join nets are merged together or not at all: a net type of
+    /// its own on either side (§23.3.3.7), a concatenation, a `buf` (§28.4),
+    /// a UDP (§29.3), and on a select a force (§10.6.2) keep them copies.
+    #[test]
+    fn a_form_that_is_not_merged_keeps_its_neighbours_copies() {
+        let near = "weak_inv near(.a(a[1]), .y(w[1])); tri_buf n(.a(a[2]), .en(en), .y(w[1]));";
+        let on = |k: &str| format!("{k} assign w[2] = en ? a[3] : 1'bz;");
+        for (body, merged) in [
+            (on("weak_inv k(.a(a[0]), .y(w[2]));"), true),
+            (on("weak_tri0 k(.a(a[0]), .y(w[2]));"), false),
+            (on("tri0_o k(.a(a[0]), .y(w[2]));"), false),
+            (
+                on("sup k(.y(w[2])); weak_inv l(.a(a[0]), .y(w[2]));"),
+                false,
+            ),
+            (on("weak2 k(.a(a[1:0]), .y({w[2], o}));"), false),
+            (on("weak_inv k(.a(a[0]), .y({w[2]}));"), false),
+            (
+                on("weak_inv k(.a(a[0]), .y(w[2])); pair j(a[1:0], {o, w[0]});"),
+                false,
+            ),
+            (on("weak_buf k(.a(a[0]), .y(w[2]));"), true),
+            (on("weak_udp k(.a(a[0]), .y(w[2]));"), false),
+            (
+                on("weak_inv k(.a(a[0]), .y(w[2])); initial force k.y = 1;"),
+                false,
+            ),
+            (
+                on("outer k(.a(a[0]), .y(w[2])); initial release k.u.y;"),
+                false,
+            ),
+            (on("weak_inv k(.a(a[0]), .y(w[2])); buf (w[0], en);"), true),
+            (
+                on("weak_inv k(.a(a[0]), .y(w[2])); inv_p (w[0], en);"),
+                false,
+            ),
+            (on("weak_inv k(.a(a[0]), .y(w[2])); tran (w[0], o);"), false),
+        ] {
+            let m = elaborate(&format!(
+                "{CELLS}
+primitive inv_p(y, a); output y; input a; table 0 : 1; 1 : 0; endtable endprimitive
+module weak_tri0(input a, output tri0 y); assign (weak1, weak0) y = a; endmodule
+module tri0_o(input a, output tri0 y); assign y = a ? 1'b1 : 1'bz; endmodule
+module sup(output supply0 y); endmodule
+module weak2(input [1:0] a, output [1:0] y); assign (weak1, weak0) y = a; endmodule
+module pair(input [1:0] a, inout [1:0] y); assign y = a; endmodule
+module weak_buf(input a, output y); buf (weak1, weak0) (y, a); endmodule
+module weak_udp(input a, output y); inv_p (weak1, weak0) u(y, a); endmodule
+module top(input [3:0] a, input en, output [3:0] w, output o); {near} {body} endmodule"
+            ));
+            let port = drivers(&m, "near.y");
+            let one_net =
+                cont_assign_driver_span(&port[0], &m).is_some_and(|(net, _, _)| net == "w");
+            assert_eq!(one_net, merged, "{body}: {port:?}");
+        }
+    }
+
+    /// A force is fine where the port is one whole net; a UDP is not.
+    #[test]
+    fn a_forced_port_on_a_whole_net_is_merged() {
+        for (more, merged) in [
+            ("initial force k.y = 1;", true),
+            ("inv_p (pull1, pull0) (w, b);", false),
+        ] {
+            let m = elaborate(&format!(
+                "{CELLS}
+primitive inv_p(y, a); output y; input a; table 0 : 1; 1 : 0; endtable endprimitive
+module top(input a, b, en, output w);
+  weak_inv k(.a(a), .y(w)); tri_buf d(.a(b), .en(en), .y(w)); {more} endmodule"
+            ));
+            let port = drivers(&m, "k.y");
+            let net = ident_flat_name(&port[0]);
+            assert_eq!(net.as_deref() == Some("w"), merged, "{more} {port:?}");
+        }
+    }
+
+    /// §23.3.3.7: nets inside a cell stay apart where its port leads to a net
+    /// with a type, which resolves their drivers in its own way.
+    #[test]
+    fn nets_behind_a_port_on_a_typed_net_stay_apart() {
+        for (kind, merged) in [("wire", true), ("wand", false), ("tri1", false)] {
+            let m = elaborate(&format!(
+                "{CELLS}
+module both(input a, b, output y); weak_inv u(.a(a), .y(y)); assign (weak1, weak0) y = b; endmodule
+module top(input a, b, output {kind} w); both k(.a(a), .b(b), .y(w)); endmodule"
+            ));
+            let port = drivers(&m, "k.u.y");
+            let net = ident_flat_name(&port[0]);
+            assert_eq!(net.as_deref() == Some("k.y"), merged, "{kind} {port:?}");
+        }
+    }
+
+    /// §38.34: a name made at run time may be that of a port, which on a
+    /// select then stays a copy.
+    #[test]
+    fn a_port_on_a_select_that_run_time_names_may_write_stays_a_copy() {
+        let import = |f: &str| format!("import \"DPI-C\" {f}(string p, int v);");
+        for (item, library, merged) in [
+            (String::new(), false, true),
+            (String::new(), true, false),
+            (import("function int look"), false, true),
+            (import("context function int poke"), false, false),
+            (import("function int uvm_hdl_force"), false, false),
+            (import("function int uvm_hdl_deposit"), false, false),
+            ("initial if (a) $deposit(k.y, 1);".into(), false, false),
+        ] {
+            for (target, whole) in [("v[1]", false), ("o", true)] {
+                set_vpi_net_drivers(library);
+                let m = elaborate(&format!(
+                    "{CELLS} module top(input a, b, en, output wire [1:0] v, output o); {item}
+weak_inv k(.a(a), .y({target})); tri_buf t(.a(b), .en(en), .y({target})); endmodule"
+                ));
+                set_vpi_net_drivers(false);
+                let port = drivers(&m, "k.y");
+                let is_net = ident_flat_name(&port[0]).as_deref() == Some("o")
+                    || matches!(port[0].kind, ExprKind::Index { .. });
+                assert_eq!(
+                    is_net,
+                    merged || whole,
+                    "{item} {library} {target}: {port:?}"
+                );
+            }
+        }
+    }
+
+    /// §28.4: the port of a gate reads its net and is no gate's output, which
+    /// would read x for a z.
+    #[test]
+    fn a_merged_port_is_not_the_output_of_a_gate() {
+        for target in ["v[1]", "o"] {
+            let m = elaborate(&format!(
+                "{CELLS} module top(input a, b, en, output wire [1:0] v, output o);
+pull_inv k(.a(a), .y({target})); tri_buf t(.a(b), .en(en), .y({target})); endmodule"
+            ));
+            assert_eq!(port_strengths(&m, "k.y"), [(5, 5), (6, 6)], "{target}");
+            assert!(!m.gate_driven_nets.contains("k.y"), "{target}");
+        }
+    }
+
+    /// The stages that keep each driver's value for a foreign library (§38.34)
+    /// do not keep a port a copy.
+    #[test]
+    fn a_port_on_a_net_with_staged_drivers_is_merged() {
+        let source = format!(
+            "{CELLS}module top(input [1:0] a, input en, output w);
+               assign (weak1, strong0) w = a[0]; assign w = en ? a[1] : a[0]; pullup (w);
+               weak_inv k(.a(en), .y(w)); endmodule"
+        );
+        for stages in [false, true] {
+            set_vpi_net_drivers(stages);
+            let m = elaborate(&source);
+            set_vpi_net_drivers(false);
+            let port = drivers(&m, "k.y");
+            let net = ident_flat_name(&port[0]);
+            assert_eq!(net.as_deref(), Some("w"), "stages {stages}: {port:?}");
+        }
+    }
+
+    /// Without another driver, with strong drivers alone, or with a module
+    /// path to it (§30.4), an output port stays the copy it is.
+    #[test]
+    fn other_output_ports_stay_copies() {
+        for (body, port) in [
+            ("weak_inv k(.a(a), .y(w));", "k.y"),
+            (
+                "tri_buf k(.a(a), .en(en), .y(w)); tri_buf d(.a(b), .en(~en), .y(w));",
+                "k.y",
+            ),
+            ("tri_buf k(.a(a), .en(en), .y(w)); pullup (w);", "k.y"),
+            (
+                "path_inv k(.a(a), .y(w)); tri_buf d(.a(b), .en(en), .y(w));",
+                "k.y",
+            ),
+        ] {
+            let m = elaborate(&format!(
+                "{CELLS}module top(input a, b, en, output w); {body} endmodule"
+            ));
+            let ds = drivers(&m, port);
+            assert!(
+                ds.iter()
+                    .all(|e| ident_flat_name(e).as_deref() != Some("w")),
+                "{body}: {ds:?}"
+            );
+        }
+    }
+
+    /// §7.2.1, §23.3.3: a member of a struct net is a select of it, in the top
+    /// scope and below. A force of the port (§10.6.2) keeps both ports copies.
+    #[test]
+    fn a_port_on_a_member_of_a_struct_net_is_merged_as_on_a_select() {
+        let nets = "wire struct packed {logic a; logic b;} s;
+weak_inv k(.a(a), .y(s.a)); weak_inv l(.a(b), .y(s[1]));";
+        for (force, merged) in [("", true), ("initial force k.y = 1;", false)] {
+            for below in [false, true] {
+                let (path, inst) = if below {
+                    ("m.", "mid m(a, b);")
+                } else {
+                    ("", nets)
+                };
+                let force = if below {
+                    force.replace("k.y", "m.k.y")
+                } else {
+                    force.into()
+                };
+                let m = elaborate(&format!(
+                    "{CELLS}module mid(input a, b); {nets} endmodule
+module top(input a, b); {inst} {force} endmodule"
+                ));
+                for port in ["k", "l"] {
+                    let ds = drivers(&m, &format!("{path}{port}.y"));
+                    let net = cont_assign_driver_span(&ds[0], &m);
+                    let of_s = net.is_some_and(|(n, lo, hi)| n == format!("{path}s") && lo == hi);
+                    assert_eq!(of_s, merged, "{path}{port} {force}: {ds:?}");
+                }
+            }
+        }
+    }
+
+    /// §28.16: a net delay acts between the drivers and the net. A port on a
+    /// bit of the net must not read the side before it.
+    #[test]
+    fn a_port_on_a_bit_of_a_delayed_net_stays_a_copy() {
+        for delay in ["", "#5", "#(2, 3)"] {
+            let m = elaborate(&format!(
+                "{CELLS}module top(input a, b, output [3:0] o); wire [3:0] {delay} v;
+weak_inv k(.a(a), .y(v[1])); assign v[1] = b; assign o = v; endmodule"
+            ));
+            let port = drivers(&m, "k.y");
+            let reads_net = cont_assign_driver_span(&port[0], &m).is_some();
+            assert_eq!(reads_net, delay.is_empty(), "{delay}: {port:?}");
+        }
+    }
+
+    /// §23.6: a driver may name the port, or the net, from the top scope. It is
+    /// not counted with the others, so the port stays a copy. An instance with
+    /// the name of the top hides it, but not from `$root`.
+    #[test]
+    fn a_port_with_a_driver_named_from_the_top_scope_stays_a_copy() {
+        let twin = "outer top(.a(a), .y(o));";
+        for (target, twin, merged) in [
+            ("k.y", "", true),
+            ("top.k.y", "", false),
+            ("top.w", "", false),
+            ("{p, $root.top.k.y}", "", false),
+            ("top.k.y", twin, true),
+            ("$root.top.k.y", twin, false),
+        ] {
+            for below in [false, true] {
+                let assign = format!("assign {target} = {{2{{b}}}};");
+                let (here, there) = match below {
+                    // The names that don't start at the top scope.
+                    true if merged => continue,
+                    true => ("", assign.as_str()),
+                    false => (assign.as_str(), ""),
+                };
+                let m = elaborate(&format!(
+                    "{CELLS}module low(input b, output p); {there} endmodule
+module top(input a, b, en, output w, output o, p); weak_inv k(.a(a), .y(w)); low l(b, p);
+tri_buf d(.a(b), .en(en), .y(w)); {here} {twin} endmodule"
+                ));
+                let port = drivers(&m, "k.y");
+                let of_w = ident_flat_name(&port[0]).as_deref() == Some("w");
+                assert_eq!(of_w, merged, "{target} {twin} {below}: {port:?}");
+            }
+        }
+    }
+
+    /// §7.2.1, §11.5.1: a driver of a select in a member, or of a variable bit,
+    /// is not counted with the others, so the ports beside it stay copies.
+    #[test]
+    fn a_port_beside_a_driver_of_unknown_bits_stays_a_copy() {
+        for (other, merged) in [
+            ("assign s[2] = b;", true),
+            ("assign s.a = b;", true),
+            ("assign s.m[0] = b;", false),
+            ("tri_buf t(.a(a), .en(b), .y(s.m[0]));", false),
+            ("assign s[i] = b;", false),
+        ] {
+            let m = elaborate(&format!(
+                "{CELLS}module top(input a, b, input [1:0] i, output [2:0] o);
+wire struct packed {{logic a; logic [1:0] m;}} s; assign o = s;
+weak_inv k(.a(a), .y(s[2])); weak_inv l(.a(b), .y(s[2])); {other} endmodule"
+            ));
+            let port = drivers(&m, "k.y");
+            let of_s = cont_assign_driver_span(&port[0], &m).is_some_and(|(n, ..)| n == "s");
+            assert_eq!(of_s, merged, "{other}: {port:?}");
+        }
+    }
+}
