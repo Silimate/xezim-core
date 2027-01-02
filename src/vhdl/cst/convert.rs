@@ -1004,14 +1004,19 @@ impl<'a> Converter<'a> {
                         if let Some(s) = &tag.signature {
                             signature = Some(self.signature(&s.item)?);
                         }
-                        let mut v = Vec::new();
-                        if let v::Designator::Identifier(sym) = &tag.designator.item.item {
-                            v.push(Ident {
-                                name: fold(&latin1(&sym.name().bytes)),
-                                span: self.tok_span(tag.designator.token),
-                            });
-                        }
-                        (v, false)
+                        // A subprogram can be an operator too (§7.2): its name
+                        // is the one in `Design::designator_key`.
+                        let name = match &tag.designator.item.item {
+                            v::Designator::Identifier(sym) => fold(&latin1(&sym.name().bytes)),
+                            v::Designator::OperatorSymbol(op) => format!("\"{}\"", op_text(*op)),
+                            v::Designator::Character(c) => format!("'{}'", *c as char),
+                            v::Designator::Anonymous(_) => {
+                                self.err(span, "VHDL: internal: anonymous entity name");
+                                return None;
+                            }
+                        };
+                        let span = self.tok_span(tag.designator.token);
+                        (vec![Ident { name, span }], false)
                     }
                     v::EntityName::All | v::EntityName::Others => (Vec::new(), true),
                 };
