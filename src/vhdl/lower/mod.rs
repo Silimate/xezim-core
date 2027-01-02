@@ -254,6 +254,8 @@ struct Lw<'a> {
     /// SV values driving VHDL signals, VHDL signals written to SV.
     fins: Vec<mixed::ForeignIn>,
     fouts: Vec<mixed::ForeignOut>,
+    /// SV input ports that are associated in parts.
+    joined: Vec<mixed::Joined>,
     /// The signals of `inout` ports connected to SystemVerilog, with the
     /// driver that carries the net's value.
     inouts: BTreeMap<usize, usize>,
@@ -422,6 +424,7 @@ impl<'a> Lw<'a> {
             boundary,
             fins: Vec::new(),
             fouts: Vec::new(),
+            joined: Vec::new(),
             inouts: BTreeMap::new(),
             sv_items: String::new(),
             sv_wires: String::new(),
