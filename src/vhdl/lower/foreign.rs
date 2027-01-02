@@ -155,9 +155,10 @@ impl<'a> Lw<'a> {
             return n.clone();
         }
         let n = format!("vh_c{}_{}", self.foreign_imports.len(), c);
+        // Escaped, as the C name can be a keyword here (IEEE 1800-2023 §35.4).
         let _ = writeln!(
             self.sub_items,
-            "  import \"DPI-C\" {} = function {} {}({});",
+            "  import \"DPI-C\" \\{} = function {} {}({});",
             c, ret, n, sig
         );
         self.foreign_imports.insert(key, n.clone());
