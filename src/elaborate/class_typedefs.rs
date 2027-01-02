@@ -870,6 +870,20 @@ fn class_chain_declares_typedef(
     false
 }
 
+/// silimate: `top` laid over `base` (§8.25). `base` can hold every parameter
+/// of the design, so it is copied only when `top` adds something to it.
+fn params_over<'a>(
+    base: &'a HashMap<String, Value>,
+    top: &HashMap<String, Value>,
+) -> std::borrow::Cow<'a, HashMap<String, Value>> {
+    let mut out = std::borrow::Cow::Borrowed(base);
+    if !top.is_empty() {
+        out.to_mut()
+            .extend(top.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    out
+}
+
 fn subst_class_dt(
     dt: &DataType,
     cur_cls: &ElaboratedClass,
@@ -894,10 +908,7 @@ fn subst_class_dt(
             || (typedef_specialization(&name.name.name, elab).is_some()
                 && !class_chain_declares_typedef(cur_cls, &name.name.name, elab)) =>
         {
-            let mut merged_params = caller_params.clone();
-            for (k, v) in val_params {
-                merged_params.insert(k.clone(), v.clone());
-            }
+            let merged_params = params_over(caller_params, val_params);
             let rewritten_dt = subst_type_args_in_tr(dt, type_binds, &merged_params, elab);
             if let DataType::TypeReference {
                 name: rname,
@@ -1373,10 +1384,7 @@ fn bind_extends_expr(
             }
             _ => {}
         }
-        let mut merged = caller_params.clone();
-        for (k, v) in cur_vals {
-            merged.insert(k.clone(), v.clone());
-        }
+        let merged = params_over(caller_params, cur_vals);
         if let Some((dt, ud)) = resolve_type_arg_expr_at(expr, &merged, elab, depth) {
             next_tbinds.insert(pn.to_string(), dt);
             if !ud.is_empty() {
@@ -2860,4 +2868,28 @@ fn typedef_specialization<'a>(
         cur = elab.typedef_types.get(&tn.name.name)?;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// silimate: §8.25: a class without value parameters reads the design's
+    /// table itself; one with them reads its own values first.
+    #[test]
+    fn a_table_is_copied_only_to_add_to_it() {
+        let table = |rows: &[(&str, u64)]| -> HashMap<String, Value> {
+            rows.iter()
+                .map(|(k, v)| (k.to_string(), Value::from_u64(*v, 32)))
+                .collect()
+        };
+        let design = table(&[("W", 8), ("N", 3)]);
+        let none = table(&[]);
+        assert!(std::ptr::eq(&*params_over(&design, &none), &design));
+        let own = table(&[("W", 5), ("K", 7)]);
+        let both = params_over(&design, &own);
+        let read = |k: &str| both.get(k).and_then(Value::to_u64);
+        assert_eq!([read("W"), read("N"), read("K")], [Some(5), Some(3), Some(7)]);
+        assert_eq!(design.get("W").and_then(Value::to_u64), Some(8));
+    }
 }
