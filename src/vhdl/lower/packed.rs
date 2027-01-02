@@ -15,6 +15,7 @@
 //! offset (`v(8*i + 7 downto 8*i)`, `is_moving`): where bounds matter it is
 //! made as a struct.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use super::elab::{Part, SigRef};
@@ -33,6 +34,22 @@ pub(super) fn bounds_len(b: Bounds) -> i64 {
         Dir::Downto => l - r + 1,
     }
     .max(0)
+}
+
+/// A call and the state its form depends on: the address of the expression,
+/// the instance, the active specialisation and the nesting of those being
+/// made (past `MAX_DEPTH` a call gets no copy).
+type Asked = (*const HExpr, usize, Option<usize>, usize);
+
+/// What `erepr`, `shape` and `moving_repr` found for the calls in the
+/// expression being asked about (see `Lw::answered`).
+#[derive(Default)]
+pub(super) struct Answers {
+    /// The questions being answered, each asked by the one before.
+    open: usize,
+    reprs: HashMap<Asked, Repr>,
+    shapes: HashMap<Asked, Option<Bounds>>,
+    moving: HashMap<Asked, Option<(u32, i64)>>,
 }
 
 /// The bounds of `n` elements from `l` in direction `dir`.
@@ -304,9 +321,10 @@ impl<'a> Lw<'a> {
         if self.spec_env.is_none() || self.ndims(t) != 1 {
             return None;
         }
-        let cons = self.d.array_constraint(t)?;
-        let r = cons.first()?.clone()?;
-        self.range_bounds(&r)
+        // The range in the design, not a copy of it (`answered`).
+        let d = self.d;
+        let r = d.index_constraint(t)?.first()?.as_ref()?;
+        self.range_bounds(r)
     }
 
     /// `pk_of` with the active specialisation's bounds.
@@ -335,6 +353,50 @@ impl<'a> Lw<'a> {
         )
     }
 
+    /// The answer of `find` for call `h`, worked out once per question. The
+    /// form of an operator's result follows from the form and the bounds of
+    /// its operands (§9.2), and each of the two asks for both of an operand
+    /// that is a call: without this, every operator of `a xor b xor c ...`
+    /// doubles the work.
+    ///
+    /// The address of `h` stands for the expression. That is safe because
+    /// the answers are dropped with the outermost question: its expression
+    /// is borrowed until then, and all others asked about on the way are
+    /// parts of it or of the design. So no copy of an expression may be asked
+    /// about within a question, as another one could take its address.
+    /// Everything else an answer depends on is in `Asked`, or, like the
+    /// signals, stays the same during a question. A copy still being made has
+    /// no result yet, but its state is asked about only until it has.
+    fn answered<T: Clone>(
+        &mut self,
+        h: &HExpr,
+        table: fn(&mut Answers) -> &mut HashMap<Asked, T>,
+        find: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let asked = (
+            std::ptr::from_ref(h),
+            self.inst,
+            self.spec_env,
+            self.spec_depth,
+        );
+        if let Some(t) = table(&mut self.answers).get(&asked) {
+            return t.clone();
+        }
+        let errors = self.errors.len();
+        self.answers.open += 1;
+        let t = find(self);
+        self.answers.open -= 1;
+        if self.answers.open == 0 {
+            self.answers.reprs.clear();
+            self.answers.shapes.clear();
+            self.answers.moving.clear();
+        } else if self.errors.len() == errors {
+            // Not one that reported an error: it does so each time.
+            table(&mut self.answers).insert(asked, t.clone());
+        }
+        t
+    }
+
     // ---- static bounds of expressions ------------------------------------------
 
     /// The static bounds of an array-valued expression (`None` when they
@@ -355,7 +417,9 @@ impl<'a> Lw<'a> {
                 }
             }
             HExprKind::Slice(_, r) => self.range_bounds(r),
-            HExprKind::Call(s, args) => self.call_shape(*s, args, h),
+            HExprKind::Call(s, args) => {
+                self.answered(h, |a| &mut a.shapes, |lw| lw.call_shape(*s, args, h))
+            }
             // The values' bounds, when they all have the same.
             HExprKind::Cond(arms, last) => {
                 let b = self.shape(last)?;
@@ -555,8 +619,8 @@ impl<'a> Lw<'a> {
         };
         match op.as_str() {
             "and" | "or" | "nand" | "nor" | "xor" | "xnor" | "not" => {
-                let arr = args.iter().find(|a| self.ndims(a.ty) == 1)?.clone();
-                self.shape(&arr)
+                let arr = args.iter().find(|a| self.ndims(a.ty) == 1)?;
+                self.shape(arr)
             }
             "&" => {
                 let params = info.params.clone();
@@ -616,13 +680,19 @@ impl<'a> Lw<'a> {
                 if matches!(&self.d.subprograms[*s].builtin, Some(Builtin::Op(op)) if op == "&")
                     && self.ndims(args[0].ty) == 1 =>
             {
-                let (w, na) = self.moving_repr(&args[0])?;
-                let nb = if self.ndims(args[1].ty) == 1 {
-                    self.arr_len(&args[1])?
-                } else {
-                    1
-                };
-                (w, na + nb)
+                self.answered(
+                    h,
+                    |a| &mut a.moving,
+                    |lw| {
+                        let (w, na) = lw.moving_repr(&args[0])?;
+                        let nb = if lw.ndims(args[1].ty) == 1 {
+                            lw.arr_len(&args[1])?
+                        } else {
+                            1
+                        };
+                        Some((w, na + nb))
+                    },
+                )?
             }
             _ => return None,
         };
@@ -715,7 +785,9 @@ impl<'a> Lw<'a> {
                 }
                 r => r,
             },
-            HExprKind::Call(s, args) => self.call_repr(*s, args, h),
+            HExprKind::Call(s, args) => {
+                self.answered(h, |a| &mut a.reprs, |lw| lw.call_repr(*s, args, h))
+            }
             HExprKind::Cond(..) => self.cond_repr(h),
             HExprKind::ArrayAgg(_) => self.shape_repr(h),
             // An element: as its array stores it. An element of an

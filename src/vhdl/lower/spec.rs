@@ -230,7 +230,10 @@ impl<'a> Lw<'a> {
     /// A copy of `s` for the shapes of `args` (`None`: nothing to
     /// specialise on, or not possible).
     pub(super) fn try_specialise(&mut self, s: SubId, args: &[HExpr]) -> Option<usize> {
-        let info = self.d.subprograms[s].clone();
+        // The body in the design, not a copy of it: its expressions are
+        // asked about below (`answered`).
+        let d = self.d;
+        let info = &d.subprograms[s];
         if info.body.is_none() || info.builtin.is_some() || self.spec_depth >= MAX_DEPTH {
             return None;
         }
@@ -329,9 +332,9 @@ impl<'a> Lw<'a> {
         let saved_env = self.spec_env.replace(k);
         let saved_inst = std::mem::replace(&mut self.inst, inst);
         self.spec_depth += 1;
-        let body = info.body.clone().unwrap();
+        let body = info.body.as_ref().unwrap();
         for l in &body.locals {
-            let o = self.d.objects[*l].clone();
+            let o = &d.objects[*l];
             if o.kind == ObjKind::Constant
                 && let Some(i) = &o.init
                 && let Some(v) = self.eval_env(i)
@@ -340,9 +343,9 @@ impl<'a> Lw<'a> {
             }
             if self.ndims(o.ty) == 1
                 && self.static_bounds(o.ty).is_none()
-                && let Some(cons) = self.d.array_constraint(o.ty)
+                && let Some(cons) = d.index_constraint(o.ty)
                 && let Some(Some(r)) = cons.first()
-                && let Some(b) = self.range_bounds(&r.clone())
+                && let Some(b) = self.range_bounds(r)
             {
                 self.pspecs[k].env.bounds.insert(*l, b);
             }
