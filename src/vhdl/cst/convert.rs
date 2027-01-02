@@ -997,22 +997,33 @@ impl<'a> Converter<'a> {
                 span,
             },
             v::Declaration::Attribute(v::Attribute::Specification(a)) => {
+                let mut signature = None;
                 let (entities, all_or_others) = match &a.entity_name {
                     v::EntityName::Name(tag) => {
-                        let mut v = Vec::new();
-                        if let v::Designator::Identifier(sym) = &tag.designator.item.item {
-                            v.push(Ident {
-                                name: fold(&latin1(&sym.name().bytes)),
-                                span: self.tok_span(tag.designator.token),
-                            });
+                        // It picks one of several overloads (§7.2).
+                        if let Some(s) = &tag.signature {
+                            signature = Some(self.signature(&s.item)?);
                         }
-                        (v, false)
+                        // A subprogram can be an operator too (§7.2): its name
+                        // is the one in `Design::designator_key`.
+                        let name = match &tag.designator.item.item {
+                            v::Designator::Identifier(sym) => fold(&latin1(&sym.name().bytes)),
+                            v::Designator::OperatorSymbol(op) => format!("\"{}\"", op_text(*op)),
+                            v::Designator::Character(c) => format!("'{}'", *c as char),
+                            v::Designator::Anonymous(_) => {
+                                self.err(span, "VHDL: internal: anonymous entity name");
+                                return None;
+                            }
+                        };
+                        let span = self.tok_span(tag.designator.token);
+                        (vec![Ident { name, span }], false)
                     }
                     v::EntityName::All | v::EntityName::Others => (Vec::new(), true),
                 };
                 Decl::AttributeSpec(AttributeSpec {
                     attr: self.ident(&a.ident.item),
                     entities,
+                    signature,
                     all_or_others,
                     class: format!("{:?}", a.entity_class).to_ascii_lowercase(),
                     value: self.cond_expr(&a.expr)?,

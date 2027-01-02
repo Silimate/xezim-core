@@ -8,6 +8,7 @@ mod command_line_macros;
 mod config_design_unterminated;
 mod constructor_call_arguments_1643;
 mod dist_default;
+mod dpi_escaped_c_name;
 mod formal_type_inheritance;
 mod implicit_sensitivity_spacing;
 mod inline_conditionals;

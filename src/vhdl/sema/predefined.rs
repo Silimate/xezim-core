@@ -221,6 +221,7 @@ impl Design {
             ret,
             builtin: Some(builtin),
             body: None,
+            foreign: None,
             loc: None,
             path: format!("<predefined>.{}", op),
         });

@@ -14,6 +14,7 @@
 
 mod elab;
 mod files;
+mod foreign;
 mod intrinsics;
 mod leaves;
 mod mixed;
@@ -187,6 +188,12 @@ struct Lw<'a> {
     captures: Option<BTreeMap<SubId, Vec<ObjId>>>,
     capture_fixed: BTreeSet<SubId>,
     sub_items: String,
+    /// The DPI imports of foreign subprograms by C signature, the vector
+    /// lengths with conversions, and whether STRING has its own
+    /// (`foreign.rs`).
+    foreign_imports: BTreeMap<String, String>,
+    foreign_widths: BTreeSet<i64>,
+    foreign_strings: bool,
     /// Process being lowered (for waits and drivers).
     cur_proc: Option<usize>,
     /// Implicit signals, and their signals by attribute name and prefix.
@@ -396,6 +403,9 @@ impl<'a> Lw<'a> {
             captures: None,
             capture_fixed: BTreeSet::new(),
             sub_items: String::new(),
+            foreign_imports: BTreeMap::new(),
+            foreign_widths: BTreeSet::new(),
+            foreign_strings: false,
             cur_proc: None,
             imps: Vec::new(),
             imp_keys: HashMap::new(),
@@ -4534,6 +4544,10 @@ impl<'a> Lw<'a> {
     /// formals and locals with the specialisation's bounds).
     fn subprogram_with(&mut self, s: SubId, spec: Option<usize>) {
         let info = self.d.subprograms[s].clone();
+        if info.foreign.is_some() {
+            self.foreign_sub(s);
+            return;
+        }
         let Some(body) = info.body.clone() else {
             let loc = info.loc.clone().unwrap_or(Loc {
                 file: 0,

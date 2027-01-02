@@ -224,6 +224,11 @@ pub struct SubInfo {
     pub ret: Option<TypeId>,
     pub builtin: Option<Builtin>,
     pub body: Option<Body>,
+    /// The value of the attribute FOREIGN of STD.STANDARD, and where it is
+    /// given: the subprogram is written in another language
+    /// (`lower/foreign.rs`) and `body` stays empty, so that nothing
+    /// evaluates, copies or inlines the VHDL body.
+    pub foreign: Option<(String, Loc)>,
     pub loc: Option<Loc>,
     /// Full path for unique lowering names, e.g. `ieee.numeric_std."+"`.
     pub path: String,
