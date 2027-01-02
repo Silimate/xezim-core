@@ -101,6 +101,7 @@ impl<'a> Lw<'a> {
         let TypeKind::Array { index, elem } = &self.d.types[self.base(t)].kind else {
             return None;
         };
+        // Only one-dimensional arrays are stored as one vector.
         if index.len() != 1 {
             return None;
         }
