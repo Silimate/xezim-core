@@ -70,6 +70,7 @@ fn in_order(text: &str, parts: &[&str]) {
     }
 }
 
+/// §10.8: the condition of an `if` reads its element just before the test.
 #[test]
 fn if_reads_the_element_before_the_test() {
     let sv = process("if m(1)(3) = '1' then i := 1; end if;");
@@ -107,6 +108,7 @@ fn elsif_reads_its_element_when_reached() {
     );
 }
 
+/// §10.9: the expression of a `case` is read once, before the choices.
 #[test]
 fn case_reads_the_element_before_the_choices() {
     let sv = process("case m(1)(3) is when '1' => i := 1; when others => i := 2; end case;");

@@ -65,6 +65,8 @@ begin
 end;
 "#;
 
+/// §5.3.3: a record whose fields all have a fixed size is one vector, and a
+/// field or a slice of one is a part-select of it.
 #[test]
 fn record_of_fixed_size_is_one_vector() {
     let sv = lowered(DESIGN);
@@ -75,6 +77,8 @@ fn record_of_fixed_size_is_one_vector() {
     assert!(sv.contains(" = vh_s0[31:16];"), "s.v(7 downto 4)");
 }
 
+/// §5.3.2: so is an array of such records. A field of an element is a
+/// part-select at the element's checked and scaled index.
 #[test]
 fn array_of_records_is_one_vector() {
     let sv = lowered(DESIGN);
@@ -93,7 +97,7 @@ fn record_with_a_real_is_a_struct_of_vectors() {
     assert!(sv.contains("typedef struct { real f0; bit [16:0] f1; bit [323:0] f2; }"));
 }
 
-/// Elements of an integer array keep their own type.
+/// §5.3.2: elements of an integer array keep their own type.
 #[test]
 fn array_of_integers_stays_dynamic() {
     let sv = lowered(DESIGN);
@@ -126,7 +130,7 @@ fn delayed_field_assignment_keeps_its_transactions() {
     assert!(sv.contains("64'sd5000000") && sv.contains("64'sd8000000"));
 }
 
-/// 256 elements of 32 bits are one vector; with one more the array is
+/// §5.3.2: 256 elements of 32 bits are one vector; with one more the array is
 /// dynamic, its elements still vectors.
 #[test]
 fn array_of_arrays_is_one_vector_up_to_8192_bits() {

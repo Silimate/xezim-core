@@ -133,7 +133,7 @@ end architecture;
     );
 }
 
-/// Two processes driving different elements stay per-element drivers.
+/// §14.7.2: two processes driving different elements stay per-element drivers.
 #[test]
 fn two_processes_keep_the_per_element_form() {
     let sv = lowered(
@@ -171,7 +171,7 @@ end architecture;
     );
 }
 
-/// A delayed part assignment keeps its own waveform.
+/// §10.5.2.2: a delayed part assignment keeps its own waveform.
 #[test]
 fn delayed_part_assignment_is_not_packed() {
     let sv = lowered(
@@ -205,7 +205,7 @@ end architecture;
     );
 }
 
-/// An aggregate initial value keeps the record array.
+/// §6.4.2.3, §9.3.3: an aggregate initial value keeps the record array.
 #[test]
 fn aggregate_initial_value_is_not_packed() {
     let sv = lowered(

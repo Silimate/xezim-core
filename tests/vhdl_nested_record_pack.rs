@@ -62,6 +62,8 @@ end architecture;
     )
 }
 
+/// §5.3.3, §14.7.2: an array of records inside a record is one vector if only
+/// fields of its elements are driven, each by its own process.
 #[test]
 fn field_drivers_of_a_nested_record_array_pack() {
     let sv = lowered(&design("", ""));
@@ -96,6 +98,7 @@ fn part_of_a_field_assigned_keeps_the_per_element_form() {
     assert!(!sv.contains(PACKED), "an assignment to part of a field was packed");
 }
 
+/// §10.5.2.2: an assignment to the whole record drives every field of it.
 #[test]
 fn whole_record_assignment_keeps_the_per_element_form() {
     let sv = lowered(&design(
@@ -108,6 +111,7 @@ fn whole_record_assignment_keeps_the_per_element_form() {
     );
 }
 
+/// §5.3.3: a variable of the record's type keeps the array's own form.
 #[test]
 fn variable_holding_the_record_keeps_the_per_element_form() {
     let sv = lowered(&design(
@@ -134,6 +138,7 @@ fn shared_record_under_an_array_keeps_the_per_element_form() {
     assert!(!lowered(&src).contains(PACKED));
 }
 
+/// §5.3.2: an array whose elements are such arrays keeps the per-element form.
 #[test]
 fn array_of_record_arrays_keeps_the_per_element_form() {
     let src = design(

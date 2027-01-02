@@ -41,6 +41,8 @@ fn repeated_scalar_part_writes_keep_value_and_flag_only() {
     assert!(sv.contains("vh_spend0_0 = 0; vh_s0_act = 1;"));
 }
 
+/// §10.5.2.2, §14.7.2: the pending value of a field's driver has the field's
+/// type and goes to that field.
 #[test]
 fn record_field_uses_its_scalar_type_and_static_destination() {
     let sv = lower(
@@ -73,6 +75,7 @@ fn one_element_field_and_slice_writes_share_the_scalar() {
     scalar_state_only(&sv, 0, 0);
 }
 
+/// §10.5.2.2, §14.7.2: one bit of an array of words is a single scalar driver.
 #[test]
 fn one_bit_of_nested_words_has_no_word_or_leaf_pending_arrays() {
     let sv = lower(

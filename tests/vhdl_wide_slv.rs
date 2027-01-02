@@ -82,8 +82,8 @@ fn cap_is_4096_std_logic_elements() {
     );
 }
 
-/// An array of records of 32-bit vectors: a driver of every element of a
-/// word assigns that word once, not a nibble at a time.
+/// §5.3.2, §14.7.2: an array of records of 32-bit vectors. A driver of every
+/// element of a word assigns that word once, not a nibble at a time.
 #[test]
 fn record_array_word_is_one_assignment() {
     let sv = lowered(
