@@ -12,7 +12,10 @@
 //! |---|---|
 //! | INTEGER and its subtypes, mode `in` or result | `int` |
 //! | STD_ULOGIC_VECTOR of static length, mode `in` or `out` | `unsigned char *`, one byte per element with its position (`'0'` = 2, `'1'` = 3), the leftmost first |
-//! | STRING, mode `in` | a pointer to `struct { char *base; struct { int left, right; char dir; unsigned len; } *bounds; }`, `dir` 0 for `to` and 1 for `downto` |
+//! | STRING without bounds, mode `in` | a pointer to `struct { char *base; struct { int left, right; char dir; unsigned len; } *bounds; }`, `dir` 0 for `to` and 1 for `downto` |
+//!
+//! A STRING declared with its bounds is another form there, a pointer to the
+//! characters alone, and isn't supported.
 //!
 //! An `out` vector is passed by reference: an element that C doesn't write
 //! keeps the actual's value. A parameter of mode `in` can't be updated
@@ -102,10 +105,11 @@ impl<'a> Lw<'a> {
         if mode == Mode::In && base == self.base(self.d.std.integer) {
             return Some(Pass::Int);
         }
-        // A STRING of any length: C gets the bounds with it.
+        // A STRING of any length: C gets the bounds with it. C doesn't expect
+        // them for `string(1 to 3)`, so that one must not be passed like this.
         if mode == Mode::In
             && base == self.base(self.d.std.string)
-            && self.static_bounds(o.ty).is_none()
+            && self.d.array_index_ranges(o.ty).is_none()
         {
             return Some(Pass::Text);
         }
@@ -249,7 +253,7 @@ impl<'a> Lw<'a> {
                     self.err(
                         &o.loc,
                         format!(
-                            "foreign subprogram '{}': parameter '{}' ({} {}, type {}) is not supported: only INTEGER and STRING of mode in, and STD_ULOGIC_VECTOR of static length of mode in or out",
+                            "foreign subprogram '{}': parameter '{}' ({} {}, type {}) is not supported: only INTEGER and STRING without bounds of mode in, and STD_ULOGIC_VECTOR of static length of mode in or out",
                             info.name,
                             o.name,
                             format!("{:?}", class).to_lowercase(),
@@ -313,7 +317,7 @@ impl<'a> Lw<'a> {
 
     /// The conversions between a packed STD_ULOGIC_VECTOR of `n` elements
     /// (4 bits each, the leftmost on top) and its bytes (the leftmost
-    /// lowest).
+    /// lowest), and the check of the bytes that C stored.
     fn foreign_bytes(&mut self, n: i64) {
         if !self.foreign_widths.insert(n) {
             return;
@@ -326,6 +330,12 @@ impl<'a> Lw<'a> {
             of.push(format!("b[{}:{}]", 8 * i + 3, 8 * i));
         }
         let (v, b) = (4 * n - 1, 8 * n - 1);
+        // `vh_no_ul<n>` tells whether a byte is no position of STD_ULOGIC,
+        // which has nine, 0 to 8. It looks at all bytes at once. The first
+        // part finds the bytes over 15 by their upper four bits. In the lower
+        // four, only 9 to 15 have bit 3 together with one of the bits 0 to 2.
+        // Each shift brings one of these bits to bit 0 of its byte, and the
+        // mask 8'h01 keeps only that bit, so nothing from the next byte counts.
         let _ = write!(
             self.sub_items,
             "  function automatic bit [{b}:0] vh_to_c{n}(bit [{v}:0] v);\n    return {{{}}};\n  endfunction\n  function automatic bit [{v}:0] vh_of_c{n}(bit [{b}:0] b);\n    return {{{}}};\n  endfunction\n  function automatic bit vh_no_ul{n}(bit [{b}:0] b);\n    return (b & {{{n}{{8'hf0}}}}) != 0 || ((b >> 3) & (b | b >> 1 | b >> 2) & {{{n}{{8'h01}}}}) != 0;\n  endfunction\n",
