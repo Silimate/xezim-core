@@ -465,6 +465,21 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The optional `c_identifier =` of a DPI import or export. Escaped, it
+    /// can be a keyword: `\rand =` links to `rand` (§35.4).
+    fn parse_dpi_c_name(&mut self) -> Option<String> {
+        if !matches!(
+            self.current_kind(),
+            TokenKind::Identifier | TokenKind::EscapedIdentifier
+        ) || self.peek_kind() != TokenKind::Assign
+        {
+            return None;
+        }
+        let name = self.parse_identifier().name;
+        self.bump();
+        Some(name)
+    }
+
     pub(super) fn parse_dpi_import(&mut self) -> DPIImport {
         let start = self.current_span().start;
         self.expect(TokenKind::KwImport);
@@ -480,12 +495,7 @@ impl<'a> Parser<'a> {
             }
             _ => None,
         };
-        // optional [c_identifier =]
-        let mut c_name = None;
-        if self.at(TokenKind::Identifier) && self.peek_kind() == TokenKind::Assign {
-            c_name = Some(self.parse_identifier().name);
-            self.expect(TokenKind::Assign);
-        }
+        let c_name = self.parse_dpi_c_name();
         let proto = if self.at(TokenKind::KwFunction) {
             DPIProto::Function(self.parse_function_prototype())
         } else {
@@ -503,11 +513,7 @@ impl<'a> Parser<'a> {
         let start = self.current_span().start;
         self.expect(TokenKind::KwExport);
         self.expect(TokenKind::StringLiteral);
-        let mut c_name = None;
-        if self.at(TokenKind::Identifier) && self.peek_kind() == TokenKind::Assign {
-            c_name = Some(self.parse_identifier().name);
-            self.expect(TokenKind::Assign);
-        }
+        let c_name = self.parse_dpi_c_name();
         let proto = if self.at(TokenKind::KwFunction) {
             DPIProto::Function(self.parse_function_prototype())
         } else {
