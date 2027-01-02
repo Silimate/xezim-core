@@ -44,11 +44,12 @@ pub(super) fn single_bit_bounds(name: &str, elab: &ElaboratedModule) -> Option<(
 }
 
 /// §23.3.3.3, §11.5.1: the single-bit nets behind an INOUT port connected to a
-/// concatenation or a part-select, as `{msb, .., lsb}[left:right]` with the
-/// port's own bounds. The body drives bits of the port (`assign p[0] = v`),
-/// and a select of a concatenation or of a part-select (`m[3:0][2]`) is not an
-/// lvalue, so a select of the port must name the net itself. `None` where a
-/// part has no such form; the port keeps its actual.
+/// concatenation, a part-select or a bit-select, as `{msb, .., lsb}[left:right]`
+/// with the port's own bounds. The body drives bits of the port
+/// (`assign p[0] = v`), and a select of a concatenation, of a part-select
+/// (`m[3:0][2]`) or of a bit (`m[2][0]`, a port `[0:0]`) is not an lvalue, so a
+/// select of the port must name the net itself. `None` where a part has no such
+/// form; the port keeps its actual.
 pub(super) fn inout_concat_bits(
     actual: &Expression,
     formal: &str,
@@ -140,7 +141,7 @@ pub(super) fn inout_concat_bits(
                 }
             }
             ExprKind::Index { expr: base, index } => {
-                single_bit_bounds(&whole_net_ident_name(base)?, elab)?;
+                base_bounds(base, params, elab)?;
                 konst(index)?;
                 out.push(e.clone());
             }
@@ -173,8 +174,12 @@ pub(super) fn inout_concat_bits(
     }
     if !matches!(
         inner.kind,
-        ExprKind::Concatenation(_) | ExprKind::RangeSelect(_)
+        ExprKind::Concatenation(_) | ExprKind::RangeSelect(_) | ExprKind::Index { .. }
     ) {
+        return None;
+    }
+    // §11.5.1: a scalar port has no selects.
+    if matches!(inner.kind, ExprKind::Index { .. }) && !elab.vector_nets.contains(formal) {
         return None;
     }
     let (l, r) = single_bit_bounds(formal, elab)?;
@@ -448,10 +453,37 @@ pub(super) fn port_bits_key(name: &str) -> String {
     format!("{PARAM_MEMBER_KEY_PREFIX}bits{PARAM_MEMBER_KEY_PREFIX}{name}")
 }
 
-/// Key of the value of the instance's parameter `name` (`u1.P`), recorded
-/// beside the tables of `inout_concat_bits` for the selects that read it.
-pub(super) fn param_value_key(name: &str) -> String {
-    format!("{PARAM_MEMBER_KEY_PREFIX}param{PARAM_MEMBER_KEY_PREFIX}{name}")
+/// Key of the values of the instance's parameters, recorded beside the tables
+/// of `inout_concat_bits` for the selects that read them.
+pub(super) fn param_values_key() -> String {
+    format!("{PARAM_MEMBER_KEY_PREFIX}param{PARAM_MEMBER_KEY_PREFIX}")
+}
+
+/// The integer parameters of the instance `prefix` (`u1.`): the prefix, then a
+/// line `P value` for each. Every instance keeps its table, and an entry per
+/// parameter takes many times the memory.
+pub(super) fn param_values(prefix: &str, params: &HashMap<String, Value>) -> Expression {
+    let mut text = prefix.to_string();
+    for (name, value) in params.iter().filter(|(_, v)| !v.is_real) {
+        if let Some(v) = value.to_i64() {
+            text.push_str(&format!("\n{name} {v}"));
+        }
+    }
+    text.shrink_to_fit();
+    Expression::new(ExprKind::StringLiteral(text), Span::dummy())
+}
+
+/// The value of the parameter `name` (`u1.P`) in the entry of `param_values`.
+fn param_value(name: &str, port_map: &HashMap<String, Expression>) -> Option<Expression> {
+    let ExprKind::StringLiteral(text) = &port_map.get(&param_values_key())?.kind else {
+        return None;
+    };
+    let (prefix, values) = text.split_once('\n')?;
+    let name = name.strip_prefix(prefix)?;
+    let value = values
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))?;
+    Some(make_i64_literal(value.parse().ok()?, Span::dummy()))
 }
 
 /// `e`, already rewritten, with the parameters it reads replaced by values.
@@ -460,9 +492,8 @@ fn with_param_values(e: &Expression, port_map: &HashMap<String, Expression>) -> 
     let kind = match &e.kind {
         ExprKind::Ident(_) => {
             return whole_net_ident_name(e)
-                .and_then(|n| port_map.get(&param_value_key(&n)))
-                .unwrap_or(e)
-                .clone();
+                .and_then(|n| param_value(&n, port_map))
+                .unwrap_or_else(|| e.clone());
         }
         ExprKind::Paren(inner) => ExprKind::Paren(sub(inner)),
         ExprKind::Unary { op, operand } => ExprKind::Unary {
@@ -499,7 +530,13 @@ fn select_inout_concat_bits(
         actual = e;
     }
     let part_select = matches!(actual.kind, ExprKind::RangeSelect(_));
-    if !(part_select || matches!(actual.kind, ExprKind::Concatenation(_)))
+    // §23.3.3.3: a port connected to a whole net needs no table, as its name is
+    // replaced. A local of a generate block may hide the port (§23.9).
+    if !(part_select
+        || matches!(
+            actual.kind,
+            ExprKind::Concatenation(_) | ExprKind::Index { .. }
+        ))
         || gen_renamed(h.bound, name, |_| true).is_some()
     {
         return None;
