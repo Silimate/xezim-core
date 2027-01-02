@@ -223,3 +223,53 @@ end;
         assert!(line.contains(call), "a vector stored as a struct: {line}");
     }
 }
+
+/// WRITE to a file evaluates its value once (§5.5.2, §9.3.3.1), also where
+/// the calls in an aggregate become statements before the write.
+#[test]
+fn a_value_written_to_a_file_is_evaluated_once() {
+    for (ty, value) in [
+        ("vec_t", "(nx, '0', nx, '1')"),
+        ("vec_t", "(0 => nx, 3 => nx, others => '0')"),
+        ("vec_t", "vec_t'(nx & \"00\" & nx)"),
+        ("pair_t", "((nx, \"01\"), ('1', nx & '0'))"),
+        ("item_t", "(nx, nx & '1')"),
+    ] {
+        let sv = lowered(&format!(
+            r#"
+library ieee;
+use ieee.std_logic_1164.all;
+entity t is end;
+architecture a of t is
+  subtype vec_t is std_ulogic_vector(0 to 3);
+  type item_t is record
+    s : std_ulogic;
+    v : std_ulogic_vector(1 downto 0);
+  end record;
+  type pair_t is array (0 to 1) of item_t;
+  type file_t is file of {ty};
+  shared variable n : integer := 0;
+  impure function nx return std_ulogic is
+  begin
+    n := n + 1;
+    if n mod 2 = 0 then return '1'; end if;
+    return '0';
+  end;
+begin
+  process
+    file f : file_t open write_mode is "x.bin";
+  begin
+    write(f, {value});
+    wait;
+  end process;
+end;
+"#
+        ));
+        let calls: usize = sv
+            .lines()
+            .filter(|l| !l.contains("function "))
+            .map(|l| l.matches("_nx(").count())
+            .sum();
+        assert_eq!(calls, 2, "{ty}: {value} in:\n{sv}");
+    }
+}

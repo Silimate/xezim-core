@@ -52,8 +52,8 @@ fn record_field_uses_its_scalar_type_and_static_destination() {
     assert!(sv.contains("vh_dv0_0.f1 = vh_spv0_0;"));
 }
 
-/// The same for a record that is one vector: the pending value goes to the
-/// field's bits.
+/// The same for a record that is one vector (§10.5.2.2, §14.7.2): the pending
+/// value of the field's driver goes to the field's bits.
 #[test]
 fn field_of_a_packed_record_has_a_static_destination() {
     let sv = lower(
