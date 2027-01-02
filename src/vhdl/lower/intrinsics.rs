@@ -372,9 +372,10 @@ impl<'a> Lw<'a> {
         }
     }
 
-    /// A reduction operator on a packed vector, or on a slice of one whose
-    /// length is only known at run time: the elements outside the slice are
-    /// then replaced by one that does not change the result.
+    /// A reduction operator (§9.2.2, for std_ulogic §16.7) on a packed vector,
+    /// or on a slice of one whose length is only known at run time: the
+    /// elements outside the slice are then replaced by one that does not
+    /// change the result.
     fn reduction(&mut self, name: &str, a: &HExpr) -> Option<String> {
         let (op, inv) = match name {
             "nand" => ("and", true),
@@ -391,6 +392,9 @@ impl<'a> Lw<'a> {
             let Repr::Pk(4, n) = self.erepr(b) else {
                 return None;
             };
+            // Left to the package: an attribute's range, a slice of a slice
+            // at a run-time offset, and a slice with static bounds that isn't
+            // packed (a null slice).
             if r.of_obj.is_some() || self.is_moving(b) || self.range_bounds(r).is_some() {
                 return None;
             }
@@ -432,7 +436,7 @@ impl<'a> Lw<'a> {
 
     /// The function giving slice `left..right` of an `n`-element vector with
     /// bounds `l..r` at the right end, the other elements `fill`; its checks
-    /// are those of the struct's `_slice`.
+    /// are those of the struct's `_slice` (§8.5).
     fn window_fn(&mut self, n: i64, fill: char) -> String {
         let f = format!("vh_win{}_{}", fill, n);
         if self.pk_fns.insert(f.clone()) {
@@ -446,7 +450,7 @@ impl<'a> Lw<'a> {
         f
     }
 
-    /// The function giving TO_HSTRING of an `n`-element vector: a digit for
+    /// The function giving TO_HSTRING (§16.7) of an `n`-element vector: a digit for
     /// four values '0'/'1' (or 'L'/'H'), 'Z' for four 'Z', else 'X'; padded
     /// on the left with '0', or with 'Z' when the left element is one.
     fn hex_fn(&mut self, n: i64) -> String {
@@ -454,6 +458,7 @@ impl<'a> Lw<'a> {
         if self.pk_fns.insert(f.clone()) {
             let d = (n + 3) / 4;
             let pad = 4 * d - n;
+            // Filled up on the left to whole digits.
             let fill = if pad > 0 {
                 format!(
                     "{{(v[{hi}:{lo}] == 4) ? {z} : {o}, v}}",
@@ -572,6 +577,7 @@ impl<'a> Lw<'a> {
                         val.push(format!("x{}", nm));
                         decl.push_str(&format!("    x{} = {}({});\n", nm, cf, src));
                     }
+                    // Over 63 bits: sign-extended to `tw` bits.
                     if signed(*c) && wide {
                         let _ = writeln!(decls, "    bit [{}:0] s{};", tw - 1, nm);
                         let v = &val[i];
@@ -667,6 +673,7 @@ impl<'a> Lw<'a> {
                 }
                 if arith {
                     let (n, rs) = ret_pk(self)?;
+                    // Not the length that the package gives the result (§16.8).
                     if n != tw {
                         return None;
                     }
@@ -702,6 +709,7 @@ impl<'a> Lw<'a> {
                 let fit = fits(n, sg, names[ki]);
                 if arith {
                     let (rn, rs) = ret_pk(self)?;
+                    // Not the length that the package gives the result (§16.8).
                     if rn != tw {
                         return None;
                     }
@@ -729,7 +737,7 @@ impl<'a> Lw<'a> {
                 }
                 conds.push(fit);
             }
-            // RESIZE to a static length: elements as they are, metavalues
+            // RESIZE (§16.8) to a static length: elements as they are, metavalues
             // included. UNSIGNED: '0' on the left or the right elements;
             // SIGNED: the left element repeated, or kept with the right ones.
             ("resize", [c0, Cls::Int]) if is_vec(*c0) => {

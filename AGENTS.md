@@ -197,8 +197,8 @@ Keep that surface stable — `xezim` and `xezim-b` both depend on it.
   this is the shared lib — declaring it here covers xezim, xezim-b, and every
   test binary. **Never add another `#[global_allocator]`.** A consumer opting
   out uses `xezim-core = { path = "../xezim-core", default-features = false }`.
-- **Artifact format versioning**: `XEZIM_BYTECODE_MAGIC` in `src/lib.rs`, or
-  `VHDL_MAGIC` for a design with VHDL units. The last byte is the serialized-format version. When you add
+- **Artifact format versioning**: `XEZIM_BYTECODE_MAGIC` in `src/lib.rs`, and
+  `VHDL_MAGIC` for a design with VHDL units: raise both. The last byte is the serialized-format version. When you add
   or change a serialized field in `ElaboratedModule` (or any bincode-serialized
   type), **bump the version byte** (for example, `\x40` to `\x41`) and add one line to the
   version-ladder comment above it, so stale `.xez` artifacts fail with a clear "recompile with
@@ -264,8 +264,8 @@ citing the LRM § → document any new flag/env knob in the `xezim` README.
   comment.
 - `cargo test` green here; the corresponding `xezim` suite green
   (`cargo test --no-fail-fast` and the two JIT smoke tests in its CI workflow).
-- Serialized-format fields changed? Bump `XEZIM_BYTECODE_MAGIC`'s version byte
-  and the version-ladder comment.
+- Serialized-format fields changed? Bump the version bytes of
+  `XEZIM_BYTECODE_MAGIC` and `VHDL_MAGIC`, and the version-ladder comment.
 - Determinism preserved; no `std` hash/RNG order leaks.
 - Minimal diff: no unrelated refactors, no dead code added.
 - **Retiring or replacing a test?** Requirements outlive mechanisms: map every

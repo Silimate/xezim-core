@@ -567,9 +567,12 @@ impl<'a> Lw<'a> {
                     (true, true) => {
                         let sa = self.shape(&args[0])?;
                         let (na, nb) = (bounds_len(sa), self.arr_len(&args[1])?);
+                        // The result has the left operand's bounds (§9.2.5),
+                        // which a slice at a run-time offset has not statically.
                         if na + nb == 0 || self.is_moving(&args[0]) {
                             return None;
                         }
+                        // §9.2.5: after a null left operand, the right one.
                         if na == 0 {
                             return self.shape(&args[1]).filter(|_| !self.is_moving(&args[1]));
                         }
@@ -577,6 +580,7 @@ impl<'a> Lw<'a> {
                     }
                     (true, false) => {
                         let sa = self.shape(&args[0])?;
+                        // As above: no static bounds to take over.
                         if self.is_moving(&args[0]) {
                             return None;
                         }
@@ -625,6 +629,8 @@ impl<'a> Lw<'a> {
         Self::pk_fits(w, n).then_some((w, n))
     }
 
+    /// Whether `h` is packed with bounds that are only known at run time
+    /// (`moving_repr`).
     pub(super) fn is_moving(&mut self, h: &HExpr) -> bool {
         self.moving_repr(h).is_some()
     }
@@ -692,6 +698,9 @@ impl<'a> Lw<'a> {
             }
             HExprKind::Slice(b, r) => match self.erepr(b) {
                 Repr::Pk(w, _) => {
+                    // Packed if its length is static (§8.5), but not as a part
+                    // of a slice at a run-time offset: there its own offset
+                    // is counted from bounds that only the struct has.
                     let n = if self.is_moving(b) {
                         None
                     } else {
@@ -842,6 +851,8 @@ impl<'a> Lw<'a> {
         };
         let r0 = self.erepr(last);
         let s0 = self.shape(last);
+        // Arms at a run-time offset have different bounds, which a packed
+        // value does not carry: the whole is then a struct.
         let moving = self.is_moving(last);
         for (_, v) in arms {
             let r = self.erepr(v);
@@ -863,6 +874,7 @@ impl<'a> Lw<'a> {
 
     /// The expression as representation `to`.
     pub(super) fn ex_as(&mut self, h: &HExpr, to: &Repr) -> String {
+        // A slice at a run-time offset whose bounds are wanted (§8.5).
         if matches!(to, Repr::Arr(..)) && self.is_moving(h) {
             return self.moving_fat(h);
         }
