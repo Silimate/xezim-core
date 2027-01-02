@@ -28,7 +28,7 @@ mod textio;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use elab::{Driver, GLOBAL, InstInfo, Sig, SigRef, Site};
-use packed::{Bounds, bounds_len};
+use packed::{Answers, Bounds, bounds_len};
 use spec::PSpec;
 use std::fmt::Write as _;
 
@@ -303,6 +303,8 @@ struct Lw<'a> {
     spec_depth: usize,
     /// Per subprogram: the integer formals its bounds depend on.
     shaping: HashMap<SubId, BTreeSet<ObjId>>,
+    /// Forms and bounds of calls found for the question being answered.
+    answers: Answers,
     opts: super::VhdlOptions,
 }
 
@@ -445,6 +447,7 @@ impl<'a> Lw<'a> {
             spec_env: None,
             spec_depth: 0,
             shaping: HashMap::new(),
+            answers: Answers::default(),
             opts: super::VhdlOptions::default(),
         }
     }

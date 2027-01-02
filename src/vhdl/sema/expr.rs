@@ -349,13 +349,18 @@ impl Design {
 
     /// The index constraint (as ranges) of a constrained array subtype.
     pub fn array_constraint(&self, t: TypeId) -> Option<Vec<Option<HRange>>> {
+        self.index_constraint(t).map(<[_]>::to_vec)
+    }
+
+    /// `array_constraint` where the design holds it, not a copy.
+    pub fn index_constraint(&self, t: TypeId) -> Option<&[Option<HRange>]> {
         let mut cur = t;
         loop {
             match &self.types[cur].kind {
                 TypeKind::Subtype {
                     constraint: Some(HConstraint::Index(ranges, _)),
                     ..
-                } if !ranges.is_empty() => return Some(ranges.clone()),
+                } if !ranges.is_empty() => return Some(ranges),
                 TypeKind::Subtype { base, .. } => cur = *base,
                 _ => return None,
             }
@@ -541,6 +546,8 @@ impl Design {
 
     /// The types `e` could have (§12.5), without reporting errors.
     pub fn possible_types(&mut self, r: RegionId, e: &ast::Expr) -> TypeSet {
+        #[cfg(test)]
+        crate::vhdl::chains::count();
         let mut s = TypeSet::default();
         match &e.kind {
             ast::ExprKind::Lit(l) => match l {
@@ -671,11 +678,24 @@ impl Design {
             NameKind::Call(prefix, args) => {
                 match self.denote(r, prefix) {
                     Some(Denot::Syms(syms)) if syms.iter().any(|s| matches!(s, Sym::Sub(_))) => {
-                        // Positional arguments must fit the parameters.
+                        // Positional arguments must fit the parameters. Their
+                        // types are kept for the predefined functions below:
+                        // asking twice at each level of `f(f(f(x)))` doubles
+                        // the work with every call (§12.5).
+                        let mut kept = vec![false; args.len()];
                         let arg_sets: Vec<Option<TypeSet>> = args
                             .iter()
-                            .map(|a| match (&a.formal, &a.actual) {
-                                (None, ast::Actual::Expr(e)) => Some(self.possible_types(r, e)),
+                            .zip(&mut kept)
+                            .map(|(a, kept)| match (&a.formal, &a.actual) {
+                                (None, ast::Actual::Expr(e)) => {
+                                    let types = self.types.len();
+                                    let set = self.possible_types(r, e);
+                                    // A part of a call's value makes subtypes
+                                    // each time, and their numbers are in the
+                                    // names of the lowered text: asked again.
+                                    *kept = self.types.len() == types;
+                                    Some(set)
+                                }
                                 _ => None,
                             })
                             .collect();
@@ -702,7 +722,9 @@ impl Design {
                         if let NameKind::Simple(i) = &prefix.kind {
                             let sets: Vec<TypeSet> = args
                                 .iter()
-                                .filter_map(|a| match &a.actual {
+                                .zip(arg_sets.into_iter().zip(kept))
+                                .filter_map(|(a, (set, kept))| match &a.actual {
+                                    _ if kept => set,
                                     ast::Actual::Expr(e) => Some(self.possible_types(r, e)),
                                     _ => None,
                                 })
