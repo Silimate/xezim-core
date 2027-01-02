@@ -244,6 +244,9 @@ impl<'a> Lw<'a> {
             let loc = a.loc.clone();
             if self.ndims(pt) == 1 && self.static_bounds(pt).is_none() {
                 if let Repr::Pk(_, n) = self.erepr(a) {
+                    // The copy is made for the actual's static bounds. A slice
+                    // at a run-time offset (§8.5) has none: `n-1 downto 0`
+                    // stands for them where the function cannot tell.
                     let b = if !self.is_moving(a) {
                         self.shape(a)
                     } else if self.bounds_free(s) {
@@ -526,6 +529,8 @@ impl<'a> Lw<'a> {
                 ObjKind::Param(ObjClass::Variable, Mode::Out | Mode::InOut)
             );
             let ar = self.erepr(x);
+            // Through a temporary that is stored back after the call
+            // (§4.2.2.2), as in `proc_call`.
             if writes && (self.stored_after_call(x) || *pr != ar) {
                 a.push(self.var_actual(x, pr, &mut before, &mut after, ind, loc));
             } else {

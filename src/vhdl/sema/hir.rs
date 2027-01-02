@@ -402,8 +402,9 @@ pub struct ForeignInst {
     pub module: String,
     /// The component's generics and their values (actual or default).
     pub generics: Vec<(ObjId, Option<HExpr>)>,
-    /// The component's ports and their actuals (`None`: open).
-    pub ports: Vec<(ObjId, Option<HExpr>)>,
+    /// The component's ports and their actuals: none (open), the whole
+    /// port's, or those of its parts from the left (§6.5.7.1).
+    pub ports: Vec<(ObjId, Vec<HExpr>)>,
     pub loc: Loc,
 }
 
