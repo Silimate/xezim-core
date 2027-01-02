@@ -4,12 +4,14 @@
 
 use xezim_core::vhdl;
 
+/// The memories here have 1024 words: a small array of vectors can be stored
+/// as one vector, and that has no words to update one by one.
 fn lower(decls: &str, body: &str) -> String {
     let src = format!(
         "library ieee; use ieee.std_logic_1164.all;
          entity t is end;
          architecture a of t is
-           type mem_t is array (0 to 63) of std_ulogic_vector(15 downto 0);
+           type mem_t is array (0 to 1023) of std_ulogic_vector(15 downto 0);
            {decls}
          begin {body} end;"
     );
@@ -32,7 +34,7 @@ fn function<'a>(sv: &'a str, name: &str) -> &'a str {
 fn by_words(sv: &str, s: usize) {
     let f = function(sv, &format!("vh_updw{s}"));
     assert!(f.contains(&format!("i < vh_wn{s}")), "{f}");
-    assert!(!f.contains("<= 63") && !f.contains("nv"), "{f}");
+    assert!(!f.contains("<= 1023") && !f.contains("nv"), "{f}");
     assert!(sv.contains(&format!("if (vh_s{s}_act) vh_updw{s}();")));
     assert!(!sv.contains(&format!("vh_upd{s}(0)")));
 }
@@ -43,7 +45,7 @@ fn by_whole_copy(sv: &str, s: usize) {
 }
 
 const WRITE: &str = "process (clk) begin if rising_edge(clk) then m(i) <= d; end if; end process;";
-const SIGS: &str = "signal m : mem_t; signal clk : std_ulogic; signal i : natural range 0 to 63; \
+const SIGS: &str = "signal m : mem_t; signal clk : std_ulogic; signal i : natural range 0 to 1023; \
                     signal d : std_ulogic_vector(15 downto 0);";
 
 #[test]
@@ -65,8 +67,8 @@ fn a_part_of_a_word_notes_its_word() {
 fn memories_of_records_and_of_scalars_are_updated_by_words() {
     let sv = lower(
         "type rec_t is record a : std_ulogic_vector(7 downto 0); n : integer; end record;
-         type recs_t is array (0 to 63) of rec_t; type ints_t is array (0 to 63) of integer;
-         signal r : recs_t; signal n : ints_t; signal i : natural range 0 to 63;",
+         type recs_t is array (0 to 1023) of rec_t; type ints_t is array (0 to 1023) of integer;
+         signal r : recs_t; signal n : ints_t; signal i : natural range 0 to 1023;",
         "process (i) begin r(i).n <= i; n(i) <= i; end process;",
     );
     by_words(&sv, 0);
