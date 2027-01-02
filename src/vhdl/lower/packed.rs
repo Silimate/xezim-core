@@ -379,6 +379,7 @@ impl<'a> Lw<'a> {
             self.spec_env,
             self.spec_depth,
         );
+        // Asked before within the same outermost question.
         if let Some(t) = table(&mut self.answers).get(&asked) {
             return t.clone();
         }
@@ -386,6 +387,8 @@ impl<'a> Lw<'a> {
         self.answers.open += 1;
         let t = find(self);
         self.answers.open -= 1;
+        // The outermost question is answered: the next one may be about an
+        // expression at the same address.
         if self.answers.open == 0 {
             self.answers.reprs.clear();
             self.answers.shapes.clear();
@@ -687,6 +690,7 @@ impl<'a> Lw<'a> {
                     |a| &mut a.moving,
                     |lw| {
                         let (w, na) = lw.moving_repr(&args[0])?;
+                        // The right operand can be a single element (§9.2.5).
                         let nb = if lw.ndims(args[1].ty) == 1 {
                             lw.arr_len(&args[1])?
                         } else {

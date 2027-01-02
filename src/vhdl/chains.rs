@@ -57,6 +57,7 @@ end;
     let units = vec![("work".into(), parsed)];
     let analysed = sema::analyze(units, None, &sema::Mixed::default(), VhdlStd::V2008)
         .unwrap_or_else(|e| panic!("{expr}: {e:?}"));
+    // An expression that isn't lowered would count too little.
     if let Err(e) = super::lower::lower(&analysed, &[], Default::default()) {
         panic!("{expr}: {e:?}");
     }
@@ -68,6 +69,8 @@ end;
 fn at_most_quadratic(what: &str, expr: impl Fn(usize) -> String) {
     let none = work("v");
     let mut last = work(&expr(8)) - none;
+    // In this order: where the work doubles with each operand, 16 fail at
+    // once and 32 would not end.
     for n in [16, 32] {
         let now = work(&expr(n)) - none;
         assert!(
@@ -79,6 +82,7 @@ fn at_most_quadratic(what: &str, expr: impl Fn(usize) -> String) {
     }
 }
 
+/// `n` operands with `op` between them, without parentheses.
 fn chain(op: &str, n: usize, operand: impl Fn(usize) -> String) -> String {
     (0..n).map(operand).collect::<Vec<_>>().join(op)
 }
