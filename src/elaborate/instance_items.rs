@@ -7692,16 +7692,10 @@ pub(super) fn inline_instantiation_items(
                     })
                     .collect();
                 if !concat_bits.is_empty() {
-                    for (name, value) in &sub_merged_params {
-                        if !value.is_real
-                            && let Some(v) = value.to_i64()
-                        {
-                            rewrite_port_map.insert(
-                                expr_rewrite::param_value_key(&cat2(&inst_prefix, name)),
-                                make_i64_literal(v, Span::dummy()),
-                            );
-                        }
-                    }
+                    rewrite_port_map.insert(
+                        expr_rewrite::param_values_key(),
+                        expr_rewrite::param_values(&inst_prefix, &sub_merged_params),
+                    );
                     rewrite_port_map.extend(concat_bits);
                 }
                 // A constant select of an input port connected to a concatenation
