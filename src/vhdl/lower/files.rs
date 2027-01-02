@@ -235,13 +235,22 @@ impl<'a> Lw<'a> {
             }
             Builtin::Write => {
                 let f = self.ex(&args[0]);
-                let v = if self.ndims(args[1].ty) >= 1 {
+                let t = args[1].ty;
+                // `file_put` takes a value of its type's own form, and a TEXT
+                // file the string with its bounds. The form is chosen first:
+                // lowering the value can queue statements with its calls, so
+                // lowering it again would make them twice.
+                let text = self.is_text(args[0].ty);
+                let r = self.repr(t, loc);
+                let v = if !text && matches!(r, Repr::Pk(..)) {
+                    self.ex_as(&args[1], &r)
+                } else if self.ndims(t) >= 1 {
                     self.ex_fat(&args[1])
                 } else {
                     self.ex(&args[1])
                 };
                 let mut out = format!("{}vh_fchk({}, 0);\n", pad, f);
-                if self.is_text(args[0].ty) {
+                if text {
                     // A string written to a TEXT file: its characters.
                     let _ = writeln!(
                         out,
@@ -252,14 +261,6 @@ impl<'a> Lw<'a> {
                     );
                     return out;
                 }
-                let t = args[1].ty;
-                // The value, once, as `file_put` takes one of its type.
-                let r = self.repr(t, loc);
-                let v = if matches!(r, Repr::Pk(..)) {
-                    self.ex_as(&args[1], &r)
-                } else {
-                    v
-                };
                 // A composite is written part by part: name its value first, so
                 // that it is evaluated once.
                 let v = if matches!(
