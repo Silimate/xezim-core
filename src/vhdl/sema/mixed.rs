@@ -218,11 +218,27 @@ impl Design {
                     return Vec::new();
                 }
             };
+            // A slice has the direction of its array (§8.5). Without this check
+            // `p(3 to 0)` would be taken for `p(3 downto 0)`.
+            let of_port = match (&formal.kind, range) {
+                (HExprKind::Slice(_, r), Some((_, dir, _))) => {
+                    r.static_val.as_ref().is_some_and(|r| r.dir != dir)
+                }
+                _ => false,
+            };
+            if of_port || self.reversed_slice(actual) {
+                let at = if of_port { formal } else { actual };
+                self.error(
+                    at.loc.span.clone(),
+                    "this slice has another direction than its array",
+                );
+                return Vec::new();
+            }
             // A signal, or a value that is known now: anything else would need
             // a process that computes the actual.
-            if !(self.is_signal_expr(actual) && self.static_name(actual))
-                && self.eval(actual).is_none()
-            {
+            let signal = self.is_signal_expr(actual) && self.static_name(actual);
+            let value = if signal { None } else { self.eval(actual) };
+            if !signal && value.is_none() {
                 self.not_a_name(actual);
                 return Vec::new();
             }
@@ -254,7 +270,17 @@ impl Design {
                 );
                 return Vec::new();
             }
-            found.push((first, last, actual.clone()));
+            // The type of a value can be without bounds, as in
+            // `std_logic_vector'("10")`. Its slice of the port has them.
+            let actual = match (&formal.kind, value) {
+                (HExprKind::Slice(..), Some(value)) => HExpr {
+                    kind: HExprKind::Lit(value),
+                    ty: formal.ty,
+                    loc: actual.loc.clone(),
+                },
+                _ => actual.clone(),
+            };
+            found.push((first, last, actual));
         }
         // From the left, each part starts where the one before it ends. If not,
         // elements are missing or associated twice.
@@ -285,6 +311,25 @@ impl Design {
             at.loc.span.clone(),
             "a port of a SystemVerilog module cannot be associated through a conversion",
         );
+    }
+
+    /// Whether the name `e` has a slice whose direction isn't that of the array
+    /// it is taken from (§8.5).
+    fn reversed_slice(&self, e: &HExpr) -> bool {
+        match &e.kind {
+            HExprKind::Slice(array, r) => {
+                // The bounds can depend on a generic, the directions don't.
+                let constraint = self.array_constraint(array.ty).unwrap_or_default();
+                let reversed = match constraint.first() {
+                    Some(Some(a)) => a.of_obj.is_none() && r.of_obj.is_none() && a.dir != r.dir,
+                    _ => false,
+                };
+                reversed || self.reversed_slice(array)
+            }
+            HExprKind::Index(array, _) => self.reversed_slice(array),
+            HExprKind::Field(record, _) => self.reversed_slice(record),
+            _ => false,
+        }
     }
 
     /// The left bound, direction and length of a one-dimensional array of
