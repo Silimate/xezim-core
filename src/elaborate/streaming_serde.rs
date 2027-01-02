@@ -343,6 +343,7 @@ impl Serialize for ElaboratedModule {
             selected_port_connections: _,
             alias_canon,
             net_port_merges,
+            forced_ports: _,
             source_texts,
             source_files,
             src_file_of_module,

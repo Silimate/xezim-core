@@ -10,7 +10,7 @@
 use super::*;
 
 /// The names that `force` and `release` statements give, as written.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct ForcedPorts {
     /// Hierarchical names (`u.c`, `top.u.c`), with selects left out. A flat
     /// name leaves out the top module, so a name matches a formal when either
@@ -20,6 +20,10 @@ pub(super) struct ForcedPorts {
     /// Plain names, by the definition that forces them: there they may name
     /// the definition's own port.
     local: HashMap<String, HashSet<String>>,
+    /// Whether the source calls `$deposit`, which may name any port.
+    deposits: bool,
+    /// The ports on a UPF isolation boundary, which keep a storage of their own.
+    pub(super) isolated: HashSet<String>,
 }
 
 impl ForcedPorts {
@@ -110,6 +114,12 @@ impl ForcedPorts {
         {
             self.target(definition, e);
         }
+        // A deposit writes a net as a force does. That there is one is enough.
+        if let StatementKind::Expr(e) = &stmt.kind
+            && matches!(&e.kind, ExprKind::SystemCall(call) if call.name == "$deposit")
+        {
+            self.deposits = true;
+        }
         super::walkers::for_each_stmt_expr_with_children(stmt, &mut |_| {}, &mut |s, _| {
             self.stmt(definition, s)
         });
@@ -136,6 +146,11 @@ impl ForcedPorts {
             }
             None => {}
         }
+    }
+
+    /// Whether a `force`, `release` or `$deposit` may name `port`, as `names`.
+    pub(super) fn writes(&self, definition: &str, formal: &str, port: &str) -> bool {
+        self.deposits || self.names(definition, formal, port)
     }
 
     /// Whether a force may name input `port` of an instance of `definition`,

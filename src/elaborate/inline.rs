@@ -1396,6 +1396,8 @@ fn inline_instantiations_inner(
     // loops), duplicate-instance tracking, and cached declaration shapes before
     // post-inline passes allocate local name sets or validate bodies
     // (aionhw/xezim#721).
+    elab.forced_ports = std::mem::take(&mut cache.forced_ports);
+    elab.forced_ports.isolated = std::mem::take(&mut cache.isolated_ports);
     drop(cache);
     elab.seen_instance_paths = HashSet::default();
     clear_decl_shapes_cache();

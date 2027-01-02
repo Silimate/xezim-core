@@ -176,7 +176,9 @@ pub(super) fn project_selected_port_drivers(elab: &mut ElaboratedModule) {
     }
 }
 
-fn packed_port_label(elab: &ElaboratedModule, name: &str, offset: u32) -> Option<i64> {
+/// The index that the declared range of `name` (§7.4.1) gives the bit `offset`,
+/// counted from the least significant; `None` with several packed dimensions.
+pub(super) fn packed_port_label(elab: &ElaboratedModule, name: &str, offset: u32) -> Option<i64> {
     let offset = i64::from(offset);
     if let Some(&(_, hi)) = elab.ascending_packed.get(name) {
         return Some(hi - offset);

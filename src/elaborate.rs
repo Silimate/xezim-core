@@ -3734,6 +3734,9 @@ pub struct ElaboratedModule {
     /// An input or output port is a COPY, not a merge, and is not listed.
     #[serde(default)]
     pub net_port_merges: HashMap<String, String>,
+    /// Transient (§10.6.2): the ports that a force in the source may name.
+    #[serde(skip)]
+    forced_ports: forced_ports::ForcedPorts,
     /// Preprocessed source text of each input file, in parse order, with
     /// `source_files` carrying the matching file names. A `Statement`'s
     /// `Span` is a byte offset into its OWN file's preprocessed text, so
@@ -4123,6 +4126,7 @@ impl ElaboratedModule {
             selected_port_connections: Vec::new(),
             alias_canon: HashMap::default(),
             net_port_merges: HashMap::default(),
+            forced_ports: forced_ports::ForcedPorts::default(),
             source_texts: Vec::new(),
             source_files: Vec::new(),
             src_file_of_module: HashMap::default(),
