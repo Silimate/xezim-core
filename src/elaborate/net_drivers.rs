@@ -2004,6 +2004,10 @@ use uncounted_targets::{
 mod selected_port_drivers;
 use selected_port_drivers::project_selected_port_drivers;
 
+#[path = "strength_ports.rs"]
+mod strength_ports;
+use strength_ports::{merge_strength_output_ports, record_port_strengths};
+
 fn has_strength_marker(e: &Expression) -> bool {
     matches!(
         &e.kind,
@@ -2124,6 +2128,7 @@ fn split_net_concat_drivers(elab: &mut ElaboratedModule) {
 }
 
 pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
+    let merged_ports = merge_strength_output_ports(elab);
     split_net_concat_drivers(elab);
     let resolved_cells = normalize_net_cell_drivers(elab);
     // A selected port carries even a terminal's only driver onto the other net.
@@ -2923,6 +2928,7 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
             elab.strength_drivers.insert(name, drivers);
         }
     }
+    record_port_strengths(elab, merged_ports);
     for name in order {
         if let Some(mut acc) = folded.remove(&name) {
             let span = acc.lhs.span;
@@ -3537,6 +3543,10 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
             ident_flat_name(&sw.a).map(&norm),
             ident_flat_name(&sw.b).map(&norm),
         ) else {
+            // A terminal that is a part of a net has no name here, and the
+            // switch passes nothing. It stays in the list, so that the merging
+            // of output ports knows that the net lacks a driver.
+            elab.tran_switches.push(sw);
             continue;
         };
         all_terminals.insert(na.clone());
