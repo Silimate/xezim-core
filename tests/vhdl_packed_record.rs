@@ -1,6 +1,11 @@
 //! A static array of records whose fields pack is one packed vector.
 //! A field assign is one part-select of that vector, not a dynamic-array
 //! element write.
+//!
+//! An array of fixed-size records of up to 8192 bits is one vector whatever
+//! drives it (`vhdl_packed_composite.rs`). The tests here that say a signal
+//! keeps the per-element form use arrays of 8193 to 16384 bits, where that
+//! still depends on how the signal is driven.
 
 use xezim_core::vhdl;
 
@@ -128,7 +133,7 @@ end architecture;
     );
 }
 
-/// Two processes driving different elements stay per-element drivers.
+/// §14.7.2: two processes driving different elements stay per-element drivers.
 #[test]
 fn two_processes_keep_the_per_element_form() {
     let sv = lowered(
@@ -141,7 +146,7 @@ architecture a of t is
     v : std_logic_vector(7 downto 0);
     b : std_logic;
   end record;
-  type rarr is array (0 to 3) of rec;
+  type rarr is array (0 to 255) of rec;
   signal clk : std_logic := '0';
   signal m : rarr;
 begin
@@ -155,7 +160,7 @@ end architecture;
 "#,
     );
     assert!(
-        !sv.contains("bit [143:0]"),
+        !sv.contains("bit [9215:0]"),
         "two drivers were packed into one vector"
     );
     // Zero-delay field writes stay on the word driver from the merged
@@ -166,7 +171,7 @@ end architecture;
     );
 }
 
-/// A delayed part assignment keeps its own waveform.
+/// §10.5.2.2: a delayed part assignment keeps its own waveform.
 #[test]
 fn delayed_part_assignment_is_not_packed() {
     let sv = lowered(
@@ -179,7 +184,7 @@ architecture a of t is
     v : std_logic_vector(7 downto 0);
     b : std_logic;
   end record;
-  type rarr is array (0 to 3) of rec;
+  type rarr is array (0 to 255) of rec;
   signal dl : rarr;
 begin
   process begin
@@ -191,7 +196,7 @@ end architecture;
 "#,
     );
     assert!(
-        !sv.contains("bit [143:0]"),
+        !sv.contains("bit [9215:0]"),
         "a delayed part assignment was packed into one vector"
     );
     assert!(
@@ -200,7 +205,7 @@ end architecture;
     );
 }
 
-/// An aggregate initial value keeps the record array.
+/// §6.4.2.3, §9.3.3: an aggregate initial value keeps the record array.
 #[test]
 fn aggregate_initial_value_is_not_packed() {
     let sv = lowered(
@@ -213,7 +218,7 @@ architecture a of t is
     v : std_logic_vector(7 downto 0);
     b : std_logic;
   end record;
-  type rarr is array (2 downto -1) of rec;
+  type rarr is array (254 downto -1) of rec;
   constant rinit : rec := (v => x"3C", b => '1');
   signal ri : rarr := (others => rinit);
 begin
@@ -224,7 +229,7 @@ end architecture;
 "#,
     );
     assert!(
-        !sv.contains("bit [143:0]"),
+        !sv.contains("bit [9215:0]"),
         "an aggregate initial value was packed"
     );
 }
@@ -236,7 +241,7 @@ architecture a of t is
     a : bit;
     b : bit;
   end record;
-  type arr_t is array (0 to 1) of rec_t;
+  type arr_t is array (0 to 4999) of rec_t;
   signal r : arr_t;
   procedure put(signal a : out bit; signal b : out bit) is
   begin
@@ -261,7 +266,7 @@ end architecture;
 fn procedure_signal_fields_keep_the_per_element_form() {
     let sv = lowered(PROCEDURE_DELAYED_FIELDS);
     assert!(
-        !sv.contains("bit [3:0] vh_s"),
+        !sv.contains("bit [9999:0] vh_s"),
         "procedure signal actuals bypassed the packing gate"
     );
     assert!(sv.contains("vh_drs_"), "the delayed transactions were lost");
@@ -274,7 +279,7 @@ architecture a of t is
     a : bit;
     b : bit;
   end record;
-  type arr_t is array (0 to 1) of rec_t;
+  type arr_t is array (0 to 4999) of rec_t;
   type outer_t is record
     child : arr_t;
   end record;
@@ -301,7 +306,7 @@ end architecture;
 fn nested_record_array_type_reuse_is_not_packed() {
     let sv = lowered(NESTED_INITIAL_VALUE);
     assert!(
-        !sv.contains("bit [3:0] vh_s"),
+        !sv.contains("bit [9999:0] vh_s"),
         "a nested use of the admitted base type was packed"
     );
 }

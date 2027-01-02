@@ -41,15 +41,29 @@ fn repeated_scalar_part_writes_keep_value_and_flag_only() {
     assert!(sv.contains("vh_spend0_0 = 0; vh_s0_act = 1;"));
 }
 
+/// §10.5.2.2, §14.7.2: the pending value of a field's driver has the field's
+/// type and goes to that field.
 #[test]
 fn record_field_uses_its_scalar_type_and_static_destination() {
     let sv = lower(
-        "type row is record a : bit; b : integer; end record; signal q : row;",
+        "type row is record a : bit; b : integer; c : real; end record; signal q : row;",
         "process begin q.b <= 7; wait; end process;",
     );
     scalar_state_only(&sv, 0, 0);
     assert!(sv.contains("int vh_spv0_0;"));
     assert!(sv.contains("vh_dv0_0.f1 = vh_spv0_0;"));
+}
+
+/// The same for a record that is one vector (§10.5.2.2, §14.7.2): the pending
+/// value of the field's driver goes to the field's bits.
+#[test]
+fn field_of_a_packed_record_has_a_static_destination() {
+    let sv = lower(
+        "type row is record a : bit; b : bit_vector(6 downto 0); c : bit; end record; signal q : row;",
+        "process begin q.c <= '1'; wait; end process;",
+    );
+    scalar_state_only(&sv, 0, 0);
+    assert!(sv.contains("vh_dv0_0[0:0] = vh_spv0_0;"), "{sv}");
 }
 
 #[test]
@@ -61,10 +75,11 @@ fn one_element_field_and_slice_writes_share_the_scalar() {
     scalar_state_only(&sv, 0, 0);
 }
 
+/// §10.5.2.2, §14.7.2: one bit of an array of words is a single scalar driver.
 #[test]
 fn one_bit_of_nested_words_has_no_word_or_leaf_pending_arrays() {
     let sv = lower(
-        "type words is array (0 to 1) of bit_vector(3 downto 0); signal q : words;",
+        "type words is array (0 to 1) of bit_vector(9999 downto 0); signal q : words;",
         "process begin q(1)(2) <= '1'; wait; end process;",
     );
     scalar_state_only(&sv, 0, 0);

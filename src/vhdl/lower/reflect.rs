@@ -363,7 +363,8 @@ impl Lw<'_> {
                 let storage = self.field_storage(t);
                 let mut kids = Vec::new();
                 for (i, ft) in storage.iter().enumerate() {
-                    kids.push(elem_val(self, format!("v.f{}", i), *ft));
+                    let v = self.field_val("v", t, i, loc);
+                    kids.push(elem_val(self, v, *ft));
                 }
                 let mut s = String::from("    longint id;\n    longint k[$];\n");
                 for k in &kids {

@@ -82,8 +82,8 @@ fn cap_is_4096_std_logic_elements() {
     );
 }
 
-/// An array of records of 32-bit vectors: a driver of every element of a
-/// word assigns that word once, not a nibble at a time.
+/// §5.3.2, §14.7.2: an array of records of 32-bit vectors. A driver of every
+/// element of a word assigns that word once, not a nibble at a time.
 #[test]
 fn record_array_word_is_one_assignment() {
     let sv = lowered(
@@ -96,7 +96,7 @@ architecture a of t is
     x : std_logic_vector(31 downto 0);
     y : std_logic;
   end record;
-  type arr_t is array (0 to 3) of f_t;
+  type arr_t is array (0 to 99) of f_t;
   signal clk : std_logic := '0';
   signal r : arr_t := (others => (x => (others => '0'), y => '0'));
 begin

@@ -3,6 +3,9 @@
 //! field: each element's field is its own scalar subelement (§14.7.2), so
 //! one process per element field is not several drivers of one leaf.
 //! Anything a leaf per field cannot hold keeps the per-element form.
+//!
+//! The array has 9216 bits: one of up to 8192 bits is a vector whatever
+//! drives it (`vhdl_packed_composite.rs`).
 
 use xezim_core::vhdl;
 
@@ -11,9 +14,12 @@ fn lowered(src: &str) -> String {
         .unwrap_or_else(|e| panic!("{}", e.join("\n")))
 }
 
-/// `arr(0 to 3)` of { a : std_logic; d : std_logic_vector(7 downto 0) }:
-/// 4 x (4 + 32) bits.
-const PACKED: &str = "bit [143:0] f1";
+/// `arr(0 to 255)` of { a : std_logic; d : std_logic_vector(7 downto 0) }:
+/// 256 x (4 + 32) bits, after the 4 bits of `other`.
+const PACKED: &str = "bit [9219:0] vh_s";
+
+/// The same array as one element of 36 bits per record.
+const DYNAMIC: &str = "vh_a_b36 f1";
 
 fn design(body: &str, decls: &str) -> String {
     format!(
@@ -29,7 +35,7 @@ architecture a of t is
   type el_arr is array (natural range <>) of el_t;
   type hw_t is record
     other : std_logic;
-    arr : el_arr(0 to 3);
+    arr : el_arr(0 to 255);
   end record;
   signal hw : hw_t;
   signal clk : std_logic := '0';
@@ -56,18 +62,20 @@ end architecture;
     )
 }
 
+/// §5.3.3, §14.7.2: an array of records inside a record is one vector if only
+/// fields of its elements are driven, each by its own process.
 #[test]
 fn field_drivers_of_a_nested_record_array_pack() {
     let sv = lowered(&design("", ""));
-    assert!(sv.contains(PACKED), "the nested record array was not packed");
     assert!(
-        !sv.contains("vh_a_vh_rec"),
-        "a dynamic array of records is left"
+        sv.contains(PACKED),
+        "the nested record array was not packed"
     );
-    // Field a of element k: 4 bits at 36 * (3 - k) + 32, copied from
+    assert!(!sv.contains(DYNAMIC), "a dynamic array of records is left");
+    // Field a of element k: 4 bits at 36 * (255 - k) + 32, copied from
     // the driver of that element only.
     assert!(
-        sv.contains("nv.f1[36 * (3 - (k)) + 32 +: 4] = vh_dv"),
+        sv.contains("nv[36 * (255 - (k)) + 32 +: 4] = vh_dv"),
         "the update does not take each field from its own driver"
     );
 }
@@ -90,6 +98,7 @@ fn part_of_a_field_assigned_keeps_the_per_element_form() {
     assert!(!sv.contains(PACKED), "an assignment to part of a field was packed");
 }
 
+/// §10.5.2.2: an assignment to the whole record drives every field of it.
 #[test]
 fn whole_record_assignment_keeps_the_per_element_form() {
     let sv = lowered(&design(
@@ -97,11 +106,12 @@ fn whole_record_assignment_keeps_the_per_element_form() {
         "signal hw2 : hw_t;",
     ));
     assert!(
-        sv.contains("vh_a_vh_rec"),
+        sv.contains(DYNAMIC),
         "a whole-record write of a record holding the array was packed"
     );
 }
 
+/// §5.3.3: a variable of the record's type keeps the array's own form.
 #[test]
 fn variable_holding_the_record_keeps_the_per_element_form() {
     let sv = lowered(&design(
@@ -109,7 +119,7 @@ fn variable_holding_the_record_keeps_the_per_element_form() {
         "",
     ));
     assert!(
-        sv.contains("vh_a_vh_rec"),
+        sv.contains(DYNAMIC),
         "a record array held by a variable was packed"
     );
 }
@@ -128,11 +138,12 @@ fn shared_record_under_an_array_keeps_the_per_element_form() {
     assert!(!lowered(&src).contains(PACKED));
 }
 
+/// §5.3.2: an array whose elements are such arrays keeps the per-element form.
 #[test]
 fn array_of_record_arrays_keeps_the_per_element_form() {
     let src = design(
         "",
-        "type matrix is array (0 to 1) of el_arr(0 to 3);
+        "type matrix is array (0 to 1) of el_arr(0 to 255);
          signal extra : matrix;",
     );
     assert!(!lowered(&src).contains(PACKED));

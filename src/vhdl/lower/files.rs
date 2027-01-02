@@ -235,13 +235,22 @@ impl<'a> Lw<'a> {
             }
             Builtin::Write => {
                 let f = self.ex(&args[0]);
-                let v = if self.ndims(args[1].ty) >= 1 {
+                let t = args[1].ty;
+                // `file_put` takes a value of its type's own form, and a TEXT
+                // file the string with its bounds. The form is chosen first:
+                // lowering the value can queue statements with its calls, so
+                // lowering it again would make them twice.
+                let text = self.is_text(args[0].ty);
+                let r = self.repr(t, loc);
+                let v = if !text && matches!(r, Repr::Pk(..)) {
+                    self.ex_as(&args[1], &r)
+                } else if self.ndims(t) >= 1 {
                     self.ex_fat(&args[1])
                 } else {
                     self.ex(&args[1])
                 };
                 let mut out = format!("{}vh_fchk({}, 0);\n", pad, f);
-                if self.is_text(args[0].ty) {
+                if text {
                     // A string written to a TEXT file: its characters.
                     let _ = writeln!(
                         out,
@@ -252,10 +261,12 @@ impl<'a> Lw<'a> {
                     );
                     return out;
                 }
-                let t = args[1].ty;
-                // The value, once.
-                let r = self.fat_repr(t, loc);
-                let v = if matches!(r, Repr::Arr(..) | Repr::Rec(_)) {
+                // A composite is written part by part: name its value first, so
+                // that it is evaluated once.
+                let v = if matches!(
+                    r,
+                    Repr::Arr(..) | Repr::Rec(_) | Repr::Pk(..) | Repr::Bits(_)
+                ) {
                     self.tmp += 1;
                     let n = format!("vh_fv{}", self.tmp);
                     self.temps.push((n.clone(), r.sv()));
@@ -265,7 +276,12 @@ impl<'a> Lw<'a> {
                     v
                 };
                 if !self.d.constrained(self.file_elem(args[0].ty)) {
-                    let _ = writeln!(out, "{}vh_fput({}, {}.d.size(), 4);", pad, f, v);
+                    // The file says how many elements follow, as READ needs the length.
+                    let n = match r {
+                        Repr::Pk(_, n) => n.to_string(),
+                        _ => format!("{}.d.size()", v),
+                    };
+                    let _ = writeln!(out, "{}vh_fput({}, {}, 4);", pad, f, n);
                 }
                 out.push_str(&self.file_put(t, &v, &f, ind, 0, loc));
                 out
@@ -281,10 +297,15 @@ impl<'a> Lw<'a> {
                 let f = self.ex(&args[0]);
                 let t = args[1].ty;
                 let mut out = format!("{}vh_fchk({}, 1);\n", pad, f);
-                // A packed target is read through a struct temporary, and so
-                // is a part of a slice, which `ex` gives as a copy.
+                // A packed target is read through a temporary: a struct when
+                // the file says how many elements there are. So is a part of
+                // a slice, which `ex` gives as a copy.
                 let tr = self.erepr(&args[1]);
-                let fat = self.fat_repr(t, loc);
+                let fat = if args.len() == 3 {
+                    self.fat_repr(t, loc)
+                } else {
+                    self.repr(t, loc)
+                };
                 let (v, back) = if matches!(tr, Repr::Pk(..)) || self.stored_after_call(&args[1]) {
                     self.tmp += 1;
                     let n = format!("vh_fv{}", self.tmp);
@@ -294,7 +315,7 @@ impl<'a> Lw<'a> {
                     let b = self.coerce(n.clone(), &fat, &tr, None, loc);
                     (n, Some(self.assign_to(&args[1], b, ind)))
                 } else {
-                    (self.ex(&args[1]), None)
+                    (self.target_text(&args[1]), None)
                 };
                 let back = back.unwrap_or_default();
                 if args.len() == 3 {
@@ -498,7 +519,8 @@ impl<'a> Lw<'a> {
             TypeKind::Record(_) => {
                 let mut out = String::new();
                 for (i, ft) in self.field_storage(t).into_iter().enumerate() {
-                    out.push_str(&self.file_put(ft, &format!("{}.f{}", v, i), f, ind, k, loc));
+                    let fv = self.field_val(v, t, i, loc);
+                    out.push_str(&self.file_put(ft, &fv, f, ind, k, loc));
                 }
                 out
             }
@@ -535,7 +557,7 @@ impl<'a> Lw<'a> {
             TypeKind::Record(_) => {
                 let mut out = String::new();
                 for (i, ft) in self.field_storage(t).into_iter().enumerate() {
-                    out.push_str(&self.file_get(ft, &format!("{}.f{}", lv, i), f, ind, k, loc));
+                    out.push_str(&self.file_get(ft, &self.field_ref(lv, t, i), f, ind, k, loc));
                 }
                 out
             }

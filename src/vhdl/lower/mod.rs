@@ -25,12 +25,14 @@ mod runtime;
 mod spec;
 mod textio;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use elab::{Driver, GLOBAL, InstInfo, Sig, SigRef, Site};
 use packed::{Bounds, bounds_len};
 use spec::PSpec;
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use super::ast::{Dir, Mode, ObjClass};
 use super::sema::hir::*;
@@ -57,6 +59,11 @@ enum Repr {
     /// significant. Its bounds are those of its subtype, known where it
     /// is used.
     Pk(u32, i64),
+    /// A record whose fields all have a fixed size: one vector of that many
+    /// bits, the first field the most significant (`packed::field_ref`).
+    /// The simulator compiles code on it, where it interprets most uses of
+    /// a struct.
+    Bits(u32),
 }
 
 /// The widest packed vector (bits); larger arrays keep the struct.
@@ -67,6 +74,10 @@ enum Repr {
 /// 16384 bits covers a 4096-element vector. The SV mirror budget stays
 /// 2048 cells (`MAX_MIRROR_CELLS`); this cap is only the packed form.
 const MAX_PK_BITS: i64 = 16384;
+
+/// The same for an array of records or arrays, whose elements are mostly
+/// read one at a time.
+const MAX_COMPOSITE_PK_BITS: i64 = 8192;
 
 impl Repr {
     fn sv(&self) -> String {
@@ -79,6 +90,7 @@ impl Repr {
             Repr::Arr(n, _) => n.clone(),
             Repr::Rec(n) => n.clone(),
             Repr::Pk(w, n) => format!("bit [{}:0]", *w as i64 * n - 1),
+            Repr::Bits(w) => format!("bit [{}:0]", w - 1),
         }
     }
     fn key(&self) -> String {
@@ -91,6 +103,7 @@ impl Repr {
             Repr::Arr(n, _) => n.clone(),
             Repr::Rec(n) => n.clone(),
             Repr::Pk(w, n) => format!("pk{}_{}", w, n),
+            Repr::Bits(w) => format!("b{}", w),
         }
     }
     /// A representation whose values are SV integral values.
@@ -220,6 +233,10 @@ struct Lw<'a> {
     /// driven by field (`leaves::Step::PRec`), one leaf per element and
     /// field, so several processes may drive different elements.
     record_pack_split: BTreeSet<TypeId>,
+    /// The fields' places in each record type stored as a vector
+    /// (`packed::record_layout`; `None`: a struct).
+    #[allow(clippy::type_complexity)]
+    rec_layouts: RefCell<HashMap<TypeId, Option<Rc<Vec<(u32, u32)>>>>>,
     /// Index, bound and access expressions of a name (by address) evaluated
     /// before the statement that uses it (`freeze`).
     frozen: HashMap<*const HExpr, String>,
@@ -409,6 +426,7 @@ impl<'a> Lw<'a> {
             forced: BTreeSet::new(),
             record_pack_ok: BTreeSet::new(),
             record_pack_split: BTreeSet::new(),
+            rec_layouts: RefCell::new(HashMap::new()),
             frozen: HashMap::new(),
             frozen_ranges: HashMap::new(),
             place: false,
@@ -535,6 +553,15 @@ impl<'a> Lw<'a> {
 
     // ---- types ------------------------------------------------------------------------
 
+    /// Whether the values of an integer type fit in 32 bits.
+    fn int_fits_32(&self, t: TypeId) -> bool {
+        self.d.scalar_range(self.base(t)).is_some_and(|r| {
+            [r.left, r.right]
+                .iter()
+                .all(|v| i32::try_from(v.as_i64().unwrap_or(0)).is_ok())
+        })
+    }
+
     fn repr(&mut self, t: TypeId, loc: &Loc) -> Repr {
         let b = self.base(t);
         match &self.d.types[b].kind {
@@ -546,15 +573,13 @@ impl<'a> Lw<'a> {
                 }
             }
             TypeKind::Integer => {
-                let r = self.d.scalar_range(b);
-                let fits = r.is_some_and(|r| {
-                    let (a, z) = (r.left.as_i64().unwrap_or(0), r.right.as_i64().unwrap_or(0));
-                    a >= i32::MIN as i64
-                        && z <= i32::MAX as i64
-                        && z >= i32::MIN as i64
-                        && a <= i32::MAX as i64
-                });
-                if fits { Repr::I32 } else { Repr::I64 }
+                // `field_bits` asks the same question, so a field of a packed
+                // record has the width of this form.
+                if self.int_fits_32(b) {
+                    Repr::I32
+                } else {
+                    Repr::I64
+                }
             }
             TypeKind::UniversalInteger | TypeKind::Physical(_) => Repr::I64,
             TypeKind::Real | TypeKind::UniversalReal => Repr::Real,
@@ -570,6 +595,9 @@ impl<'a> Lw<'a> {
             // An object of a protected type: a handle (see `prot_new`).
             TypeKind::Protected => Repr::I64,
             TypeKind::Record(fields) => {
+                if let Some(w) = self.record_bits(b) {
+                    return Repr::Bits(w);
+                }
                 if let Some(n) = self.rec_types.get(&b) {
                     return Repr::Rec(n.clone());
                 }
@@ -719,7 +747,7 @@ impl<'a> Lw<'a> {
     /// The array struct of each dimension (outermost first) of an array
     /// type, and the element representation.
     fn arr_levels(&mut self, t: TypeId, loc: &Loc) -> (Vec<String>, Repr) {
-        let mut r = self.repr(t, loc);
+        let mut r = self.fat_repr(t, loc);
         let mut levels = Vec::new();
         for _ in 0..self.ndims(t) {
             match r {
@@ -806,10 +834,11 @@ impl<'a> Lw<'a> {
                     let (file, line, _) = self.file_line(loc);
                     return format!("{}({}, {})", f, sv_string(&file), line);
                 }
-                Self::pk_value(*w, av).unwrap_or_else(|| "0".into())
+                self.pk_value(*w, av, t).unwrap_or_else(|| "0".into())
             }
             (Value::Array(av), Repr::Arr(..)) => self.value_arr(av, t, 0, loc),
-            (Value::Record(vals), Repr::Rec(_)) => {
+            (Value::Record(_), Repr::Bits(_)) if let Some(s) = self.record_value(v, t) => s,
+            (Value::Record(vals), Repr::Rec(_) | Repr::Bits(_)) => {
                 let TypeKind::Record(fields) = self.d.types[self.base(t)].kind.clone() else {
                     return "'{default:0}".into();
                 };
@@ -898,7 +927,8 @@ impl<'a> Lw<'a> {
         }
     }
 
-    /// A record value. Packed records stay an assignment pattern. A record
+    /// A record value from its fields' values. A vector is stored field by
+    /// field; a struct without arrays is an assignment pattern. A record
     /// that holds a dynamic array is assigned field by field: when the
     /// module is instantiated from SystemVerilog, a pattern drops those
     /// members (the array arrives with the wrong bounds).
@@ -909,22 +939,25 @@ impl<'a> Lw<'a> {
         parts: &[String],
         loc: &Loc,
     ) -> String {
-        let dyn_arr = fields
-            .iter()
-            .any(|(_, ft)| self.contains_dyn_arr(*ft, loc));
-        if !dyn_arr {
+        let r = self.repr(t, loc);
+        let by_field = matches!(r, Repr::Bits(_))
+            || fields.iter().any(|(_, ft)| self.contains_dyn_arr(*ft, loc));
+        // An SV pattern only works for a struct whose parts need no more than
+        // their order.
+        if !by_field {
             return format!("'{{{}}}", parts.join(", "));
         }
-        let sv = self.repr(t, loc).sv();
-        self.rec_fields(sv, parts)
+        self.rec_fields(t, r.sv(), "vh_rd", parts)
     }
 
-    fn rec_fields(&mut self, sv_ty: String, parts: &[String]) -> String {
+    /// A temporary (named from `name`) holding a record of type `t` built
+    /// field by field.
+    fn rec_fields(&mut self, t: TypeId, sv_ty: String, name: &str, parts: &[String]) -> String {
         self.tmp += 1;
-        let agg = format!("vh_rd{}", self.tmp);
+        let agg = format!("{}{}", name, self.tmp);
         let mut body = String::new();
         for (i, p) in parts.iter().enumerate() {
-            let _ = writeln!(body, "{agg}.f{i} = {p};");
+            let _ = writeln!(body, "{} = {p};", self.field_ref(&agg, t, i));
         }
         self.pre_stmts.push((agg.clone(), sv_ty, body));
         agg
@@ -939,6 +972,10 @@ impl<'a> Lw<'a> {
         let r = self.repr(t, loc);
         match &r {
             Repr::Pk(w, n) => self.pk_default(t, *w, *n),
+            Repr::Bits(_) => match self.record_default_bits(t) {
+                Some(b) => Self::bits_lit(&b),
+                None => "0".into(),
+            },
             Repr::Arr(name, _) => {
                 let n = self.ndims(t);
                 if !(0..n).all(|k| self.static_dim(t, k).is_some()) {
@@ -996,12 +1033,11 @@ impl<'a> Lw<'a> {
     /// element, n times (§14.4.2.5).
     fn pk_default(&self, t: TypeId, w: u32, n: i64) -> String {
         let et = self.d.element_subtype(t).unwrap_or(t);
-        if let Some(bits) = self.record_default_bits(et) {
-            let all = bits.repeat(n as usize);
-            if all.bytes().all(|b| b == b'0') {
-                return format!("{}'b0", w as i64 * n);
-            }
-            return format!("{}'b{}", all.len(), all);
+        if self.elem_composite(t) {
+            let bits = self
+                .field_default_bits(et)
+                .unwrap_or_else(|| "0".repeat(w as usize));
+            return Self::bits_lit(&bits.repeat(n as usize));
         }
         let code = self
             .d
@@ -1116,7 +1152,7 @@ impl<'a> Lw<'a> {
         match &h.kind {
             HExprKind::Lit(v) => {
                 if let (Value::Array(av), Repr::Pk(w, _)) = (v, self.erepr(h)) {
-                    return Self::pk_value(w, av).unwrap_or_else(|| "0".into());
+                    return self.pk_value(w, av, h.ty).unwrap_or_else(|| "0".into());
                 }
                 self.value(v, h.ty, &h.loc)
             }
@@ -1172,6 +1208,19 @@ impl<'a> Lw<'a> {
                 // struct, which has the bounds that the index is checked
                 // against (§8.4). That is a copy and no place to store into.
                 let moving = self.is_moving(b);
+                if place
+                    && moving
+                    && let (Repr::Pk(w, n), [ix]) = (self.erepr(b), idx.as_slice())
+                    && let Some((bl, br, bdn)) = self.bounds_of(b)
+                {
+                    // An element of the copy of a slice (`store_in_slice`).
+                    let cur = self.place(b);
+                    let i = self.ex(ix);
+                    let (f, l, _) = self.file_line(&h.loc);
+                    let f = sv_string(&f);
+                    let off = format!("vh_ix({i}, {bl}, {br}, {bdn}, {f}, {l})");
+                    return Self::pk_sel(&cur, w, n, &off);
+                }
                 self.place = place && !moving;
                 let mut cur = if moving { self.ex_fat(b) } else { self.ex(b) };
                 let mut cr = if moving {
@@ -1298,7 +1347,18 @@ impl<'a> Lw<'a> {
                     return s;
                 }
                 self.place = place;
-                format!("{}.f{}", self.ex(b), i)
+                let v = self.ex(b);
+                // What is written needs the name of the field, not its value.
+                if place {
+                    return self.field_ref(&v, b.ty, *i);
+                }
+                // Bits can only be selected from a name, so a value that is an
+                // expression becomes one.
+                let v = match self.erepr(b) {
+                    r @ Repr::Bits(_) => self.as_selectable(v, &r),
+                    _ => v,
+                };
+                self.field_val(&v, b.ty, *i, &h.loc)
             }
             HExprKind::ArrayAgg(items) => self.array_agg(items, h),
             HExprKind::RecordAgg(vals) => {
@@ -1312,14 +1372,7 @@ impl<'a> Lw<'a> {
                     parts.push(self.ex_as(v, &fr));
                 }
                 let t = self.repr(h.ty, &h.loc).sv();
-                self.tmp += 1;
-                let agg = format!("vh_rag{}", self.tmp);
-                let mut body = String::new();
-                for (i, p) in parts.iter().enumerate() {
-                    let _ = writeln!(body, "{}.f{} = {};", agg, i, p);
-                }
-                self.pre_stmts.push((agg.clone(), t, body));
-                agg
+                self.rec_fields(h.ty, t, "vh_rag", &parts)
             }
             HExprKind::Attr(name, prefix, param) => self.attr(name, prefix, param.as_deref(), h),
             HExprKind::Deref(p) => {
@@ -1822,7 +1875,8 @@ impl<'a> Lw<'a> {
     }
 
     fn arr_name(&mut self, t: TypeId, loc: &Loc) -> String {
-        match self.repr(t, loc) {
+        // Every array has a struct form; the other arm is never reached.
+        match self.fat_repr(t, loc) {
             Repr::Arr(n, _) => n,
             _ => "vh_a_u8".into(),
         }
@@ -1963,10 +2017,16 @@ impl<'a> Lw<'a> {
                 }
             }
             "&" => {
-                let arrs = (is_arr(self, pt[0]), is_arr(self, pt[1]));
+                let arrs = self.cat_arrays(s, h.ty);
                 if let Repr::Pk(w, n) = self.erepr(h) {
+                    // A single element is packed in its own form first.
+                    let er = match self.d.element_subtype(h.ty) {
+                        Some(e) => self.repr(e, &loc),
+                        None => Repr::U8,
+                    };
                     let len = |lw: &mut Self, x: &HExpr| lw.arr_len(x).unwrap_or(0);
-                    return match arrs {
+                    // Each operand is an array or a single element (§9.2.5).
+                    return match (arrs[0], arrs[1]) {
                         (true, true) => {
                             let (na, nb) = (len(self, &args[0]), len(self, &args[1]));
                             if na == 0 {
@@ -1981,7 +2041,7 @@ impl<'a> Lw<'a> {
                         }
                         (true, false) => {
                             let na = len(self, &args[0]);
-                            let e = self.ex(&args[1]);
+                            let e = self.ex_as(&args[1], &er);
                             if na == 0 {
                                 let f = self.pk_cat_fn("e", w, 1);
                                 return format!("{}({})", f, e);
@@ -1992,7 +2052,7 @@ impl<'a> Lw<'a> {
                         }
                         (false, true) => {
                             let nb = len(self, &args[1]);
-                            let e = self.ex(&args[0]);
+                            let e = self.ex_as(&args[0], &er);
                             if nb == 0 {
                                 let f = self.pk_cat_fn("e", w, 1);
                                 return format!("{}({})", f, e);
@@ -2002,7 +2062,7 @@ impl<'a> Lw<'a> {
                             format!("{}({}, {})", f, e, y)
                         }
                         (false, false) => {
-                            let (e, g) = (self.ex(&args[0]), self.ex(&args[1]));
+                            let (e, g) = (self.ex_as(&args[0], &er), self.ex_as(&args[1], &er));
                             let f = self.pk_cat_fn("ee", w, 1);
                             format!("{}({}, {})", f, e, g)
                         }
@@ -2059,20 +2119,21 @@ impl<'a> Lw<'a> {
         let HExprKind::Call(s, _) = &h.kind else {
             unreachable!("not a concatenation");
         };
-        let params = self.d.subprograms[*s].params.clone();
-        let arr: Vec<bool> = params
-            .iter()
-            .map(|p| self.ndims(self.d.objects[*p].ty) >= 1)
-            .collect();
+        let arr = self.cat_arrays(*s, h.ty);
+        // An element as the struct stores it.
+        let er = match self.fat_repr(h.ty, &h.loc) {
+            Repr::Arr(_, er) => *er,
+            r => r,
+        };
         let x = if arr[0] {
             self.ex_fat(&args[0])
         } else {
-            self.ex(&args[0])
+            self.ex_as(&args[0], &er)
         };
         let y = if arr[1] {
             self.ex_fat(&args[1])
         } else {
-            self.ex(&args[1])
+            self.ex_as(&args[1], &er)
         };
         match (arr[0], arr[1]) {
             (true, true) => format!("{}_cat({}, {})", n, x, y),
@@ -2422,7 +2483,7 @@ impl<'a> Lw<'a> {
                         let er = self.repr(*st, loc);
                         v = self.coerce(v, &fat, &er, None, loc);
                     }
-                    let _ = writeln!(out, "    r.f{} = {};", i, v);
+                    let _ = writeln!(out, "    {} = {};", self.field_ref("r", t, i), v);
                 }
                 out.push_str("    return r;\n");
                 out
@@ -2636,7 +2697,8 @@ impl<'a> Lw<'a> {
                 let storage = self.field_storage(t);
                 let mut parts = Vec::new();
                 for (i, st) in storage.iter().enumerate() {
-                    parts.push(elem_img(self, format!("a.f{}", i), *st));
+                    let v = self.field_val("a", t, i, loc);
+                    parts.push(elem_img(self, v, *st));
                 }
                 let ty = self.repr(t, loc).sv();
                 format!(
@@ -3510,6 +3572,9 @@ impl<'a> Lw<'a> {
     /// element of an array that `ex` reads through a function (behind an
     /// access value, or past the first dimension).
     pub(super) fn stored_after_call(&mut self, x: &HExpr) -> bool {
+        if self.is_part(x) {
+            return true;
+        }
         let (mut cur, mut indexed) = (x, false);
         loop {
             match &cur.kind {
@@ -4729,6 +4794,10 @@ impl<'a> Lw<'a> {
             let (f, l, _) = self.file_line(&v.loc);
             return format!("{}_conv({}, {}, {}, {})", name, d, x, sv_string(&f), l);
         }
+        if let Repr::Arr(..) = tr {
+            // The bounds are the value's (§5.3.2.2), which may be packed.
+            return self.ex_as(v, &tr);
+        }
         let x = self.ex(v);
         if self.d.is_integer(target.ty) {
             return self.checked_int(x, target.ty, &v.loc);
@@ -4780,6 +4849,12 @@ impl<'a> Lw<'a> {
                     && let (Ok(w), Ok(n)) = (w.parse::<i64>(), n.parse::<i64>())
                 {
                     return format!("bit [{}:0]", w * n - 1);
+                }
+                // `bN`: a packed record of N bits.
+                if let Some(w) = other.strip_prefix('b')
+                    && let Ok(w) = w.parse::<u32>()
+                {
+                    return Repr::Bits(w).sv();
                 }
                 other.to_string()
             }

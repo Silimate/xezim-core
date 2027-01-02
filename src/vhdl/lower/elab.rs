@@ -405,6 +405,8 @@ impl<'a> Lw<'a> {
                 }
             }
         }
+        // A record may hold a type admitted below.
+        self.rec_layouts.borrow_mut().clear();
         for (ty, e) in st {
             let drivers_ok = if e.nested {
                 !e.part_target
@@ -2553,7 +2555,10 @@ impl<'a> Lw<'a> {
             // which compiled code folds instead of reading a variable.
             let param_able = match (&r, &info.static_val) {
                 (Repr::Pk(..), Some(Value::Array(_))) => true,
-                (Repr::Arr(..) | Repr::Rec(_) | Repr::Pk(..), _) => false,
+                (Repr::Bits(_), Some(v @ Value::Record(_))) => {
+                    self.record_value(v, info.ty).is_some()
+                }
+                (Repr::Arr(..) | Repr::Rec(_) | Repr::Pk(..) | Repr::Bits(_), _) => false,
                 (_, Some(Value::Array(_) | Value::Record(_) | Value::Null)) => false,
                 (_, Some(_)) => true,
                 _ => false,
@@ -3375,6 +3380,7 @@ impl<'a> Lw<'a> {
             self.d.types[self.base(ty)].kind,
             TypeKind::Array { .. } | TypeKind::Record(_)
         ) || self.pk_of(ty).is_some()
+            || self.record_bits(ty).is_some()
     }
 
     /// Whether driver (s, p) has the zero-delay fast path: a pending value
@@ -3458,7 +3464,7 @@ impl<'a> Lw<'a> {
                     }
                 }
             }
-            (Repr::Arr(..) | Repr::Rec(_) | Repr::Pk(..), _) => {
+            (Repr::Arr(..) | Repr::Rec(_) | Repr::Pk(..) | Repr::Bits(_), _) => {
                 // Scalar by scalar (§14.7.3.2).
                 return self.leaf_update_body(s, ds, &tsv, &info, kind);
             }
@@ -4321,7 +4327,10 @@ impl<'a> Lw<'a> {
             }
             // A composite `out` parameter has the actual's bounds (§4.2.2.2):
             // passed in as well.
-            ObjKind::Param(_, Mode::Out) if matches!(r, Repr::Arr(..) | Repr::Rec(_)) => {
+            ObjKind::Param(_, Mode::Out)
+                if matches!(r, Repr::Arr(..) | Repr::Rec(_) | Repr::Bits(_))
+                    || self.elem_composite(o.ty) =>
+            {
                 vec![format!("inout {} {}", r.sv(), name)]
             }
             // A file parameter: the handle, which FILE_OPEN/FILE_CLOSE change.
@@ -4338,7 +4347,18 @@ impl<'a> Lw<'a> {
         let pt = self.d.objects[p].ty;
         let pr = self.repr(pt, &a.loc);
         let ar = self.erepr(a);
-        let mut v = self.ex_as(a, &pr);
+        // An actual the subprogram writes is a target, not a value.
+        let writes = matches!(
+            self.d.objects[p].kind,
+            ObjKind::Param(ObjClass::Variable, Mode::Out | Mode::InOut)
+        );
+        // The same form on both sides: pass the object itself. Any other form
+        // is converted to the formal's.
+        let mut v = if writes && ar == pr {
+            self.target_text(a)
+        } else {
+            self.ex_as(a, &pr)
+        };
         // An actual of a constrained array formal takes the formal's bounds
         // (§4.2.2.1, §14.6: the value is converted to the formal's subtype).
         if matches!(self.d.objects[p].kind, ObjKind::Param(_, Mode::In))

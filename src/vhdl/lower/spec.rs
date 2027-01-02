@@ -152,14 +152,10 @@ impl<'a> Lw<'a> {
         let b = self.env_bounds(o)?;
         let ty = self.d.objects[o].ty;
         let n = bounds_len(b);
-        if let Some(e) = self.d.element_subtype(ty)
-            && let Some(w) = self.pack_elem(e)
-            && n >= 1
-            && n * w as i64 <= super::MAX_PK_BITS
-        {
-            return Some(Repr::Pk(w, n));
-        }
-        Some(self.fat_repr(ty, loc))
+        Some(match self.pk_len(ty, n) {
+            Some(r) => r,
+            None => self.fat_repr(ty, loc),
+        })
     }
 
     /// The integer formals of `s` that the bounds of its locals depend on
@@ -358,17 +354,10 @@ impl<'a> Lw<'a> {
                 let r = self.repr(rt, &loc);
                 if matches!(r, Repr::Arr(..)) && self.ndims(rt) == 1 {
                     match self.ret_shape(&body.stmts) {
-                        Some(b) => {
-                            let e = self.d.element_subtype(rt);
-                            match e.and_then(|e| self.pack_elem(e)) {
-                                Some(w) if bounds_len(b) >= 1
-                                    && bounds_len(b) * w as i64 <= super::MAX_PK_BITS =>
-                                {
-                                    (Some(Repr::Pk(w, bounds_len(b))), Some(b))
-                                }
-                                _ => (Some(r), None),
-                            }
-                        }
+                        Some(b) => match self.pk_len(rt, bounds_len(b)) {
+                            Some(pk) => (Some(pk), Some(b)),
+                            None => (Some(r), None),
+                        },
                         None => (Some(r), None),
                     }
                 } else {
