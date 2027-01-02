@@ -132,6 +132,29 @@ module top; reg [1:0] b; wire [7:0] m; c u(.b(b), .p(m[5:2])); endmodule"
     }
 }
 
+/// §11.5.1: a select of a one-bit inout port connected to a bit is that bit; a
+/// select of a bit is no lvalue.
+#[test]
+fn selects_of_an_inout_port_name_the_bit_it_is_connected_to() {
+    for (decl, actual, port, select) in [
+        ("wire [7:0] m;", "m[5]", "[0:0]", "p[0]"),
+        ("wire [7:0] m;", "m[5]", "[0:0]", "p[0:0]"),
+        ("wire [0:7] m;", "m[5]", "[3:3]", "p[3]"),
+        ("wire [7:0] m;", "m[5]", "[K:K]", "p[2 * K - 4]"),
+        ("wire [1:0][7:0] m;", "m[1][5]", "[0:0]", "p[0]"),
+        ("wire [7:0] m [2];", "m[1][5]", "[0:0]", "p[0]"),
+    ] {
+        let got = assigns(&format!(
+            "module c #(parameter K = 1) (input a, inout {port} p); assign {select} = a; endmodule
+module top; reg a; {decl} c #(4) u(.a(a), .p({actual})); endmodule"
+        ));
+        assert!(
+            got.iter().any(|(l, r)| l == actual && r == "a"),
+            "{decl} {actual} {port} {select}: {got:?}"
+        );
+    }
+}
+
 /// §7.4.5: an element of an unpacked array of plain vectors is split one
 /// slice per instance; a one-bit element goes to every instance whole.
 #[test]
