@@ -5,6 +5,7 @@ use sv_parser::ast::Description;
 use sv_parser::ast::decl::ModuleItem;
 use sv_parser::parse;
 
+/// §35.4, §5.6.1: the backslash and the blank aren't part of the name.
 #[test]
 fn an_escaped_c_name_links_without_its_backslash() {
     let r = parse(

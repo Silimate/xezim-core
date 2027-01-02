@@ -51,6 +51,7 @@ fn calls(sv: &str, name: &str) -> usize {
 const COUNT: &str = "function count return integer;
   attribute foreign of count : function is \"VHPIDIRECT c_count\";";
 
+/// §16.3: the C function may have effects, so its import isn't `pure`.
 #[test]
 fn a_foreign_function_becomes_an_import_that_is_not_pure() {
     let sv = lowered(COUNT, "i := count;");
@@ -97,8 +98,8 @@ fn calls_in_the_bounds_of_a_slice_are_all_made() {
     assert_eq!(calls(&sv, "count"), 2, "value in:\n{sv}");
 }
 
-/// The body that the declaration's attribute makes void isn't lowered; an
-/// overload without the attribute keeps its own.
+/// §16.3: the body that the declaration's attribute makes void isn't lowered.
+/// §7.2: an overload that the signature doesn't name keeps its own.
 #[test]
 fn the_body_is_ignored_and_an_overload_keeps_its_own() {
     let sv = lowered(
@@ -151,6 +152,8 @@ fn an_attribute_foreign_of_the_user_means_nothing() {
     assert!(!sv.contains("DPI-C"), "an import for the user's attribute");
 }
 
+/// §16.3 leaves the calling convention to the tool. A parameter that has no
+/// form for C is an error that names it.
 #[test]
 fn other_parameter_forms_are_errors() {
     for (param, ty) in [
@@ -213,6 +216,7 @@ fn an_array_of_mode_in_is_compared_after_the_call() {
     }
 }
 
+/// §16.3: a result type that has no form for C is an error too.
 #[test]
 fn another_result_is_an_error() {
     fails(
@@ -222,6 +226,8 @@ fn another_result_is_an_error() {
     );
 }
 
+/// §16.3: the tool defines the attribute's value. Any but the supported forms
+/// is an error.
 #[test]
 fn another_value_of_the_attribute_is_an_error() {
     for (value, text) in [
@@ -238,6 +244,8 @@ fn another_value_of_the_attribute_is_an_error() {
     }
 }
 
+/// §7.2: an attribute specification names entities of its own declarative
+/// part. §16.3: of those, only subprograms can be foreign here.
 #[test]
 fn only_a_subprogram_of_the_same_declarative_part_can_be_foreign() {
     fails(
