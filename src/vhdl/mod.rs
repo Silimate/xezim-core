@@ -13,6 +13,8 @@
 //! SV modules instantiate VHDL entities, VHDL components bind to SV modules.
 
 pub mod ast;
+#[cfg(test)]
+mod chains;
 mod cst;
 mod foreign;
 pub mod libraries;

@@ -230,6 +230,8 @@ impl<'a> Lw<'a> {
     /// A copy of `s` for the shapes of `args` (`None`: nothing to
     /// specialise on, or not possible).
     pub(super) fn try_specialise(&mut self, s: SubId, args: &[HExpr]) -> Option<usize> {
+        #[cfg(test)]
+        crate::vhdl::chains::count();
         // The body in the design, not a copy of it: its expressions are
         // asked about below (`answered`).
         let d = self.d;

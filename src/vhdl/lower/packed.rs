@@ -402,6 +402,8 @@ impl<'a> Lw<'a> {
     /// The static bounds of an array-valued expression (`None` when they
     /// are only known at run time).
     pub(super) fn shape(&mut self, h: &HExpr) -> Option<Bounds> {
+        #[cfg(test)]
+        crate::vhdl::chains::count();
         match &h.kind {
             HExprKind::Obj(o) => self.obj_bounds(*o),
             HExprKind::Lit(Value::Array(av)) => Some((av.left, av.dir, av.right)),
@@ -747,6 +749,8 @@ impl<'a> Lw<'a> {
     /// The representation of an expression's value: packed when the
     /// lowering produces a packed vector for it.
     pub(super) fn erepr(&mut self, h: &HExpr) -> Repr {
+        #[cfg(test)]
+        crate::vhdl::chains::count();
         match &h.kind {
             HExprKind::Obj(o) => {
                 if let Some(v) = &self.d.objects[*o].static_val

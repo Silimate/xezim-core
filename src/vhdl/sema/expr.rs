@@ -546,6 +546,8 @@ impl Design {
 
     /// The types `e` could have (§12.5), without reporting errors.
     pub fn possible_types(&mut self, r: RegionId, e: &ast::Expr) -> TypeSet {
+        #[cfg(test)]
+        crate::vhdl::chains::count();
         let mut s = TypeSet::default();
         match &e.kind {
             ast::ExprKind::Lit(l) => match l {
