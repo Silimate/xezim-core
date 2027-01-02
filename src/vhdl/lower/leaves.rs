@@ -1259,6 +1259,9 @@ impl<'a> Lw<'a> {
         const MIN_WORDS: i64 = 16;
         let [(p, _)] = ds else { return None };
         let ty = self.sigs[s].ty;
+        // Each of these either writes the signal without noting a word, or
+        // has no words to note: a delay, one fixed element, more than one
+        // dimension, a packed vector, an inout port, a linked port.
         if !self.pending_slot_drivers.contains(&(s, *p))
             || self.singleton_slot_drivers.contains_key(&(s, *p))
             || self.ndims(ty) != 1
@@ -1301,10 +1304,13 @@ impl<'a> Lw<'a> {
     longint k;
     bit changed;
     changed = 0;
+    // Every word written since the last update, once.
     for (i = 0; i < vh_wn{s}; i = i + 1) begin
       k = vh_wi{s}[i];
       vh_wm{s}[k] = 0;
       if (!{same}) begin
+        // The first word that differs makes this an event: the last
+        // value catches up with the event before it.
         if (!changed) begin
           for (j = 0; j < vh_wln{s}; j = j + 1) vh_s{s}_last.d[vh_wl{s}[j]] = vh_s{s}.d[vh_wl{s}[j]];
           vh_wln{s} = 0;
@@ -1316,6 +1322,7 @@ impl<'a> Lw<'a> {
       end
     end
     vh_wn{s} = 0;
+    // No event when every word has the value it had (§14.7.3.4).
     if (changed) begin vh_s{s}_ev = 1;{event_time} end
   endfunction
 "
@@ -1328,6 +1335,7 @@ impl<'a> Lw<'a> {
         let Some(words) = self.word_updates.get(&s) else {
             return String::new();
         };
+        // Several leaves or vectors can lie in one word.
         let word = match c.count / per / words {
             1 => "vh_lk".to_string(),
             n => format!("vh_lk / {n}"),

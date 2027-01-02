@@ -3517,6 +3517,8 @@ impl<'a> Lw<'a> {
                 let _ = writeln!(out, "  bit vh_changed{s}_{p};");
                 let _ = writeln!(body, "    vh_changed{s}_{p} = 0;");
             }
+            // A memory: `vh_upd` only sets the initial value. Later the words that
+            // were written are updated by a function of their own.
             if let (Some(words), Repr::Arr(_, elem)) = (self.memory_words(s, &ds), &r) {
                 self.word_updates.insert(s, words);
                 let _ = write!(
@@ -3812,6 +3814,7 @@ impl<'a> Lw<'a> {
                 continue;
             }
             if upd_sigs.contains(&s) {
+                // A memory has its own update, of the words written.
                 let call = if self.word_updates.contains_key(&s) {
                     format!("vh_updw{s}()")
                 } else {
