@@ -55,9 +55,28 @@ const COUNT: &str = "function count return integer;
 fn a_foreign_function_becomes_an_import_that_is_not_pure() {
     let sv = lowered(COUNT, "i := count;");
     assert!(
-        sv.contains("import \"DPI-C\" c_count = function int"),
+        sv.contains("import \"DPI-C\" \\c_count = function int"),
         "no import in:\n{sv}"
     );
+}
+
+/// The name of a C function can be a SystemVerilog keyword. The escaped name
+/// is the same one without the backslash (IEEE 1800-2023 §5.6.1, §35.4).
+#[test]
+fn a_c_function_can_be_named_like_a_keyword() {
+    for name in ["rand", "time", "wait", "bit"] {
+        let sv = lowered(
+            &format!(
+                "function f return integer;
+                 attribute foreign of f : function is \"VHPIDIRECT {name}\";"
+            ),
+            "i := f;",
+        );
+        let (_, design) = xezim_core::parse_and_elaborate_multi(&[sv], Some("t"), &[], &[], &[])
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let c: Vec<_> = design.dpi_imports.values().map(|i| &i.c_name).collect();
+        assert_eq!(c, [name]);
+    }
 }
 
 /// Declared pure (§4.3), and yet each call is made.
