@@ -180,20 +180,6 @@ impl<'a> Lw<'a> {
         self.range_len(&r)
     }
 
-    /// A variable assignment to a moving slice: the part stored in one
-    /// step. `None` for any other target.
-    pub(super) fn assign_moving(&mut self, target: &HExpr, v: &HExpr, ind: usize) -> Option<String> {
-        let (w, n) = self.moving_slice(target)?;
-        let HExprKind::Slice(b, _) = &target.kind else { return None };
-        let Repr::Pk(_, bn) = self.erepr(b) else { return None };
-        let val = self.moving_value(v, w, n);
-        let off = self.moving_offset(target)?;
-        let base = self.ex(b);
-        let put = self.pk_put_fn(w, bn, n);
-        let stored = format!("{put}({base}, {off}, {val})");
-        Some(self.assign_to(b, stored, ind))
-    }
-
     /// The path of a signal target that is a moving slice with its offset
     /// in a temporary (checked once, not for each element), after the
     /// statement storing it in `out`.

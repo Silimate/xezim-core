@@ -1857,6 +1857,7 @@ impl<'a> Lw<'a> {
         let inst = if self.in_package(sub) { 0 } else { self.inst };
         let mut binds = Vec::new();
         let mut a = Vec::new();
+        let (mut before, mut after) = (String::new(), String::new());
         for (param, x) in info.params.iter().zip(args) {
             if matches!(
                 self.d.objects[*param].kind,
@@ -1873,7 +1874,20 @@ impl<'a> Lw<'a> {
                     }
                 }
             } else {
-                a.extend(self.arg_values(*param, x));
+                let pr = self.repr(self.d.objects[*param].ty, loc);
+                let writes = matches!(
+                    self.d.objects[*param].kind,
+                    ObjKind::Param(ObjClass::Variable, Mode::Out | Mode::InOut)
+                );
+                // The actual of an `out` or `inout` variable that SV cannot
+                // pass by name, or that has another representation: through a
+                // temporary, stored back when the procedure, which may wait,
+                // has returned (§4.2.2.2).
+                if writes && (self.stored_after_call(x) || pr != self.erepr(x)) {
+                    a.push(self.var_actual(x, &pr, &mut before, &mut after, ind, loc));
+                } else {
+                    a.extend(self.arg_values(*param, x));
+                }
             }
         }
         let key = format!("{}|{}|{}|{:?}", sub, inst, p, binds);
@@ -1892,7 +1906,14 @@ impl<'a> Lw<'a> {
                 n
             }
         };
-        format!("{}{}({});\n", pad, self.spec_name(n), a.join(", "))
+        format!(
+            "{}{}{}({});\n{}",
+            before,
+            pad,
+            self.spec_name(n),
+            a.join(", "),
+            after
+        )
     }
 
     fn spec_name(&self, n: usize) -> String {
@@ -2944,7 +2965,7 @@ impl<'a> Lw<'a> {
         m.push_str(&logic_defs);
         m.push_str(super::runtime::MATCHING);
         m.push_str(
-            "  function automatic vh_a_u8 vh_str(string s);\n    byte unsigned t[];\n    t = new[s.len()];\n    for (int i = 0; i < s.len(); i++) t[i] = s.getc(i);\n    return vh_a_u8_from(1, 0, t);\n  endfunction\n  function automatic string vh_sv(vh_a_u8 a);\n    string s;\n    s = \"\";\n    for (int i = 0; i < a.d.size(); i++) s = {s, string'(a.d[i])};\n    return s;\n  endfunction\n  // A BIT_VECTOR in digits of w bits (§5.3.2.4), padded with zeros on the left.\n  function automatic vh_a_u8 vh_bvstr(vh_a_u8 v, int w);\n    byte unsigned t[];\n    longint n, nd, x, k;\n    n = v.d.size();\n    nd = (n + w - 1) / w;\n    t = new[nd];\n    for (longint i = 0; i < nd; i++) begin\n      x = 0;\n      for (int j = 0; j < w; j++) begin\n        k = i * w + j - (nd * w - n);\n        x = x * 2 + (k >= 0 ? v.d[k] : 0);\n      end\n      t[i] = x < 10 ? 48 + x : 55 + x;\n    end\n    return vh_a_u8_from(1, 0, t);\n  endfunction\n  function automatic longint vh_deadline(longint t);\n    if (t < 0) return -64'sd1;\n    if (t > 64'sd9223372036854775807 - longint'($time)) return -64'sd1;\n    return longint'($time) + t;\n  endfunction\n",
+            "  function automatic vh_a_u8 vh_str(string s);\n    byte unsigned t[];\n    t = new[s.len()];\n    for (int i = 0; i < s.len(); i++) t[i] = s.getc(i);\n    return vh_a_u8_from(1, 0, t);\n  endfunction\n  function automatic string vh_sv(vh_a_u8 a);\n    string s;\n    s = \"\";\n    for (int i = 0; i < a.d.size(); i++) s = {s, string'(a.d[i])};\n    return s;\n  endfunction\n  function automatic string vh_sc(byte unsigned c);\n    return string'(c);\n  endfunction\n  // A BIT_VECTOR in digits of w bits (§5.3.2.4), padded with zeros on the left.\n  function automatic vh_a_u8 vh_bvstr(vh_a_u8 v, int w);\n    byte unsigned t[];\n    longint n, nd, x, k;\n    n = v.d.size();\n    nd = (n + w - 1) / w;\n    t = new[nd];\n    for (longint i = 0; i < nd; i++) begin\n      x = 0;\n      for (int j = 0; j < w; j++) begin\n        k = i * w + j - (nd * w - n);\n        x = x * 2 + (k >= 0 ? v.d[k] : 0);\n      end\n      t[i] = x < 10 ? 48 + x : 55 + x;\n    end\n    return vh_a_u8_from(1, 0, t);\n  endfunction\n  function automatic longint vh_deadline(longint t);\n    if (t < 0) return -64'sd1;\n    if (t > 64'sd9223372036854775807 - longint'($time)) return -64'sd1;\n    return longint'($time) + t;\n  endfunction\n",
         );
         // Keep one legal dummy element when no process can enter a wait.
         let (first, last) = waiter_bounds.unwrap_or((0, 0));
@@ -4350,7 +4371,7 @@ impl<'a> Lw<'a> {
         // std_logic_1164).
         self.mark_clocked();
         let mut out = vec![v];
-        let bsv = self.shape(a).map(|b| self.bounds_sv(b));
+        let bsv = self.bounds_of(a);
         for n in ["event", "active", "last_value", "last_event"] {
             if n == "last_event" && !self.d.uses_last_event {
                 continue;

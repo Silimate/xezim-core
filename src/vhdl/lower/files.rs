@@ -281,10 +281,11 @@ impl<'a> Lw<'a> {
                 let f = self.ex(&args[0]);
                 let t = args[1].ty;
                 let mut out = format!("{}vh_fchk({}, 1);\n", pad, f);
-                // A packed target is read through a struct temporary.
+                // A packed target is read through a struct temporary, and so
+                // is a part of a slice, which `ex` gives as a copy.
                 let tr = self.erepr(&args[1]);
                 let fat = self.fat_repr(t, loc);
-                let (v, back) = if matches!(tr, Repr::Pk(..)) {
+                let (v, back) = if matches!(tr, Repr::Pk(..)) || self.stored_after_call(&args[1]) {
                     self.tmp += 1;
                     let n = format!("vh_fv{}", self.tmp);
                     self.temps.push((n.clone(), fat.sv()));

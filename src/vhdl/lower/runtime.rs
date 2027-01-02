@@ -523,11 +523,12 @@ pub const ARRAY_TEMPLATE: &str = r#"
     t = v.d;
     return ARR_from(tgt.l, tgt.dn, t);
   endfunction
-  // Write v into elements of x from offset `off` (slice assignment).
-  function automatic ARR ARR_put(ARR x, longint off, ARR v, string file, int line);
+  // x with v in the slice of n elements from offset off on: v has to have
+  // that length (§10.6.2.1).
+  function automatic ARR ARR_put(ARR x, longint off, ARR v, longint n, string file, int line);
     ELEM t[];
     t = x.d;
-    if (off < 0 || off + v.d.size() > t.size()) begin
+    if (off < 0 || v.d.size() != n || off + n > t.size()) begin
       vh_fatal($sformatf("bound check failure at %s:%0d", file, line));
       return x;
     end
