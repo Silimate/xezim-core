@@ -1391,12 +1391,97 @@ fn widen_overlapping_select_drivers(elab: &mut ElaboratedModule, include: impl F
                 if matches!(bx_system_call1.name.as_str(), "$__supply" | "$__drive" | "$__pull" | "$__weak")
         )
     };
+    let pending_strength_nets: Vec<String> = pending_hits
+        .iter()
+        .filter(|(i, _)| {
+            let p = &elab.pending_cont_assign[*i];
+            p.strength().is_some() || has_strength_marker(&p.rhs_source)
+        })
+        .map(|(_, n)| n.clone())
+        .collect();
+    // Nets that keep a driver per select although a pending one has a strength:
+    // a UDP writes its bits directly, and a driver of the whole net would
+    // overwrite them; the charge of a trireg would leave it as strong; some
+    // drivers are not among those found here; and the driver of a port on an
+    // alias net (§10.11) counts as one of that net, where a force of the port
+    // (§10.6.2) doesn't reach it.
+    let mut per_select_nets: HashSet<String> = HashSet::default();
+    if !pending_strength_nets.is_empty() {
+        let assigns = &elab.continuous_assigns;
+        let targets = assigns.iter().filter(|ca| match ca {
+            ContinuousAssignment::PlainLink { lhs, .. } => starts_at_the_top(elab, lhs),
+            ContinuousAssignment::Full(_) => true,
+        });
+        let aliases = &elab.alias_canon;
+        let is_alias = |n: &str| aliases.contains_key(n) || aliases.values().any(|c| c == n);
+        let pending = elab.pending_cont_assign.iter();
+        per_select_nets = elab
+            .udp_instances
+            .iter()
+            .filter_map(|u| cont_assign_driver_span(&u.output, elab))
+            .map(|(n, _, _)| n)
+            .chain(
+                elab.resolved_net_kinds
+                    .iter()
+                    .filter(|(_, k)| matches!(k, ResolvedNetKind::ChargeStorage(_)))
+                    .map(|(n, _)| n.clone()),
+            )
+            .chain(
+                targets
+                    .map(|ca| ca.lhs_expr())
+                    .chain(pending.map(|p| std::borrow::Cow::Owned(p.materialize_lhs())))
+                    .flat_map(|lhs| {
+                        let mut nets = Vec::new();
+                        uncounted_nets(elab, &lhs, &mut nets);
+                        nets
+                    }),
+            )
+            .chain(
+                elab.port_aliases
+                    .iter()
+                    .filter(|(_, net)| !aliases.is_empty() && is_alias(net))
+                    .map(|(port, _)| port.to_string()),
+            )
+            .collect();
+    }
+    // A port connected to a whole net writes every bit of it once a driver of
+    // the port does, so the port keeps its selects where the net keeps them.
+    let keeps = |nets: &HashSet<String>, n: &SharedName| {
+        let n = n.as_str();
+        nets.contains(elab.alias_canon.get(n).map_or(n, String::as_str))
+    };
+    // Inwards through nested ports, one level in each round: `lhs` is the net
+    // and `rhs` the port that is connected to it (§23.3.3).
+    while !pending_strength_nets.is_empty() {
+        let inner: Vec<String> = elab
+            .continuous_assigns
+            .iter()
+            .filter_map(|ca| match ca {
+                ContinuousAssignment::PlainLink { lhs, rhs, .. }
+                    if keeps(&per_select_nets, lhs) && !keeps(&per_select_nets, rhs) =>
+                {
+                    Some(alias_canonical(&elab.alias_canon, rhs.to_string()))
+                }
+                _ => None,
+            })
+            .collect();
+        if inner.is_empty() {
+            break;
+        }
+        per_select_nets.extend(inner);
+    }
     let strength_driver_nets: HashSet<String> = elab
         .continuous_assigns
         .iter()
         .filter(|ca| ca_has_strength(ca))
         .filter_map(|ca| ca_driver_span(ca, elab).map(|(n, _, _)| n))
         .filter(|n| select_nets.contains(n))
+        // A driver inside an instance may still be pending.
+        .chain(
+            pending_strength_nets
+                .into_iter()
+                .filter(|n| !per_select_nets.contains(n)),
+        )
         .collect();
     // §6.6.5: every bit of a tri0 or tri1 net resolves against the net's
     // implicit pull, which the whole-net fold supplies; a select driver left
@@ -1908,6 +1993,12 @@ fn normalize_net_cell_drivers(elab: &mut ElaboratedModule) -> HashMap<String, u3
     elab.continuous_assigns = assignments;
     resolve
 }
+
+#[path = "uncounted_targets.rs"]
+mod uncounted_targets;
+use uncounted_targets::{
+    net_of_member, nets_of_uncounted_target, starts_at_the_top, uncounted_nets,
+};
 
 #[path = "selected_port_drivers.rs"]
 mod selected_port_drivers;
