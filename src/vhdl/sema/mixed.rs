@@ -186,6 +186,7 @@ impl Design {
         let name = self.objects[p].name.clone();
         let range = self.vector_range(self.objects[p].ty, generics);
         let mut found: Vec<(i64, i64, HExpr)> = Vec::new();
+        // Errors about the port as a whole stand at its first part.
         let mut span = 0..0;
         for c in parts {
             let (formal, actual) = match c.mode {
@@ -195,6 +196,8 @@ impl Design {
             if found.is_empty() {
                 span = formal.loc.span.clone();
             }
+            // The indexes of the part as they are written. Only a part of the
+            // port itself has them, not a part of an element.
             let bounds = match &formal.kind {
                 HExprKind::Index(b, i) if matches!(b.kind, HExprKind::Obj(_)) && i.len() == 1 => {
                     let i = self.eval_static(&i[0]).and_then(|i| i.as_i64());
@@ -215,6 +218,8 @@ impl Design {
                     return Vec::new();
                 }
             };
+            // A signal, or a value that is known now: anything else would need
+            // a process that computes the actual.
             if !(self.is_signal_expr(actual) && self.static_name(actual))
                 && self.eval(actual).is_none()
             {
@@ -240,6 +245,7 @@ impl Design {
                 );
                 return Vec::new();
             }
+            // Each element of the slice needs one of the actual (§6.5.6.3).
             let given = self.vector_length(actual);
             if matches!(formal.kind, HExprKind::Slice(..)) && given != Some(last - first + 1) {
                 self.error(
@@ -250,6 +256,8 @@ impl Design {
             }
             found.push((first, last, actual.clone()));
         }
+        // From the left, each part starts where the one before it ends. If not,
+        // elements are missing or associated twice.
         found.sort_by_key(|f| f.0);
         let mut next = 0;
         for (first, last, _) in &found {
@@ -295,6 +303,8 @@ impl Design {
         if range.of_obj.is_some() {
             return None;
         }
+        // The component declares the range with its generics, and each instance
+        // has its own values for them.
         let mut bound = |e: &HExpr| {
             let e = map_objs(e, &mut |o| {
                 generics.iter().find(|(g, _)| *g == o)?.1.clone()

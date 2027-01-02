@@ -1021,6 +1021,7 @@ impl<'a> Lw<'a> {
                 .find(|x| x.eq_ignore_ascii_case(&info.name))
                 .cloned()
                 .unwrap_or_else(|| sv_ident(&info.name));
+            // More than one actual: the port is associated in parts.
             let conn = match actuals.as_slice() {
                 [_, _, ..] => self.sv_parts(inst, &m, *p, mode, actuals),
                 [a] => self.sv_actual(inst, &m, *p, mode, a),
@@ -1060,6 +1061,8 @@ impl<'a> Lw<'a> {
         let (outs, ins) = (self.fouts.len(), self.fins.len());
         let mut parts = Vec::new();
         let mut width = 0;
+        // Each part is converted like a whole port. What that adds to `fouts`
+        // and `fins` is then pointed to the one variable or wire.
         for a in actuals {
             let k = self.fouts.len();
             let sv = self.sv_actual(inst, m, p, mode, a)?;
@@ -1076,6 +1079,8 @@ impl<'a> Lw<'a> {
         }
         // The parts have no variables and wires of their own.
         self.sv_wires.truncate(wires);
+        // An output: each signal reads its bits of the wire. The last part has
+        // the lowest ones.
         if self.fins.len() > ins {
             let sv = format!("vh_w{}", net);
             let mut lo = 0;
@@ -1087,6 +1092,7 @@ impl<'a> Lw<'a> {
             let _ = writeln!(self.sv_wires, "  wire logic [{}:0] {};", lo - 1, sv);
             return Some(sv);
         }
+        // Only literals: nothing ever changes, so no variable is needed.
         if self.fouts.len() == outs {
             let values: Vec<String> = parts.iter().map(|x| self.joined_part(x)).collect();
             return Some(format!("{{{}}}", values.join(", ")));
@@ -1365,6 +1371,7 @@ impl<'a> Lw<'a> {
         if signals.first() != Some(&k) {
             return String::new();
         }
+        // Several parts can be elements of one signal: its event is asked once.
         let mut events: Vec<String> = Vec::new();
         for r in signals.iter().filter_map(|k| self.fouts[*k].sig.as_ref()) {
             let event = format!("vh_s{}_ev", r.sig);
@@ -1386,6 +1393,8 @@ impl<'a> Lw<'a> {
     pub(super) fn boundary_write(&self, init: bool, ind: &str) -> String {
         let mut s = String::new();
         for (k, f) in self.fouts.iter().enumerate() {
+            // All parts of a port in one assignment, so that the module never
+            // sees a part of a change.
             if let Some(j) = f.joined {
                 s.push_str(&self.joined_write(&self.joined[j], k, init, ind));
                 continue;
