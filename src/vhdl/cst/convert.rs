@@ -1000,6 +1000,7 @@ impl<'a> Converter<'a> {
                 let mut signature = None;
                 let (entities, all_or_others) = match &a.entity_name {
                     v::EntityName::Name(tag) => {
+                        // It picks one of several overloads (§7.2).
                         if let Some(s) = &tag.signature {
                             signature = Some(self.signature(&s.item)?);
                         }

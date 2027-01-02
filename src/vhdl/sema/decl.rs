@@ -2244,6 +2244,7 @@ impl Design {
             .entities
             .first()
             .map_or("ALL or OTHERS".to_string(), |e| format!("'{}'", e.name));
+        // An architecture can be foreign too (§16.3); that isn't supported.
         if !matches!(a.class.as_str(), "function" | "procedure") {
             self.error(
                 a.span.clone(),
@@ -2270,6 +2271,7 @@ impl Design {
         let is_function = a.class == "function";
         let mut found = false;
         for name in a.entities.iter().map(|e| &e.name) {
+            // Overloads that the class and the signature leave are all meant.
             for s in self.regions[r].syms.get(name).cloned().unwrap_or_default() {
                 if let Sym::Sub(id) = s
                     && self.subprograms[id].is_function == is_function
@@ -2281,6 +2283,7 @@ impl Design {
                 }
             }
         }
+        // Without this error a wrong name would run the VHDL body.
         if !found {
             self.error(
                 a.span.clone(),

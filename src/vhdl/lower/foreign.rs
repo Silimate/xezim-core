@@ -72,6 +72,7 @@ impl<'a> Lw<'a> {
         };
         let c_ident = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        // The name is written into the generated text as it is.
         if !c_ident {
             self.err(
                 loc,
@@ -92,13 +93,16 @@ impl<'a> Lw<'a> {
         let ObjKind::Param(class, mode) = o.kind else {
             return None;
         };
+        // Neither has a form in C.
         if class == ObjClass::Signal || class == ObjClass::File {
             return None;
         }
         let base = self.base(o.ty);
+        // Subtypes of INTEGER too, as their base type is the same.
         if mode == Mode::In && base == self.base(self.d.std.integer) {
             return Some(Pass::Int);
         }
+        // A STRING of any length: C gets the bounds with it.
         if mode == Mode::In
             && base == self.base(self.d.std.string)
             && self.static_bounds(o.ty).is_none()
@@ -106,6 +110,7 @@ impl<'a> Lw<'a> {
             return Some(Pass::Text);
         }
         let elem = self.d.element_subtype(o.ty).map(|e| self.base(e));
+        // A vector of STD_ULOGIC. Its length is checked below.
         if matches!(mode, Mode::In | Mode::Out)
             && elem.is_some()
             && elem == self.d.std.std_ulogic
@@ -169,6 +174,7 @@ impl<'a> Lw<'a> {
         let Some(c_name) = self.foreign_name(&info.name, &value, &at) else {
             return;
         };
+        // A result is an INTEGER; any other type is an error.
         let result = match info.ret {
             None => None,
             Some(t) if self.base(t) == self.base(self.d.std.integer) => Some(t),
@@ -186,9 +192,12 @@ impl<'a> Lw<'a> {
         };
         let (mut sig, mut args) = (Vec::new(), Vec::new());
         let (mut decls, mut before, mut after) = (String::new(), String::new(), String::new());
+        // For each parameter the argument, and what to do before and after
+        // the call.
         for (k, p) in info.params.iter().enumerate() {
             let o = self.d.objects[*p].clone();
             let name = self.obj_name(*p);
+            // A form without an entry here is an error that names it.
             match self.foreign_param(*p, &o.loc) {
                 Some(Pass::Int) => {
                     sig.push(format!("input int a{}", k));
@@ -199,6 +208,8 @@ impl<'a> Lw<'a> {
                     sig.push(format!("inout bit [{}:0] a{}", 8 * n - 1, k));
                     let _ = writeln!(decls, "    bit [{}:0] vh_c{};", 8 * n - 1, k);
                     let _ = writeln!(before, "    vh_c{} = vh_to_c{}({});", k, n, name);
+                    // C must not change an array of mode in (§4.2.2.1): keep a
+                    // copy and compare.
                     if !out {
                         let msg = self.foreign_changed(&info.name, &o);
                         let _ = writeln!(decls, "    bit [{}:0] vh_d{};", 8 * n - 1, k);
@@ -249,6 +260,7 @@ impl<'a> Lw<'a> {
                 }
             }
         }
+        // A procedure returns nothing.
         let ret = if result.is_some() { "int" } else { "void" };
         let import = self.foreign_import(&c_name, ret, &sig.join(", "));
         let call = format!("{}({})", import, args.join(", "));
@@ -288,6 +300,7 @@ impl<'a> Lw<'a> {
             .scalar_range(t)
             .map(|r| (r.left.as_i64(), r.right.as_i64()))
         {
+            // Only a subtype that is narrower than `int` needs a check.
             Some((Some(l), Some(r)))
                 if l.min(r) > i32::MIN as i64 || l.max(r) < i32::MAX as i64 =>
             {
@@ -305,6 +318,8 @@ impl<'a> Lw<'a> {
             return;
         }
         let (mut to, mut of) = (Vec::new(), Vec::new());
+        // From the rightmost element. The first part of a concatenation is
+        // its top, so the order of the elements turns round.
         for i in 0..n {
             to.push(format!("4'h0, v[{}:{}]", 4 * i + 3, 4 * i));
             of.push(format!("b[{}:{}]", 8 * i + 3, 8 * i));
@@ -346,6 +361,8 @@ const FOREIGN_TEXT: &str = r#"  typedef struct { int left; int right; byte unsig
     b.len = t.size();
     c.base = vh_c_malloc(t.size() + 1);
     c.bounds = vh_c_malloc(16);
+    // Both blocks come from C's malloc, which can fail. An empty string
+    // has nothing to copy.
     if (c.base == null || c.bounds == null) vh_fatal("out of memory");
     if (t.size() != 0) p = vh_c_copy(c.base, t, t.size());
     p = vh_c_copy_bounds(c.bounds, b, 16);
