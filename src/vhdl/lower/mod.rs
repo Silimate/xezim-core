@@ -3687,6 +3687,12 @@ impl<'a> Lw<'a> {
         }
     }
 
+    /// Append STRING or CHARACTER `h` to `out`, from left to right: the
+    /// operands of each `&` one by one, printable literals as `Text::Lit`
+    /// (joined with a literal before them), everything else as an SV string
+    /// in `Text::Sv`. A value that is only an SV string made into an array,
+    /// `vh_str(s)`, is taken as `s` again; `balanced` tells it from
+    /// `vh_str(a) .. f(b)`, whose last parenthesis closes another call.
     fn text_parts(&mut self, h: &HExpr, out: &mut Vec<Text>) {
         let is_char = self.base(h.ty) == self.d.std.character;
         match &h.kind {
